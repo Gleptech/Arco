@@ -44,6 +44,68 @@ const SHOW_SETTINGS_MSG: u32 = WM_APP + 2;
 const ZORDER_MSG: u32 = WM_APP + 3;
 const ZORDER_TIMER: usize = 50;
 
+// Secure Arrival: one temporary spectrum after the current session unlocks.
+const SESSION_CHANGE_MSG: u32 = 0x02B1;
+const SESSION_LOCK: usize = 0x7;
+const SESSION_UNLOCK: usize = 0x8;
+const SESSION_SELF: u32 = 0;
+const ARRIVAL_TIMER: usize = 52;
+const ARRIVAL_DELAY_MS: u32 = 250;
+const ARRIVAL_SECONDS: f32 = 1.8;
+const ARRIVAL_FRAME_MS: u32 = 16;
+
+#[link(name = "wtsapi32")]
+extern "system" {
+    fn WTSRegisterSessionNotification(hwnd: HWND, flags: u32) -> i32;
+    fn WTSUnRegisterSessionNotification(hwnd: HWND) -> i32;
+}
+thread_local! {
+    static ARRIVAL_REGISTERED: Cell<bool> = const { Cell::new(false) };
+    static ARRIVAL_START: Cell<Option<std::time::Instant>> = const { Cell::new(None) };
+}
+
+unsafe fn cancel_arrival(hwnd: HWND, repaint: bool) {
+    KillTimer(hwnd, ARRIVAL_TIMER);
+    if ARRIVAL_START.with(|s| s.replace(None)).is_some() && repaint {
+        repaint_displays(false, false);
+    }
+}
+
+unsafe fn begin_arrival(hwnd: HWND) {
+    cancel_arrival(hwnd, true);
+    // Give the desktop compositor time to switch away from the lock screen.
+    let start = std::time::Instant::now() + std::time::Duration::from_millis(ARRIVAL_DELAY_MS as u64);
+    ARRIVAL_START.with(|s| s.set(Some(start)));
+    if SetTimer(hwnd, ARRIVAL_TIMER, ARRIVAL_FRAME_MS, None) == 0 {
+        ARRIVAL_START.with(|s| s.set(None));
+    }
+}
+
+unsafe fn arrival_tick(hwnd: HWND) {
+    let Some(start) = ARRIVAL_START.with(Cell::get) else {
+        KillTimer(hwnd, ARRIVAL_TIMER);
+        return;
+    };
+    let now = std::time::Instant::now();
+    if now < start { return; }
+    if now.duration_since(start).as_secs_f32() >= ARRIVAL_SECONDS {
+        cancel_arrival(hwnd, true);
+    } else {
+        // Existing click-through overlays; no persistent extra windows.
+        OVERLAYS.with(|overlays| {
+            for (window, monitor) in overlays.borrow().iter() {
+                let (radius, ambient) = render_profile(monitor);
+                if radius > 0.0 && IsWindowVisible(*window) != 0 {
+                    if let Err(error) = paint_overlay(*window, monitor, radius, ambient) {
+                        eprintln!("{error}");
+                    }
+                }
+            }
+        });
+    }
+}
+
+
 // Out-of-context WinEvent callbacks run on the installing UI thread.
 // Raw user32 declarations keep the existing windows-sys feature set intact.
 type EventHook = *mut c_void;
@@ -467,6 +529,15 @@ fn render_profile(monitor: &MonitorRect) -> (f32, bool) {
 }
 
 unsafe fn repaint_displays(active_only: bool, ambient_only: bool) {
+    let now = std::time::Instant::now();
+    let guide_active = RADIUS_GUIDE.with(|v| v.get().is_some());
+    let wants_entry = guide_active && DISPLAY_RADIUS.with(Cell::get) >= SIGNAL_ENTRY_RADIUS;
+    retarget_signal_entry(now, wants_entry);
+    let guide_visible = guide_active && (wants_entry || signal_entry_progress(now) > 0.0);
+    if guide_visible {
+        sample_radius_ink();
+        SIGNAL_LAST_PAINT.with(|v| v.set(Some(std::time::Instant::now())));
+    }
     OVERLAYS.with(|overlays| {
         for (window, monitor) in overlays.borrow().iter() {
             if active_only && !is_active_display(monitor) {
@@ -479,10 +550,11 @@ unsafe fn repaint_displays(active_only: bool, ambient_only: bool) {
             match paint_overlay(*window, monitor, radius, ambient) {
                 Ok(()) if !ambient_only => {
                     let visible = IsWindowVisible(*window) != 0;
-                    if radius > 0.0 && !visible {
+                    let should_show = radius > 0.0 || (is_active_display(monitor) && guide_visible);
+                    if should_show && !visible {
                         ShowWindow(*window, SW_SHOWNOACTIVATE);
                         raise_overlay(*window);
-                    } else if radius <= 0.0 && visible {
+                    } else if !should_show && visible {
                         ShowWindow(*window, SW_HIDE);
                     }
                 }
@@ -981,6 +1053,7 @@ unsafe fn update_signals(hwnd: HWND) {
             0
         });
     let old = AMBIENT.with(|v| v.replace(next));
+    retarget_privacy(hwnd, next);
     if old == next {
         return;
     }
@@ -1168,6 +1241,7 @@ unsafe fn tray_menu(hwnd: HWND) {
         );
     }
     AppendMenuW(menu, MF_STRING, 214, wide("Clear ambient tests").as_ptr());
+    AppendMenuW(menu, MF_STRING, 215, wide("Preview Secure Arrival").as_ptr());
     AppendMenuW(menu, MF_SEPARATOR, 0, ptr::null());
     AppendMenuW(menu, MF_STRING, 102, wide("Exit Arco").as_ptr());
     let mut point: POINT = mem::zeroed();
@@ -1562,6 +1636,276 @@ unsafe fn display_menu(hwnd: HWND) {
     save_settings();
 }
 
+// Temporary radius guide; independent of the activation sweep.
+const RADIUS_GUIDE_TIMER: usize = 51;
+const SIGNAL_PULSE_SECONDS: f32 = 0.8;
+const SIGNAL_PULSE_INTENSITY: f32 = 1.0;
+const SIGNAL_MIN_RADIUS: f32 = 10.0;
+const SIGNAL_ENTRY_RADIUS: f32 = 5.0;
+const SIGNAL_ENTRY_SECONDS: f32 = 0.22;
+const SIGNAL_RETRACT_SECONDS: f32 = 0.26;
+const MOTION_MSG: u32 = WM_APP + 4;
+#[link(name = "winmm")]
+extern "system" { fn timeBeginPeriod(period: u32) -> u32; fn timeEndPeriod(period: u32) -> u32; }
+struct MotionClock {
+    stop: std::sync::mpsc::Sender<()>,
+    pending: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    worker: std::thread::JoinHandle<()>,
+}
+thread_local! { static MOTION_CLOCK: RefCell<Option<MotionClock>> = const { RefCell::new(None) }; }
+unsafe fn motion_hz() -> u32 {
+    OVERLAYS.with(|overlays| {
+        overlays.borrow().iter().filter(|(_, m)| is_active_display(m)).map(|(_, m)| {
+            let device: Vec<u16> = format!(r"\\.\DISPLAY{}", m.label.trim_start_matches("Display ")).encode_utf16().chain(std::iter::once(0)).collect();
+            let mut mode: DEVMODEW = mem::zeroed();
+            mode.dmSize = mem::size_of::<DEVMODEW>() as u16;
+            if EnumDisplaySettingsW(device.as_ptr(), ENUM_CURRENT_SETTINGS, &mut mode) != 0 && mode.dmDisplayFrequency > 1 { mode.dmDisplayFrequency.clamp(30, 240) } else { 60 }
+        }).max().unwrap_or(60)
+    })
+}
+unsafe fn start_motion_clock(hwnd: HWND) {
+    if MOTION_CLOCK.with(|c| c.borrow().is_some()) { return; }
+    let interval = std::time::Duration::from_secs_f64(1.0 / motion_hz() as f64);
+    let (stop, rx) = std::sync::mpsc::channel();
+    let pending = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let flag = pending.clone();
+    let window = hwnd as usize;
+    let worker = std::thread::spawn(move || {
+        use std::sync::atomic::Ordering;
+        let fine = unsafe { timeBeginPeriod(1) == 0 };
+        let mut deadline = std::time::Instant::now() + interval;
+        loop {
+            match rx.recv_timeout(deadline.saturating_duration_since(std::time::Instant::now())) {
+                Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {}, _ => break,
+            }
+            if !flag.swap(true, Ordering::AcqRel) {
+                if unsafe { PostMessageW(window as HWND, MOTION_MSG, 0, 0) } == 0 { break; }
+            }
+            deadline += interval;
+            if deadline <= std::time::Instant::now() { deadline = std::time::Instant::now() + interval; }
+        }
+        if fine { unsafe { timeEndPeriod(1); } }
+    });
+    MOTION_CLOCK.with(|c| *c.borrow_mut() = Some(MotionClock { stop, pending, worker }));
+}
+fn stop_motion_clock() {
+    if let Some(clock) = MOTION_CLOCK.with(|c| c.borrow_mut().take()) { let _ = clock.stop.send(()); let _ = clock.worker.join(); }
+}
+
+const SIGNAL_RELEASE_SECONDS: f32 = 0.35;
+thread_local! {
+    static SIGNAL_FADE_FROM: Cell<f32> = const { Cell::new(1.0) };
+    static SIGNAL_RECOVER: Cell<Option<(std::time::Instant, f32)>> = const { Cell::new(None) };
+    static SIGNAL_ENTRY: Cell<Option<(std::time::Instant, f32, f32)>> = const { Cell::new(None) };
+    static SIGNAL_LAST_PAINT: Cell<Option<std::time::Instant>> = const { Cell::new(None) };
+    static RADIUS_INK: RefCell<BTreeMap<String, [f32; 4]>> = RefCell::new(BTreeMap::new());
+    static RADIUS_GUIDE: Cell<Option<(std::time::Instant, Option<std::time::Instant>)>> = const { Cell::new(None) };
+}
+unsafe fn sample_radius_ink() {
+    if RADIUS_INK.with(|cache| !cache.borrow().is_empty()) { return; }
+    let dc = GetDC(ptr::null_mut());
+    if !dc.is_null() {
+        OVERLAYS.with(|overlays| {
+            for (_, monitor) in overlays.borrow().iter() {
+                if !is_active_display(monitor) { continue; }
+                let mut inks = [255.0; 4];
+                for corner in 0..4 {
+                    let x = if corner % 2 == 0 { 40 } else { monitor.width - 41 };
+                    let y = if corner < 2 { 40 } else { monitor.height - 41 };
+                    let color = GetPixel(dc, monitor.left + x.clamp(0, monitor.width-1), monitor.top + y.clamp(0, monitor.height-1));
+                    let l = 0.2126 * (color & 255) as f32 + 0.7152 * ((color >> 8) & 255) as f32 + 0.0722 * ((color >> 16) & 255) as f32;
+                    if color != u32::MAX && l > 145.0 { inks[corner] = 0.0; }
+                }
+                RADIUS_INK.with(|cache| cache.borrow_mut().insert(monitor.id.clone(), inks));
+            }
+        });
+        ReleaseDC(ptr::null_mut(), dc);
+    }
+}
+fn signal_entry_progress(now: std::time::Instant) -> f32 {
+    SIGNAL_ENTRY.with(Cell::get).map(|(start, from, to)| {
+        let duration = if to > from { SIGNAL_ENTRY_SECONDS } else { SIGNAL_RETRACT_SECONDS };
+        let t = (now.saturating_duration_since(start).as_secs_f32() / duration).clamp(0.0, 1.0);
+        let ease = if to > from { 1.0 - (1.0-t).powi(3) } else { t*t*(3.0-2.0*t) };
+        from + (to-from)*ease
+    }).unwrap_or(0.0)
+}
+fn retarget_signal_entry(now: std::time::Instant, visible: bool) {
+    let to = if visible { 1.0 } else { 0.0 };
+    if SIGNAL_ENTRY.with(Cell::get).map(|(_, _, target)| target).unwrap_or(0.0) != to {
+        let from = signal_entry_progress(now);
+        SIGNAL_ENTRY.with(|v| v.set(Some((now, from, to))));
+    }
+}
+fn signal_opacity(now: std::time::Instant) -> f32 {
+    let smooth = |x: f32| { let t = x.clamp(0.0, 1.0); t*t*(3.0-2.0*t) };
+    match RADIUS_GUIDE.with(Cell::get) {
+        Some((_, Some(end))) => SIGNAL_FADE_FROM.with(Cell::get) * (1.0-smooth(now.saturating_duration_since(end).as_secs_f32()/SIGNAL_RELEASE_SECONDS)),
+        Some((_, None)) => SIGNAL_RECOVER.with(Cell::get).map(|(t, from)| from+(1.0-from)*smooth(now.saturating_duration_since(t).as_secs_f32()/0.12)).unwrap_or(1.0),
+        None => 0.0,
+    }
+}
+unsafe fn begin_radius_guide(hwnd: HWND) {
+    let now = std::time::Instant::now();
+    let previous = RADIUS_GUIDE.with(Cell::get);
+    if let Some((start, _)) = previous {
+        let opacity = signal_opacity(now);
+        SIGNAL_RECOVER.with(|v| v.set(Some((now, opacity))));
+        RADIUS_GUIDE.with(|v| v.set(Some((start, None))));
+    } else {
+        RADIUS_INK.with(|cache| cache.borrow_mut().clear());
+        SIGNAL_LAST_PAINT.with(|v| v.set(None));
+        SIGNAL_ENTRY.with(|v| v.set(None));
+        SIGNAL_RECOVER.with(|v| v.set(None));
+        RADIUS_GUIDE.with(|v| v.set(Some((now, None))));
+    }
+    start_motion_clock(hwnd);
+}
+unsafe fn release_radius_guide(hwnd: HWND) {
+    if let Some((start, None)) = RADIUS_GUIDE.with(Cell::get) {
+        let now = std::time::Instant::now();
+        SIGNAL_FADE_FROM.with(|v| v.set(signal_opacity(now)));
+        RADIUS_GUIDE.with(|v| v.set(Some((start, Some(now)))));
+        start_motion_clock(hwnd);
+    }
+}
+unsafe fn radius_guide_tick(_hwnd: HWND) {
+    let state = RADIUS_GUIDE.with(Cell::get);
+    if state.is_none() { return; }
+    let done = state.and_then(|(_, end)| end).map(|end| end.elapsed().as_secs_f32() >= SIGNAL_RELEASE_SECONDS).unwrap_or(false);
+    if done { RADIUS_GUIDE.with(|v| v.set(None)); }
+    let now = std::time::Instant::now();
+    let was_visible = SIGNAL_ENTRY.with(Cell::get).is_some();
+    if done || DISPLAY_RADIUS.with(Cell::get) >= SIGNAL_ENTRY_RADIUS || was_visible {
+        repaint_displays(true, false);
+    }
+    if done || (DISPLAY_RADIUS.with(Cell::get) < SIGNAL_ENTRY_RADIUS && signal_entry_progress(now) <= 0.0) {
+        SIGNAL_ENTRY.with(|v| v.set(None));
+    }
+}
+unsafe fn paint_radius_guide(pixels: &mut [u8], monitor: &MonitorRect, radius: f32) {
+    let Some((start, _end)) = RADIUS_GUIDE.with(Cell::get) else { return; };
+    let r = radius.min(monitor.width as f32 / 2.0).min(monitor.height as f32 / 2.0);
+    if monitor.width < 100 || monitor.height < 100 { return; }
+    let now = std::time::Instant::now();
+    let entry_ease = signal_entry_progress(now);
+    if entry_ease <= 0.0 { return; }
+    let elapsed = now.duration_since(start).as_secs_f32();
+    let entry_t = 1.0 - (1.0-entry_ease).cbrt();
+    let dot_scale = entry_ease.sqrt();
+    let fade = signal_opacity(now);
+    let phase = (elapsed / SIGNAL_PULSE_SECONDS).fract();
+    let inks = RADIUS_INK.with(|cache| cache.borrow().get(&monitor.id).copied().unwrap_or([255.0; 4]));
+    paint_signal_geometry(pixels, monitor, r, entry_ease, entry_t, dot_scale, fade, phase, 1.0, inks.map(|v| Some([v; 3])));
+}
+fn paint_signal_geometry(pixels: &mut [u8], monitor: &MonitorRect, r: f32, entry_ease: f32, entry_t: f32, dot_scale: f32, fade: f32, phase: f32, pulse_gain: f32, inks: [Option<[f32;3]>;4]) {
+    let smooth = |x: f32| { let t = x.clamp(0.0, 1.0); t*t*(3.0-2.0*t) };
+    let growth = (r - SIGNAL_MIN_RADIUS).max(0.0);
+    let center = growth + 10.0;
+    let half_arc = growth * std::f32::consts::FRAC_PI_4;
+    // Match the preview: 10 px pitch, 5 px maximum normal thickness.
+    let extent = (95.0 + 120.0 * smooth(growth / 22.0)) / 3.4;
+    // Draw the origin last so emerging pairs cannot obscure it.
+    for i in (-6i32..=6).filter(|i| *i != 0).chain(std::iter::once(0)) {
+        let n = i.abs() as f32;
+        let d = n * 10.0 / extent;
+        if i != 0 && d >= 1.0 { continue; }
+        let progress = if i == 0 { 1.0 } else { smooth((growth - (n-1.0)*2.6)/5.5) * smooth(entry_t) };
+        if progress <= 0.0 { continue; }
+        let strength = (1.0-d).max(0.0).powf(0.85);
+        let s = i as f32 * 10.0 * progress;
+        let wave = pulse_gain * (-((s.abs()/extent - (-0.22 + phase*1.5))/0.21).powi(2)).exp();
+        let opacity = if i == 0 {
+            0.86 + 0.14*fade*pulse_gain*(phase*std::f32::consts::TAU).cos()
+        } else {
+            (0.10 + 0.58*strength + 0.85*SIGNAL_PULSE_INTENSITY*wave*fade).min(1.0)*progress
+        } * fade * if i == 0 { dot_scale } else { 1.0 };
+        let (cx, cy, tx, ty) = if s < -half_arc {
+            (10.0, center - s - half_arc, 0.0, -1.0)
+        } else if s > half_arc {
+            (center + s - half_arc, 10.0, 1.0, 0.0)
+        } else if growth > 0.0001 {
+            let a = std::f32::consts::FRAC_PI_4 + s / growth;
+            let (sn, cs) = a.sin_cos();
+            (center - growth * cs, center - growth * sn, sn, -cs)
+        } else {
+            (10.0, 10.0, std::f32::consts::FRAC_1_SQRT_2, -std::f32::consts::FRAC_1_SQRT_2)
+        };
+        // Launch the origin diagonally from the physical screen corner.
+        let (cx, cy) = if i == 0 { (cx * entry_ease, cy * entry_ease) } else { (cx, cy) };
+        let half_width = 1.2 * progress * if i == 0 { dot_scale } else { 1.0 };
+        let half_height = if i == 0 { (2.4 + 2.6*smooth(growth/9.0))*0.5*dot_scale } else { 2.5*(0.35+0.65*strength)*progress };
+        let cap = half_height.min(half_width);
+        let straight = (half_height - half_width).abs();
+        let bound = half_width.max(half_height) + 1.0;
+        for corner in 0..4 {
+            let Some(ink) = inks[corner] else { continue; };
+            for y in ((cy-bound).floor() as i32).max(0)..=((cy+bound).ceil() as i32).min(monitor.height/2-1) {
+                for x in ((cx-bound).floor() as i32).max(0)..=((cx+bound).ceil() as i32).min(monitor.width/2-1) {
+                    let dx = x as f32 + 0.5 - cx;
+                    let dy = y as f32 + 0.5 - cy;
+                    let along = dx * tx + dy * ty;
+                    let across = -dx * ty + dy * tx;
+                    let dist = if half_height >= half_width { (across.abs() - straight).max(0.0).hypot(along) } else { (along.abs() - straight).max(0.0).hypot(across) };
+                    let alpha = opacity * (cap + 0.5 - dist).clamp(0.0, 1.0);
+                    if alpha <= 0.0 { continue; }
+                    let px = if corner % 2 == 0 { x } else { monitor.width - 1 - x };
+                    let py = if corner < 2 { y } else { monitor.height - 1 - y };
+                    let index = (py as usize * monitor.width as usize + px as usize)*4;
+                    for c in 0..3 { pixels[index+c] = (ink[c]*alpha + pixels[index+c] as f32*(1.0-alpha)).round() as u8; }
+                    pixels[index+3] = (255.0*alpha + pixels[index+3] as f32*(1.0-alpha)).round() as u8;
+                }
+            }
+        }
+    }
+}
+
+thread_local! {
+    static PRIVACY_DIRTY: Cell<bool> = const { Cell::new(false) };
+    static PRIVACY_MOTION: Cell<[Option<(std::time::Instant,f32,f32)>;2]> = const { Cell::new([None;2]) };
+}
+fn privacy_progress(state: Option<(std::time::Instant,f32,f32)>, now: std::time::Instant) -> f32 {
+    state.map(|(start,from,to)| {
+        let duration = if to > from { 0.55 } else { 0.35 };
+        let t = (now.saturating_duration_since(start).as_secs_f32()/duration).clamp(0.0,1.0);
+        from+(to-from)*t*t*(3.0-2.0*t)
+    }).unwrap_or(0.0)
+}
+fn privacy_animating() -> bool {
+    PRIVACY_MOTION.with(|v| v.get().iter().flatten().any(|(start,from,to)| start.elapsed().as_secs_f32() < if to > from {0.55} else {0.35}))
+}
+unsafe fn retarget_privacy(hwnd: HWND, flags: u8) {
+    let now = std::time::Instant::now();
+    PRIVACY_MOTION.with(|v| {
+        let mut states = v.get();
+        for i in 0..2 {
+            let to = if flags & (1<<i) != 0 {1.0} else {0.0};
+            if states[i].map(|(_,_,t)| t).unwrap_or(0.0) != to {
+                states[i] = Some((now,privacy_progress(states[i],now),to));
+            }
+        }
+        v.set(states);
+    });
+    if privacy_animating() { PRIVACY_DIRTY.with(|v| v.set(true)); start_motion_clock(hwnd); }
+}
+fn paint_privacy_signal(pixels: &mut [u8], monitor: &MonitorRect) {
+    if monitor.width < 100 || monitor.height < 100 { return; }
+    let now = std::time::Instant::now();
+    let states = PRIVACY_MOTION.with(Cell::get);
+    for i in 0..2 {
+        let p = privacy_progress(states[i],now);
+        if p <= 0.0 { continue; }
+        let entry = (p*2.0).min(1.0);
+        let radius = 10.0 + 22.0*((p-0.25)/0.75).clamp(0.0,1.0);
+        let mut inks = [None;4];
+        inks[i] = Some(if i == 0 {[66.0,173.0,255.0]} else {[138.0,217.0,66.0]});
+        let elapsed = states[i].map(|(start,_,_)| now.saturating_duration_since(start).as_secs_f32()).unwrap_or(0.0);
+        let duration = states[i].map(|(_,from,to)| if to > from {0.55} else {0.35}).unwrap_or(0.55);
+        let pulse = (1.0-elapsed/duration).clamp(0.0,1.0);
+        paint_signal_geometry(pixels,monitor,radius,entry,entry,entry.sqrt(),entry,(elapsed/SIGNAL_PULSE_SECONDS).fract(),pulse,inks);
+    }
+}
+
 unsafe fn paint_overlay(
     hwnd: HWND,
     monitor: &MonitorRect,
@@ -1619,6 +1963,21 @@ unsafe fn paint_overlay(
         monitor.width as usize * monitor.height as usize * 4,
     );
     make_corner_mask(pixels, monitor.width, monitor.height, radius);
+    // Draw behind the existing ambient dots, and never on disabled displays.
+    let enabled = if is_active_display(monitor) {
+        ENABLED.with(Cell::get)
+    } else {
+        stored_profile(&monitor.id).enabled
+    };
+    if enabled && radius > 0.0 {
+        if let Some(start) = ARRIVAL_START.with(Cell::get) {
+            let now = std::time::Instant::now();
+            if now >= start {
+                paint_secure_arrival(pixels, monitor.width, monitor.height, radius,
+                    now.duration_since(start).as_secs_f32());
+            }
+        }
+    }
     if ambient && radius >= AMBIENT_MIN_RADIUS {
         paint_corner_aura(pixels, monitor.width, monitor.height, radius);
         paint_ambient(
@@ -1634,6 +1993,11 @@ unsafe fn paint_overlay(
             paint_split_sweep(pixels, monitor.width, monitor.height, radius, progress);
         }
     }
+
+    if is_active_display(monitor) {
+        paint_radius_guide(pixels, monitor, radius);
+    }
+    if ambient && radius >= AMBIENT_MIN_RADIUS { paint_privacy_signal(pixels, monitor); }
 
     let destination = POINT {
         x: monitor.left,
@@ -1716,6 +2080,68 @@ fn mix_color(a: u32, b: u32, t: f32) -> u32 {
     }
     out
 }
+// Single cyclic spectrum, with the first and final colors matching at the seam.
+fn arrival_color(turn: f32) -> [f32; 3] {
+    // BGRA order for the layered DIB; restrained, luminous accents.
+    const PALETTE: [[f32; 3]; 7] = [
+        [113., 77., 255.], [68., 159., 255.], [101., 222., 249.],
+        [174., 230., 91.], [255., 184., 72.], [255., 112., 121.],
+        [113., 77., 255.],
+    ];
+    let p = turn.rem_euclid(1.0) * 6.0;
+    let i = (p.floor() as usize).min(5);
+    let t = smooth_glow(p - i as f32);
+    std::array::from_fn(|c| PALETTE[i][c] + (PALETTE[i + 1][c] - PALETTE[i][c]) * t)
+}
+fn arrival_envelope(elapsed: f32) -> f32 {
+    smooth_glow(elapsed / 0.28) *
+        (1.0 - smooth_glow((elapsed - 0.72) / (ARRIVAL_SECONDS - 0.72)))
+}
+fn paint_secure_arrival(pixels: &mut [u8], w: i32, h: i32, radius: f32, elapsed: f32) {
+    if w < 2 || h < 2 || !(0.0..ARRIVAL_SECONDS).contains(&elapsed) { return; }
+    let envelope = arrival_envelope(elapsed);
+    if envelope <= 0.0 { return; }
+    let r = radius.min(w as f32 / 2.0).min(h as f32 / 2.0);
+    let band = (r + 9.0).ceil() as i32;
+    let wf = w as f32;
+    let hf = h as f32;
+    let rotation = 0.35 * smooth_glow(elapsed / ARRIVAL_SECONDS);
+    // Only visit the perimeter bands. The centre of the overlay is untouched.
+    for y in 0..h {
+        let full = y < band || y >= h - band;
+        let side = band.min(w / 2);
+        let count = if full { w } else { 2 * side };
+        let yy = y as f32 + 0.5;
+        let v = yy.min(hf - yy);
+        for k in 0..count {
+            let x = if full || k < side { k } else { w - side + k - side };
+            let xx = x as f32 + 0.5;
+            let u = xx.min(wf - xx);
+            let depth = if u < r && v < r {
+                r - (r - u).hypot(r - v)
+            } else { u.min(v) };
+            if !(0.0..9.0).contains(&depth) { continue; }
+            // Radial angle in normalized monitor space: precisely one spectrum
+            // regardless of screen aspect ratio, with a gradual clockwise drift.
+            let angle = (yy / hf - 0.5).atan2(xx / wf - 0.5);
+            let color = arrival_color(angle / std::f32::consts::TAU - rotation);
+            let core = (-0.5 * ((depth - 1.0) / 0.9).powi(2)).exp();
+            let halo = (-0.5 * ((depth - 1.0) / 3.0).powi(2)).exp()
+                * (1.0 - smooth_glow((depth - 6.0) / 3.0));
+            let alpha = envelope * (0.76 * core + 0.23 * halo);
+            let index = (y as usize * w as usize + x as usize) * 4;
+            let pixel = &mut pixels[index..index + 4];
+            // Preserve the antialiased black corner mask (premultiplied BGRA).
+            let contribution = alpha * (255.0 - f32::from(pixel[3]));
+            for c in 0..3 {
+                pixel[c] = (f32::from(pixel[c]) + color[c] * contribution / 255.0)
+                    .round().clamp(0.0, 255.0) as u8;
+            }
+            pixel[3] = (f32::from(pixel[3]) + contribution).round().min(255.0) as u8;
+        }
+    }
+}
+
 // One-shot recovery illumination, confined to the bottom-right 240px.
 fn smooth_glow(value: f32) -> f32 {
     let value = value.clamp(0.0, 1.0);
@@ -1910,19 +2336,22 @@ unsafe fn glide_tick(hwnd: HWND) {
         .min(0.05);
     let target = GLIDE_TARGET.with(Cell::get);
     let old = SLIDER_RADIUS.with(Cell::get);
-    let mut next = old + (target - old) * (1.0 - (-dt / 0.032).exp());
+    let mut next = old + (target - old) * (1.0 - (-dt / 0.045).exp());
     let settled = (target - next).abs() < 0.025;
     if settled {
         next = target;
     }
     SLIDER_RADIUS.with(|v| v.set(next));
     let dragging = DRAG.with(Cell::get);
-    let due = GLIDE_COMMIT
-        .with(Cell::get)
-        .map(|t| now.duration_since(t).as_millis() >= 33)
-        .unwrap_or(true);
+    let due = true;
     if due || (!dragging && settled) {
-        commit_radius(next.round() as i32);
+        let rounded = next.round() as i32;
+        let previous = RADIUS.with(|v| v.replace(rounded));
+        ENABLED.with(|v| v.set(rounded > 0));
+        if rounded < CORNER_RADIUS { AMBIENT_ENABLED.with(|v| v.set(false)); }
+        else if previous < CORNER_RADIUS { AMBIENT_ENABLED.with(|v| v.set(true)); }
+        let visual = if !dragging && settled { target_radius() } else { next };
+        if DISPLAY_RADIUS.with(Cell::get) != visual { render_radius(visual); }
         GLIDE_COMMIT.with(|v| v.set(Some(now)));
     }
     if next != old {
@@ -1944,10 +2373,8 @@ unsafe fn release_glide(hwnd: HWND) {
             raw.round()
         })
     });
-    if SetTimer(hwnd, GLIDE_TIMER, 16, None) == 0 {
-        apply_radius(GLIDE_TARGET.with(Cell::get) as i32);
-        save_settings();
-    }
+    if GLIDE_LAST.with(Cell::get).is_none() { GLIDE_LAST.with(|v| v.set(Some(std::time::Instant::now()))); }
+    start_motion_clock(hwnd);
 }
 
 thread_local! {
@@ -1968,40 +2395,719 @@ struct MouseTrack {
 extern "system" {
     fn TrackMouseEvent(t: *mut MouseTrack) -> i32;
 }
-const SETTINGS_WIDTH: i32 = 900;
-const SETTINGS_HEIGHT: i32 = 490;
-const PREVIEW_X: i32 = 44;
-const PREVIEW_Y: i32 = 132;
-const PREVIEW_BEZEL_RADIUS: f32 = 6.0;
+// Fluent-inspired settings tokens, independent of the desktop overlay palette.
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct FluentTheme {
+    dark: bool,
+    high_contrast: bool,
+    base: u32,
+    surface: u32,
+    stroke: u32,
+    text: u32,
+    secondary: u32,
+    control: u32,
+    hover: u32,
+    pressed: u32,
+    accent: u32,
+    on_accent: u32,
+    track: u32,
+    zone: u32,
+    thumb: u32,
+}
+const DARK_THEME: FluentTheme = FluentTheme {
+    dark: true, high_contrast: false, base: 0x202020, surface: 0x292929,
+    stroke: 0x3b3b3b, text: 0xf5f5f5, secondary: 0xbdbdbd,
+    control: 0x343434, hover: 0x414141, pressed: 0x252525,
+    accent: 0x70bdf0, on_accent: 0x102433, track: 0x777777,
+    zone: 0x354c60, thumb: 0xf3f3f3,
+};
+const LIGHT_THEME: FluentTheme = FluentTheme {
+    dark: false, high_contrast: false, base: 0xf3f3f3, surface: 0xfafafa,
+    stroke: 0xd9d9d9, text: 0x202020, secondary: 0x555555,
+    control: 0xffffff, hover: 0xededed, pressed: 0xe0e0e0,
+    accent: 0x0067a6, on_accent: 0xffffff, track: 0x777777,
+    zone: 0xd6e8f7, thumb: 0xffffff,
+};
+const FLUENT_REVEAL_TIMER: usize = 53;
+const FLUENT_REVEAL_SECONDS: f32 = 1.800;
+const FABRICATION_ENTER: f32 = 0.45;
+const FABRICATION_EXIT: f32 = 0.55;
+const FLUENT_RECONSTRUCTION_MAX_DIP: f32 = 12.0;
+// Only values used by the normal settings renderer invalidate its cached
+// target material. Moving controls remain live even during reconstruction.
+#[derive(PartialEq, Eq)]
+struct RevealTargetKey {
+    theme: FluentTheme,
+    mica: bool,
+    radius: u32,
+    slider: u32,
+    guide: u8,
+    enabled: bool,
+    hover: i32,
+    pressed: i32,
+    drag: bool,
+    ambient: bool,
+    tray: bool,
+    caption: String,
+}
+impl RevealTargetKey {
+    fn capture(radius: f32) -> Self {
+        Self {
+            theme: fluent_theme(), mica: FLUENT_MICA_ALPHA.with(Cell::get),
+            radius: radius.to_bits(), slider: SLIDER_RADIUS.with(Cell::get).to_bits(),
+            guide: (guide_opacity().clamp(0.,1.)*255.).round() as u8,
+            enabled: ENABLED.with(Cell::get), hover: HOVER.with(Cell::get),
+            pressed: PRESSED.with(Cell::get), drag: DRAG.with(Cell::get),
+            ambient: AMBIENT_ENABLED.with(Cell::get), tray: TRAY.with(Cell::get),
+            caption: display_caption(),
+        }
+    }
+}
+struct FluentReveal {
+    from: FluentTheme,
+    started: std::time::Instant,
+    snapshot: Vec<u8>,
+    target: Vec<u8>,
+    target_key: Option<RevealTargetKey>,
+    dpi: u32,
+    fine_timer: bool,
+    blueprint: Vec<u8>,
+    blueprint_solid: bool,
+    blueprint_exit: bool,
+    blueprint_dpi: u32,
+    blueprint_trace: u32,
+    blueprint_key: Option<RevealTargetKey>,
+    width: i32,
+    height: i32,
+}
+thread_local! {
+    static FLUENT_THEME: Cell<FluentTheme> = const { Cell::new(DARK_THEME) };
+    static FLUENT_MICA_ALPHA: Cell<bool> = const { Cell::new(false) };
+    static FLUENT_THEME_READY: Cell<bool> = const { Cell::new(false) };
+    static FLUENT_REVEAL: RefCell<Option<FluentReveal>> = const { RefCell::new(None) };
+}
+// Ephemeral client-only state. Never serialized, advertised or exposed to a menu.
+const PRIVATE_VIEW_TIMER: usize = 54;
+const PRIVATE_VIEW_IDLE: std::time::Duration = std::time::Duration::from_secs(60);
+const TITLE_CLICK_GAP: std::time::Duration = std::time::Duration::from_millis(1500);
+const PRIVATE_VIEW_SECONDS: f32 = 0.900;
+#[derive(Clone, Copy)]
+struct PrivateView {
+    active: bool,
+    last_input: Option<std::time::Instant>,
+    last_click: Option<std::time::Instant>,
+    clicks: u8,
+    title_down: bool,
+    menu_open: bool,
+    last_mouse: Option<(i32, i32)>,
+    transition: Option<(std::time::Instant, f32)>,
+}
+impl PrivateView {
+    const fn new() -> Self {
+        Self { active: false, last_input: None, last_click: None, clicks: 0,
+            title_down: false, menu_open: false, last_mouse: None, transition: None }
+    }
+    fn trace(self, now: std::time::Instant) -> f32 {
+        let target = if self.active { 1.0 } else { 0.0 };
+        self.transition.map(|(start, from)| {
+            let t = (now.saturating_duration_since(start).as_secs_f32() / PRIVATE_VIEW_SECONDS).clamp(0.,1.);
+            from + (target-from)*t
+        }).unwrap_or(target)
+    }
+    fn title_click(&mut self, now: std::time::Instant) -> bool {
+        if self.last_click.map(|t| now.saturating_duration_since(t) > TITLE_CLICK_GAP).unwrap_or(true) {
+            self.clicks = 0;
+        }
+        self.last_click = Some(now);
+        self.clicks += 1;
+        if self.clicks == 10 {
+            self.clicks = 0;
+            self.last_click = None;
+            true
+        } else { false }
+    }
+    fn expired(self, now: std::time::Instant) -> bool {
+        self.active && self.last_input.map(|t| now.saturating_duration_since(t) >= PRIVATE_VIEW_IDLE).unwrap_or(false)
+    }
+}
+thread_local! {
+    static PRIVATE_VIEW: Cell<PrivateView> = const { Cell::new(PrivateView::new()) };
+    static PRIVATE_DRAW: RefCell<Vec<u8>> = const { RefCell::new(Vec::new()) };
+}
+fn title_region(x: i32, y: i32) -> bool {
+    TITLE_REGION.contains(x,y)
+}
+fn private_view_visible() -> bool {
+    PRIVATE_VIEW.with(|v| { let s = v.get(); s.active || s.transition.is_some() })
+}
+unsafe fn reset_private_view(hwnd: HWND) {
+    KillTimer(hwnd, PRIVATE_VIEW_TIMER);
+    PRIVATE_VIEW.with(|v| v.set(PrivateView::new()));
+    PRIVATE_DRAW.with(|v| *v.borrow_mut() = Vec::new());
+}
+unsafe fn private_motion_allowed() -> bool {
+    let mut animate = 0i32;
+    arco_theme_spi(0x1042, 0, &mut animate as *mut _ as *mut c_void, 0) != 0 && animate != 0
+}
+unsafe fn set_private_view(hwnd: HWND, active: bool) {
+    if fluent_theme().high_contrast || IsWindowVisible(hwnd) == 0 || IsIconic(hwnd) != 0 {
+        reset_private_view(hwnd);
+        return;
+    }
+    stop_fluent_reveal(hwnd);
+    let now = std::time::Instant::now();
+    let motion = private_motion_allowed();
+    PRIVATE_VIEW.with(|v| {
+        let mut s = v.get();
+        let from = s.trace(now);
+        s.active = active;
+        s.last_input = active.then_some(now);
+        s.transition = if motion { Some((now, from)) } else { None };
+        s.clicks = 0;
+        s.last_click = None;
+        v.set(s);
+    });
+    let interval = if motion { 16 } else { 1000 };
+    if (!active && !motion) || SetTimer(hwnd, PRIVATE_VIEW_TIMER, interval, None) == 0 {
+        reset_private_view(hwnd);
+    }
+    InvalidateRect(hwnd, ptr::null(), 0);
+}
+unsafe fn private_view_tick(hwnd: HWND) {
+    if IsWindowVisible(hwnd) == 0 || IsIconic(hwnd) != 0 {
+        reset_private_view(hwnd);
+        return;
+    }
+    let now = std::time::Instant::now();
+    let mut s = PRIVATE_VIEW.with(Cell::get);
+    if s.expired(now) && !s.menu_open && !DRAG.with(Cell::get) && PRESSED.with(Cell::get) == 0 {
+        set_private_view(hwnd, false);
+        return;
+    }
+    if let Some((start, _)) = s.transition {
+        if now.saturating_duration_since(start).as_secs_f32() >= PRIVATE_VIEW_SECONDS {
+            s.transition = None;
+            PRIVATE_VIEW.with(|v| v.set(s));
+            PRIVATE_DRAW.with(|v| *v.borrow_mut() = Vec::new());
+            if !s.active || SetTimer(hwnd, PRIVATE_VIEW_TIMER, 1000, None) == 0 {
+                reset_private_view(hwnd);
+            }
+        }
+        InvalidateRect(hwnd, ptr::null(), 0);
+    }
+}
+fn private_activity(mouse: Option<(i32, i32)>) {
+    PRIVATE_VIEW.with(|v| {
+        let mut s = v.get();
+        if s.active && (mouse.is_none() || mouse != s.last_mouse) {
+            s.last_input = Some(std::time::Instant::now());
+            if mouse.is_some() { s.last_mouse = mouse; }
+            v.set(s);
+        }
+    });
+}
+fn private_title_down(x: i32, y: i32) {
+    PRIVATE_VIEW.with(|v| {
+        let mut s = v.get();
+        s.title_down = title_region(x,y);
+        if !s.title_down { s.clicks = 0; s.last_click = None; }
+        v.set(s);
+    });
+}
+unsafe fn private_title_up(hwnd: HWND, x: i32, y: i32) {
+    let toggle = PRIVATE_VIEW.with(|v| {
+        let mut s = v.get();
+        let valid = s.title_down && title_region(x,y);
+        s.title_down = false;
+        let toggle = if valid { s.title_click(std::time::Instant::now()) }
+            else { s.clicks = 0; s.last_click = None; false };
+        v.set(s);
+        toggle
+    });
+    if toggle { set_private_view(hwnd, !PRIVATE_VIEW.with(|v| v.get().active)); }
+}
+
+unsafe fn stop_fluent_reveal(hwnd: HWND) {
+    KillTimer(hwnd, FLUENT_REVEAL_TIMER);
+    if let Some(reveal) = FLUENT_REVEAL.with(|v| v.borrow_mut().take()) {
+        if reveal.fine_timer { timeEndPeriod(1); }
+    }
+    polish::end_reveal_session();
+}
+unsafe fn start_fluent_reveal(hwnd: HWND, from: FluentTheme) {
+    stop_fluent_reveal(hwnd);
+    polish::begin_reveal_session();
+    let fine_timer = timeBeginPeriod(1) == 0;
+    FLUENT_REVEAL.with(|v| *v.borrow_mut() = Some(FluentReveal {
+        from, started: std::time::Instant::now(), snapshot: Vec::new(),
+        target: Vec::new(), target_key: None, dpi: 0, fine_timer,
+        blueprint: Vec::new(), blueprint_solid: false, blueprint_exit: false,
+        blueprint_dpi: 0, blueprint_trace: u32::MAX, blueprint_key: None,
+        width: 0, height: 0,
+    }));
+    if SetTimer(hwnd, FLUENT_REVEAL_TIMER, 16, None) == 0 {
+        stop_fluent_reveal(hwnd);
+    }
+}
+unsafe fn fluent_reveal_tick(hwnd: HWND) {
+    let done = FLUENT_REVEAL.with(|v| v.borrow().as_ref()
+        .map(|r| r.started.elapsed().as_secs_f32() >= FLUENT_REVEAL_SECONDS).unwrap_or(true));
+    if done || IsWindowVisible(hwnd) == 0 || IsIconic(hwnd) != 0 {
+        stop_fluent_reveal(hwnd);
+    }
+    InvalidateRect(hwnd, ptr::null(), 0);
+}
+
+// Seamless Reconstruction: dissolve into an aligned pixel grid, blend the
+// two themes while the resolution is lowest, then restore the sharp image.
+// Scale the maximum grid size with DPI so 12px means 12px at 100% scaling.
+fn reconstruction_block(progress: f32, dpi: u32) -> usize {
+    let t = progress.clamp(0.0, 1.0);
+    let limit = (FLUENT_RECONSTRUCTION_MAX_DIP * dpi.max(96) as f32 / 96.0)
+        .round().clamp(1.0, 96.0) as usize;
+    let degradation = (std::f32::consts::PI * t).sin().max(0.0).powf(1.5);
+    1 + (degradation * (limit - 1) as f32).round() as usize
+}
+
+fn reconstruction_blend(progress: f32) -> u32 {
+    // Preserve the old material for the first 35%, and the new one for the
+    // last 35%. Smoothly crossfade in the low-resolution middle section.
+    (smooth_glow((progress - 0.35) / 0.30) * 256.0).round() as u32
+}
+
+// Both images contain premultiplied BGRA, including Mica alpha. Average the
+// colors and alpha together, then fill each aligned tile. No per-frame
+// allocations or additional temporary full-size images are needed.
+fn composite_fluent_reconstruction(next: &mut [u8], old: &[u8],
+    w: usize, h: usize, progress: f32, dpi: u32) {
+    let Some(len) = w.checked_mul(h).and_then(|n| n.checked_mul(4)) else { return; };
+    if len == 0 || next.len() != len || old.len() != len || progress >= 1.0 { return; }
+    if progress <= 0.0 { next.copy_from_slice(old); return; }
+    let block = reconstruction_block(progress, dpi);
+    let blend = reconstruction_blend(progress);
+    if block == 1 && blend == 0 { next.copy_from_slice(old); return; }
+    if block == 1 && blend == 256 { return; }
+
+    for y in (0..h).step_by(block) {
+        let end_y = (y + block).min(h);
+        for x in (0..w).step_by(block) {
+            let end_x = (x + block).min(w);
+            let count = ((end_x - x) * (end_y - y)) as u32;
+            // Each grid cell is processed before overwriting it, so samples
+            // never include pixels changed by an earlier cell.
+            let mut from = [0u32; 4];
+            let mut to = [0u32; 4];
+            for yy in y..end_y {
+                let start = (yy * w + x) * 4;
+                let end = (yy * w + end_x) * 4;
+                if blend != 256 {
+                    for pixel in old[start..end].chunks_exact(4) {
+                        for c in 0..4 { from[c] += u32::from(pixel[c]); }
+                    }
+                }
+                if blend != 0 {
+                    for pixel in next[start..end].chunks_exact(4) {
+                        for c in 0..4 { to[c] += u32::from(pixel[c]); }
+                    }
+                }
+            }
+            let mut pixel = [0u8; 4];
+            let denominator = count * 256;
+            for c in 0..4 {
+                // Max tile size is 96x96, so the weighted sum is safely u32.
+                let weighted = from[c] * (256 - blend) + to[c] * blend;
+                pixel[c] = ((weighted + denominator / 2) / denominator) as u8;
+            }
+            for yy in y..end_y {
+                let start = (yy * w + x) * 4;
+                let end = (yy * w + end_x) * 4;
+                for output in next[start..end].chunks_exact_mut(4) {
+                    output.copy_from_slice(&pixel);
+                }
+            }
+        }
+    }
+}
+// The blueprint is a transparent, freshly traced layer, not a screenshot.
+// Material changes underneath it; the real target Mica alpha returns at exit.
+fn fabrication_trace(progress: f32) -> f32 {
+    if progress < FABRICATION_ENTER {
+        (progress / FABRICATION_ENTER).clamp(0.0, 1.0)
+    } else if progress > FABRICATION_EXIT {
+        ((1.0 - progress) / (1.0 - FABRICATION_EXIT)).clamp(0.0, 1.0)
+    } else { 1.0 }
+}
+
+fn fabrication_material(progress: f32) -> u32 {
+    let span = if progress > FABRICATION_EXIT { 0.34 } else { 0.82 };
+    (smooth_glow(fabrication_trace(progress)/span)*256.0).round() as u32
+}
+
+fn composite_fabrication(next: &mut [u8], old: &[u8], blueprint: &[u8],
+    progress: f32) {
+    if next.len() != old.len() || next.len() != blueprint.len() { return; }
+    if progress <= 0.0 { next.copy_from_slice(old); return; }
+    if progress >= 1.0 { return; }
+    let material = fabrication_material(progress);
+    let slate = [45u32, 35, 20, 255]; // Premultiplied BGRA, #14232d.
+    let entering = progress <= FABRICATION_ENTER;
+    let mut lut = [[0u8;256];4];
+    for c in 0..4 {
+        for (value,out) in lut[c].iter_mut().enumerate() {
+            *out = ((value as u32*(256-material)+slate[c]*material+128)/256) as u8;
+        }
+    }
+    for ((dst, from), ink) in next.chunks_exact_mut(4)
+        .zip(old.chunks_exact(4)).zip(blueprint.chunks_exact(4)) {
+        if ink[3] == 255 {
+            dst.copy_from_slice(ink);
+            continue;
+        }
+        let source = if entering { from } else { &*dst };
+        let base = [lut[0][source[0] as usize], lut[1][source[1] as usize],
+            lut[2][source[2] as usize], lut[3][source[3] as usize]];
+        if ink[3] == 0 {
+            dst.copy_from_slice(&base);
+            continue;
+        }
+        let inv_alpha = 255-u32::from(ink[3]);
+        for c in 0..4 {
+            dst[c] = (u32::from(ink[c])+(u32::from(base[c])*inv_alpha+127)/255).min(255) as u8;
+        }
+    }
+}
+
+// Paint the transition directly. Do not render an entire normal frame and
+// immediately cover it. Return false only when normal rendering is required.
+unsafe fn paint_fluent_reveal(bits: *mut u8, w: i32, h: i32, dpi: u32) -> bool {
+    FLUENT_REVEAL.with(|cell| {
+        let mut state = cell.borrow_mut();
+        let Some(r) = state.as_mut() else { return false; };
+        let progress = r.started.elapsed().as_secs_f32() / FLUENT_REVEAL_SECONDS;
+        if progress >= 1.0 { return false; }
+        let len = w as usize * h as usize * 4;
+        if r.width != w || r.height != h || r.dpi != dpi {
+            r.snapshot.clear();
+            r.target.clear();
+            r.target_key = None;
+            r.blueprint.clear();
+            r.width = w;
+            r.height = h;
+            r.dpi = dpi;
+        }
+        let trace_value = fabrication_trace(progress);
+        let trace = (trace_value * 256.0).round() as u32;
+        let material = fabrication_material(progress);
+        let solid = material == 256;
+        let forward_exit = progress > FABRICATION_EXIT;
+        let radius = if GLIDE_LAST.with(Cell::get).is_some() {
+            SLIDER_RADIUS.with(Cell::get)
+        } else { DISPLAY_RADIUS.with(Cell::get) };
+        let blueprint_key=RevealTargetKey::capture(radius);
+        if r.blueprint.len() != len || r.blueprint_dpi != dpi || r.blueprint_trace != trace
+            || r.blueprint_solid != solid || r.blueprint_exit != forward_exit
+            || r.blueprint_key.as_ref() != Some(&blueprint_key) {
+            r.blueprint.resize(len, 0);
+            if polish::draw_blueprint(r.blueprint.as_mut_ptr(), w, h, dpi, radius,
+                trace as f32 / 256.0, false, solid, forward_exit) {
+                r.blueprint_trace = trace;
+                r.blueprint_exit = forward_exit;
+                r.blueprint_solid = solid;
+                r.blueprint_dpi = dpi;
+                r.blueprint_key = Some(blueprint_key);
+            } else {
+                r.blueprint.clear();
+            }
+        }
+        let next = std::slice::from_raw_parts_mut(bits, len);
+        if solid && r.blueprint.len() == len {
+            // A completely opaque schematic requires neither normal-theme
+            // rendering nor per-pixel blending. Reuse its pixels at the hold.
+            next.copy_from_slice(&r.blueprint);
+            return true;
+        }
+        let fallback = r.blueprint.len() != len;
+        let entering = progress <= FABRICATION_ENTER;
+        if (entering || fallback) && r.snapshot.len() != len {
+            r.snapshot.resize(len,0);
+            if !polish::draw(r.snapshot.as_mut_ptr(),w,h,dpi,r.from,false) {
+                r.snapshot.clear();
+                return false;
+            }
+        }
+        if !entering || fallback {
+            let key = RevealTargetKey::capture(radius);
+            if r.target.len() != len || r.target_key.as_ref() != Some(&key) {
+                r.target.resize(len,0);
+                if !polish::draw(r.target.as_mut_ptr(),w,h,dpi,key.theme,key.mica) {
+                    r.target.clear();
+                    r.target_key = None;
+                    return false;
+                }
+                r.target_key = Some(key);
+            }
+            next.copy_from_slice(&r.target);
+        }
+        if fallback {
+            composite_fluent_reconstruction(next, &r.snapshot,w as usize,h as usize,progress,dpi);
+        } else {
+            // During exit, the old image is irrelevant. A valid same-length
+            // reference permits the compositor to use the cached target.
+            let old = if entering { &r.snapshot } else { &r.target };
+            composite_fabrication(next,old,&r.blueprint,progress);
+        }
+        true
+    })
+}
+fn fluent_theme() -> FluentTheme { FLUENT_THEME.with(Cell::get) }
+fn rgb_to_colorref(c: u32) -> u32 {
+    ((c & 255) << 16) | (c & 0xff00) | ((c >> 16) & 255)
+}
+#[repr(C)]
+struct ContrastState { size: u32, flags: u32, scheme: *mut u16 }
+#[link(name = "advapi32")]
+extern "system" {
+    fn RegGetValueW(key: *mut c_void, subkey: *const u16, value: *const u16,
+        flags: u32, kind: *mut u32, data: *mut c_void, size: *mut u32) -> i32;
+}
+#[link(name = "user32")]
+extern "system" {
+    #[link_name = "SystemParametersInfoW"]
+    fn arco_theme_spi(action: u32, param: u32, data: *mut c_void, flags: u32) -> i32;
+    #[link_name = "GetSysColor"]
+    fn arco_theme_color(index: i32) -> u32;
+}
+unsafe fn personalization_value(name: &str) -> Option<u32> {
+    let mut value = 0u32;
+    let mut size = 4u32;
+    let result = RegGetValueW(
+        (-2147483647isize) as *mut c_void, // HKEY_CURRENT_USER
+        wide(r"Software\Microsoft\Windows\CurrentVersion\Themes\Personalize").as_ptr(),
+        wide(name).as_ptr(), 0x10, ptr::null_mut(),
+        &mut value as *mut _ as *mut c_void, &mut size,
+    );
+    (result == 0 && size == 4).then_some(value)
+}
+unsafe fn update_fluent_theme(hwnd: HWND) {
+    let mut contrast = ContrastState { size: mem::size_of::<ContrastState>() as u32,
+        flags: 0, scheme: ptr::null_mut() };
+    let high = arco_theme_spi(0x0042, contrast.size, &mut contrast as *mut _ as *mut c_void, 0) != 0
+        && contrast.flags & 1 != 0;
+    let window = rgb_to_colorref(arco_theme_color(5)); // system window background
+    let dark = personalization_value("AppsUseLightTheme")
+        .map(|v| v == 0).unwrap_or(window & 255 < 128);
+    let mut theme = if dark { DARK_THEME } else { LIGHT_THEME };
+    if high {
+        let color = |index| rgb_to_colorref(arco_theme_color(index));
+        theme = FluentTheme {
+            dark: window & 255 < 128, high_contrast: true,
+            base: window, surface: window, stroke: color(8), text: color(8),
+            secondary: color(8), control: window, hover: window,
+            pressed: window, accent: color(13), on_accent: color(14),
+            track: color(8), zone: window, thumb: window,
+        };
+    }
+    let previous = FLUENT_THEME.with(|v| v.replace(theme));
+    let ready = FLUENT_THEME_READY.with(|v| v.replace(true));
+    let animations_allowed = private_motion_allowed();
+    if high {
+        reset_private_view(hwnd);
+    } else if !animations_allowed && private_view_visible() {
+        let mut s = PRIVATE_VIEW.with(Cell::get);
+        s.transition = None;
+        PRIVATE_VIEW.with(|v| v.set(s));
+        PRIVATE_DRAW.with(|v| *v.borrow_mut() = Vec::new());
+        if !s.active || SetTimer(hwnd, PRIVATE_VIEW_TIMER, 1000, None) == 0 {
+            reset_private_view(hwnd);
+        }
+    }
+    if !animations_allowed || high || previous.high_contrast != theme.high_contrast || private_view_visible() {
+        stop_fluent_reveal(hwnd);
+    } else if ready && previous.dark != theme.dark && IsWindowVisible(hwnd) != 0 && IsIconic(hwnd) == 0 {
+        start_fluent_reveal(hwnd, previous);
+    }
+    let transparency = personalization_value("EnableTransparency").unwrap_or(1) != 0;
+    let dark_mode: i32 = (theme.dark && !high) as i32;
+    let rounded: i32 = 2;
+    DwmSetWindowAttribute(hwnd, 20, &dark_mode as *const _ as *const c_void, 4);
+    DwmSetWindowAttribute(hwnd, 33, &rounded as *const _ as *const c_void, 4);
+    // Windows 11 22H2+ supports the documented system backdrop attribute.
+    let backdrop: i32 = if transparency && !high { 2 } else { 1 };
+    let backdrop_ok = DwmSetWindowAttribute(hwnd, 38, &backdrop as *const _ as *const c_void, 4) >= 0;
+    // 24H2+ supports premultiplied redirection alpha. On older builds the
+    // client is deliberately solid, with native Mica still requested for the frame.
+    let alpha: i32 = (backdrop == 2 && backdrop_ok) as i32;
+    let alpha_ok = DwmSetWindowAttribute(hwnd, 39, &alpha as *const _ as *const c_void, 4) >= 0;
+    FLUENT_MICA_ALPHA.with(|v| v.set(alpha != 0 && alpha_ok));
+    InvalidateRect(hwnd, ptr::null(), 0);
+}
+unsafe fn disable_fluent_alpha(hwnd: HWND) {
+    let off: i32 = 0;
+    DwmSetWindowAttribute(hwnd, 39, &off as *const _ as *const c_void, 4);
+    FLUENT_MICA_ALPHA.with(|v| v.set(false));
+}
+
+// Arco Design Foundations. All coordinates below are logical 96-DPI DIPs.
+// Physical desktop overlay radii are still controlled by the existing model.
+mod design {
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    pub(super) struct DipRect {
+        pub x: i32, pub y: i32, pub w: i32, pub h: i32,
+    }
+    impl DipRect {
+        pub const fn new(x:i32,y:i32,w:i32,h:i32) -> Self { Self { x,y,w,h } }
+        pub const fn right(self) -> i32 { self.x+self.w }
+        pub const fn bottom(self) -> i32 { self.y+self.h }
+        pub const fn cx(self) -> i32 { self.x+self.w/2 }
+        pub const fn inset(self,n:i32) -> Self {
+            Self::new(self.x+n,self.y+n,self.w-2*n,self.h-2*n)
+        }
+        pub const fn contains(self,x:i32,y:i32) -> bool {
+            x>=self.x && x<self.right() && y>=self.y && y<self.bottom()
+        }
+    }
+    pub const S4:i32=4;
+    pub const S8:i32=8;
+    pub const S12:i32=12;
+    pub const S16:i32=16;
+    pub const S24:i32=24;
+    pub const S32:i32=32;
+    pub const SETTINGS_WIDTH:i32=900;
+    pub const SETTINGS_HEIGHT:i32=490;
+    pub const MARGIN:i32=S24;
+    pub const COLUMN_GAP:i32=S24;
+    pub const CARD_GAP:i32=S12;
+    pub const CARD_PADDING:i32=S16;
+    pub const CARD_RADIUS:i32=S8;
+    pub const CONTROL_RADIUS:i32=S4;
+    pub const STROKE:i32=1;
+    pub const TITLE_Y:i32=10; // Optical, not structural, alignment.
+    pub const SECTION_Y:i32=44;
+    pub const DISPLAY_LABEL:&str="Display";
+    pub const APPEARANCE_LABEL:&str="Appearance";
+    pub const POWER_LABEL:&str="Rounded corners";
+    pub const POWER_DESCRIPTION:&str="Soften the edges of this display";
+    pub const RADIUS_LABEL:&str="Corner radius";
+    pub const RADIUS_DESCRIPTION:&str="Adjust the corner curvature";
+    pub const AMBIENT_LABEL:&str="Ambient Awareness";
+    pub const AMBIENT_DESCRIPTION:&str="Show device and connection activity";
+    pub const PREVIEW_LABEL:&str="Live display preview";
+    pub const RESET_LABEL:&str="Restore default";
+    pub const GUIDE_LABELS:[&str;4]=["Microphone","Camera","Battery / power","Connectivity"];
+    pub const TITLE_SIZE:f32=28.;
+    pub const SECTION_SIZE:f32=14.;
+    pub const HEADING_SIZE:f32=16.;
+    pub const BODY_SIZE:f32=14.;
+    pub const CAPTION_SIZE:f32=12.;
+    pub const TITLE_REGION:DipRect=DipRect::new(MARGIN,TITLE_Y,76,33);
+    pub const TOP:i32=SECTION_Y+S32;
+    pub const PREVIEW_WIDTH:i32=420;
+    pub const CONTROL_X:i32=MARGIN+PREVIEW_WIDTH+COLUMN_GAP;
+    pub const CONTROL_WIDTH:i32=SETTINGS_WIDTH-MARGIN-CONTROL_X;
+    pub const POWER_CARD:DipRect=DipRect::new(CONTROL_X,TOP,CONTROL_WIDTH,72);
+    pub const RADIUS_CARD:DipRect=DipRect::new(CONTROL_X,POWER_CARD.bottom()+CARD_GAP,CONTROL_WIDTH,140);
+    pub const AMBIENT_CARD:DipRect=DipRect::new(CONTROL_X,RADIUS_CARD.bottom()+CARD_GAP,CONTROL_WIDTH,64);
+    pub const RESET_CARD:DipRect=DipRect::new(CONTROL_X,AMBIENT_CARD.bottom()+CARD_GAP,CONTROL_WIDTH,52);
+    pub const DISPLAY_CARD:DipRect=DipRect::new(MARGIN,TOP,PREVIEW_WIDTH,RESET_CARD.bottom()-TOP);
+    pub const CARDS:[DipRect;5]=[DISPLAY_CARD,POWER_CARD,RADIUS_CARD,AMBIENT_CARD,RESET_CARD];
+    pub const SELECTOR:DipRect=DipRect::new(DISPLAY_CARD.x+CARD_PADDING,TOP+S12,
+        DISPLAY_CARD.w-2*CARD_PADDING,S32);
+    pub const PANEL_X:i32=CONTROL_X+CARD_PADDING;
+    pub const SLIDER_END:i32=POWER_CARD.right()-CARD_PADDING;
+    pub const SLIDER_WIDTH:i32=SLIDER_END-PANEL_X;
+    pub const TRACK_Y:i32=RADIUS_CARD.y+84;
+    pub const TRACK_H:i32=S4;
+    pub const ZONE_OUTSET:i32=5;
+    pub const ZONE_H:i32=TRACK_H+2*ZONE_OUTSET;
+    pub const ZONE_RADIUS:i32=3;
+    pub const TICK_OFFSET:i32=S12;
+    pub const TICK_SHORT:i32=S4;
+    pub const TICK_LONG:i32=7;
+    pub const THUMB_DIA:i32=20;
+    pub const THUMB_INNER:i32=THUMB_DIA-2*STROKE;
+    pub const SWITCH_W:i32=42;
+    pub const SWITCH_H:i32=22;
+    pub const SWITCH_KNOB:i32=S16;
+    pub const SWITCH_INSET:i32=(SWITCH_H-SWITCH_KNOB)/2;
+    pub const VALUE_FIELD:DipRect=DipRect::new(SLIDER_END-62,RADIUS_CARD.y+S12,62,28);
+    pub const RESET_BUTTON:DipRect=DipRect::new(PANEL_X,RESET_CARD.y+(RESET_CARD.h-S32)/2,156,S32);
+    pub const RESET_ICON_X:i32=11;
+    pub const RESET_ICON_Y:i32=8;
+    pub const RESET_ICON_DIA:f32=13.;
+    pub const RESET_ICON_START:f32=205.;
+    pub const RESET_ICON_SWEEP:f32=285.;
+    pub const RESET_TEXT_X:i32=31;
+    pub const RESET_TEXT_Y:i32=7;
+    pub fn reset_arrow_lines() -> [(f32,f32,f32,f32);2] {
+        let x=(RESET_BUTTON.x+RESET_ICON_X) as f32;
+        let y=(RESET_BUTTON.y+13) as f32;
+        [(x,y,x,y-6.),(x,y,x+6.,y)]
+    }
+    pub const RESET_HIT:DipRect=DipRect::new(RESET_BUTTON.x,RESET_BUTTON.y-S4,RESET_BUTTON.w,RESET_BUTTON.h+S4);
+    pub const SLIDER_HIT:DipRect=DipRect::new(PANEL_X-S8,TRACK_Y-14,SLIDER_WIDTH+2*S8,33);
+    pub const FOOTER_Y:i32=RESET_CARD.bottom()+S12;
+    pub const FOOTER_TEXT_Y:i32=FOOTER_Y+S12;
+    pub const BEZEL:i32=2;
+    pub const BODY_RADIUS:i32=3;
+    pub const SCREEN_MIN_RADIUS:f32=1.;
+    pub const STAND_RADIUS:i32=2;
+    pub const SCREEN_W_I:i32=362;
+    pub const SCREEN_H_I:i32=205;
+    pub const BODY:DipRect=DipRect::new(DISPLAY_CARD.cx()-SCREEN_W_I/2-BEZEL,
+        SELECTOR.bottom()+S16,SCREEN_W_I+2*BEZEL,SCREEN_H_I+2*BEZEL);
+    pub const SCREEN:DipRect=BODY.inset(BEZEL);
+    pub const STEM:DipRect=DipRect::new(DISPLAY_CARD.cx()-15,SCREEN.bottom(),30,34);
+    pub const STAND:DipRect=DipRect::new(DISPLAY_CARD.cx()-79,STEM.bottom(),158,5);
+    pub const SCREEN_X:f32=SCREEN.x as f32;
+    pub const SCREEN_Y:f32=SCREEN.y as f32;
+    pub const SCREEN_W:f32=SCREEN.w as f32;
+    pub const SCREEN_H:f32=SCREEN.h as f32;
+    pub const fn switch_box(card:DipRect) -> DipRect {
+        DipRect::new(SLIDER_END-SWITCH_W,card.y+(card.h-SWITCH_H)/2,SWITCH_W,SWITCH_H)
+    }
+    pub const fn switch_knob(switch:DipRect,active:bool) -> DipRect {
+        DipRect::new(if active {switch.right()-SWITCH_INSET-SWITCH_KNOB} else {switch.x+SWITCH_INSET},
+            switch.y+SWITCH_INSET,SWITCH_KNOB,SWITCH_KNOB)
+    }
+    pub fn thumb_core(drag:bool,hover:bool) -> f32 {
+        if drag { 10. } else if hover { 14. } else { 12. }
+    }
+}
+use design::*;
 const PREVIEW_BEZEL: u32 = 0x090b0e;
-const PANEL_X: i32 = 484;
-const SLIDER_WIDTH: i32 = 372;
-const SLIDER_END: i32 = PANEL_X + SLIDER_WIDTH;
-const TRACK_Y: i32 = 244;
+
+fn display_selector_text() -> String {
+    let caption=display_caption();
+    let caption=caption.trim_end_matches('▾').trim_end();
+    if caption.chars().count()>39 {
+        format!("{}…",caption.chars().take(38).collect::<String>())
+    } else { caption.to_owned() }
+}
+fn radius_value_text() -> String {
+    format!("{} px",SLIDER_RADIUS.with(Cell::get).round() as i32)
+}
+fn settings_status_text(enabled:bool) -> &'static str {
+    if enabled { "Active" } else { "Disabled" }
+}
+fn settings_close_text() -> &'static str {
+    if TRAY.with(Cell::get) { "Close to keep running" } else { "Close to exit" }
+}
 
 fn slider_position(radius: f32) -> f32 {
     PANEL_X as f32 + radius * SLIDER_WIDTH as f32 / 35.0
 }
 
 fn hit(x: i32, y: i32) -> i32 {
-    let inside = |a, b, c, d| x >= a && x < c && y >= b && y < d;
-    if inside(468, 76, 872, 146) {
-        3
-    } else if inside(40, 90, 428, 120) {
-        13
-    } else if inside(468, 310, 872, 374) {
-        12
-    } else if inside(484, 390, 640, 424) {
-        4
-    } else if inside(PANEL_X - 8, TRACK_Y - 14, SLIDER_END + 8, TRACK_Y + 19) {
-        6
-    } else {
-        0
-    }
+    if POWER_CARD.contains(x,y) { 3 }
+    else if SELECTOR.contains(x,y) { 13 }
+    else if AMBIENT_CARD.contains(x,y) { 12 }
+    else if RESET_HIT.contains(x,y) { 4 }
+    else if SLIDER_HIT.contains(x,y) { 6 }
+    else { 0 }
 }
 unsafe fn activate(id: i32) {
     match id {
-        13 => display_menu(SETTINGS.with(Cell::get)),
+        13 => { display_menu(SETTINGS.with(Cell::get)); private_activity(None); },
         3 => toggle_overlay(),
         4 => restore_default(),
         12 => {
@@ -2024,6 +3130,18 @@ unsafe fn activate(id: i32) {
 
 unsafe extern "system" fn settings_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
     match msg {
+        SESSION_CHANGE_MSG => {
+            match wp {
+                SESSION_UNLOCK => begin_arrival(hwnd),
+                SESSION_LOCK => cancel_arrival(hwnd, true),
+                _ => {}
+            }
+            0
+        }
+        WM_TIMER if wp == ARRIVAL_TIMER => {
+            arrival_tick(hwnd);
+            0
+        }
         WM_DISPLAYCHANGE => {
             if SetTimer(hwnd, DISPLAY_REFRESH_TIMER, 200, None) == 0 {
                 refresh_displays();
@@ -2052,6 +3170,20 @@ unsafe extern "system" fn settings_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LP
         }
         SHOW_SETTINGS_MSG => {
             show_settings(hwnd);
+            0
+        }
+        MOTION_MSG => {
+            if MOTION_CLOCK.with(|c| c.borrow().is_none()) { return 0; }
+            let before = DISPLAY_RADIUS.with(Cell::get);
+            if GLIDE_LAST.with(Cell::get).is_some() { glide_tick(hwnd); }
+            if before == DISPLAY_RADIUS.with(Cell::get) { radius_guide_tick(hwnd); }
+            if PRIVACY_DIRTY.with(Cell::get) { repaint_displays(false, true); PRIVACY_DIRTY.with(|v| v.set(privacy_animating())); }
+            if GLIDE_LAST.with(Cell::get).is_none() && RADIUS_GUIDE.with(Cell::get).is_none() && !privacy_animating() { stop_motion_clock(); }
+            else { MOTION_CLOCK.with(|c| { if let Some(clock) = c.borrow().as_ref() { clock.pending.store(false, std::sync::atomic::Ordering::Release); } }); }
+            0
+        }
+        WM_TIMER if wp == RADIUS_GUIDE_TIMER => {
+            radius_guide_tick(hwnd);
             0
         }
         WM_TIMER if wp == GLIDE_TIMER => {
@@ -2089,6 +3221,28 @@ unsafe extern "system" fn settings_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LP
             }
             0
         }
+        WM_TIMER if wp == PRIVATE_VIEW_TIMER => {
+            private_view_tick(hwnd);
+            0
+        }
+        WM_SHOWWINDOW if wp == 0 => {
+            stop_fluent_reveal(hwnd);
+            reset_private_view(hwnd);
+            DefWindowProcW(hwnd, msg, wp, lp)
+        }
+        WM_SIZE if wp == SIZE_MINIMIZED as usize => {
+            stop_fluent_reveal(hwnd);
+            reset_private_view(hwnd);
+            DefWindowProcW(hwnd, msg, wp, lp)
+        }
+        WM_TIMER if wp == FLUENT_REVEAL_TIMER => {
+            fluent_reveal_tick(hwnd);
+            0
+        }
+        WM_SETTINGCHANGE | WM_THEMECHANGED | WM_SYSCOLORCHANGE | 0x031E => {
+            update_fluent_theme(hwnd);
+            DefWindowProcW(hwnd, msg, wp, lp)
+        }
         WM_DPICHANGED => {
             let suggested = lp as *const RECT;
             if !suggested.is_null() {
@@ -2116,6 +3270,8 @@ unsafe extern "system" fn settings_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LP
         }
         WM_LBUTTONDOWN => {
             let (x, y) = mouse_xy(hwnd, lp);
+            private_activity(None);
+            private_title_down(x, y);
             let id = hit(x, y);
             HOVER.with(|v| v.set(id));
             if id == 6 {
@@ -2125,6 +3281,7 @@ unsafe extern "system" fn settings_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LP
                 SLIDER_ANIMATION.with(|v| v.set(None));
                 CORNER_BURST.with(|v| v.set(None));
                 DRAG.with(|v| v.set(true));
+                begin_radius_guide(hwnd);
                 SetCapture(hwnd);
                 slider_at(x);
             } else if id != 0 {
@@ -2136,6 +3293,7 @@ unsafe extern "system" fn settings_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LP
         }
         WM_MOUSEMOVE => {
             let (x, y) = mouse_xy(hwnd, lp);
+            private_activity(Some((x,y)));
             let id = hit(x, y);
             if HOVER.with(|v| v.replace(id)) != id {
                 refresh_ui();
@@ -2163,10 +3321,13 @@ unsafe extern "system" fn settings_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LP
         }
         WM_LBUTTONUP => {
             let (x, y) = mouse_xy(hwnd, lp);
+            private_activity(None);
+            private_title_up(hwnd, x, y);
             let id = hit(x, y);
             let p = PRESSED.with(|v| v.replace(0));
             if DRAG.with(|d| d.replace(false)) {
                 slider_at(x);
+                release_radius_guide(hwnd);
                 release_glide(hwnd);
                 ReleaseCapture();
             } else if p != 0 {
@@ -2178,15 +3339,28 @@ unsafe extern "system" fn settings_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LP
             refresh_ui();
             0
         }
-        WM_CAPTURECHANGED => {
+        WM_CANCELMODE | WM_CAPTURECHANGED => {
+            PRIVATE_VIEW.with(|v| { let mut s = v.get(); s.title_down = false; s.clicks = 0; s.last_click = None; v.set(s); });
             PRESSED.with(|v| v.set(0));
             if DRAG.with(|d| d.replace(false)) {
+                release_radius_guide(hwnd);
                 release_glide(hwnd);
             }
             refresh_ui();
             0
         }
+        WM_ENTERMENULOOP => {
+            PRIVATE_VIEW.with(|v| { let mut s = v.get(); s.menu_open = true; v.set(s); });
+            private_activity(None);
+            DefWindowProcW(hwnd, msg, wp, lp)
+        }
+        WM_EXITMENULOOP => {
+            PRIVATE_VIEW.with(|v| { let mut s = v.get(); s.menu_open = false; v.set(s); });
+            private_activity(None);
+            DefWindowProcW(hwnd, msg, wp, lp)
+        }
         WM_KEYDOWN => {
+            private_activity(None);
             let r = RADIUS.with(Cell::get);
             match wp {
                 0x25 | 0x28 => {
@@ -2230,6 +3404,10 @@ unsafe extern "system" fn settings_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LP
             }
             0
         }
+        WM_COMMAND if wp & 0xffff == 215 => {
+            begin_arrival(hwnd);
+            0
+        }
         WM_COMMAND if (210..=214).contains(&(wp & 0xffff)) => {
             let id = wp & 0xffff;
             TEST_FLAGS.with(|v| {
@@ -2270,6 +3448,7 @@ unsafe extern "system" fn settings_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LP
             0
         }
         WM_CLOSE => {
+            reset_private_view(hwnd);
             if TRAY.with(Cell::get) {
                 ShowWindow(hwnd, SW_HIDE);
             } else {
@@ -2278,6 +3457,15 @@ unsafe extern "system" fn settings_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LP
             0
         }
         WM_DESTROY => {
+            cancel_arrival(hwnd, false);
+            if ARRIVAL_REGISTERED.with(|r| r.replace(false)) {
+                WTSUnRegisterSessionNotification(hwnd);
+            }
+            stop_motion_clock();
+            stop_fluent_reveal(hwnd);
+            KillTimer(hwnd, RADIUS_GUIDE_TIMER);
+            reset_private_view(hwnd);
+            RADIUS_GUIDE.with(|v| v.set(None));
             stop_glide(hwnd);
             KillTimer(hwnd, ZORDER_TIMER);
             ZORDER_PENDING.with(|p| p.set(false));
@@ -2349,9 +3537,7 @@ unsafe fn slider_at(x: i32) {
     let hwnd = SETTINGS.with(Cell::get);
     if GLIDE_LAST.with(Cell::get).is_none() {
         GLIDE_LAST.with(|v| v.set(Some(std::time::Instant::now())));
-        if SetTimer(hwnd, GLIDE_TIMER, 16, None) == 0 {
-            apply_radius(raw.round() as i32);
-        }
+        start_motion_clock(hwnd);
     }
 }
 unsafe fn refresh_ui() {
@@ -2450,7 +3636,8 @@ unsafe fn paint_preview_legacy(hwnd: HWND) {
         return;
     }
     let old_buffer = SelectObject(dc, buffer);
-    let bg = CreateSolidBrush(SETTINGS_BACKGROUND);
+    let theme = fluent_theme();
+    let bg = CreateSolidBrush(rgb_to_colorref(theme.base));
     FillRect(dc, &rect, bg);
     DeleteObject(bg);
     let dpi = window_dpi(hwnd);
@@ -2458,7 +3645,7 @@ unsafe fn paint_preview_legacy(hwnd: HWND) {
     SetWindowExtEx(dc, 96, 96, ptr::null_mut());
     SetViewportExtEx(dc, dpi as i32, dpi as i32, ptr::null_mut());
     let enabled = ENABLED.with(Cell::get);
-    let (w, h) = (380i32, 218i32);
+    let (w,h)=(SCREEN.w,SCREEN.h);
     let mut pixels = vec![0u32; (w * h) as usize];
     let rad = DISPLAY_RADIUS.with(Cell::get);
     for y in 0..h {
@@ -2467,12 +3654,12 @@ unsafe fn paint_preview_legacy(hwnd: HWND) {
             let center_y = y as f32 + 0.5;
             let index = (y * w + x) as usize;
             pixels[index] =
-                if !is_inside_rounded_rect(center_x, center_y, w, h, PREVIEW_BEZEL_RADIUS) {
+                if !is_inside_rounded_rect(center_x, center_y, w, h, SCREEN_MIN_RADIUS) {
                     PREVIEW_BEZEL
-                } else if !is_inside_rounded_rect(center_x, center_y, w, h, rad) {
+                } else if !is_inside_rounded_rect(center_x, center_y, w, h, rad.max(SCREEN_MIN_RADIUS)) {
                     0x050505
                 } else {
-                    preview_color(x, y, y as f32 / 217.0)
+                    preview_color(x, y, y as f32 / (h-1) as f32)
                 };
         }
     }
@@ -2483,14 +3670,16 @@ unsafe fn paint_preview_legacy(hwnd: HWND) {
     info.bmiHeader.biPlanes = 1;
     info.bmiHeader.biBitCount = 32;
     info.bmiHeader.biCompression = BI_RGB;
-    shape(dc, 40, 128, 388, 226, 20, 0x433a33);
-    shape(dc, 42, 130, 384, 222, 16, 0x0e0b09);
-    shape(dc, 210, 350, 44, 23, 6, 0x433a33);
-    shape(dc, 151, 389, 118, 7, 7, 0x554941);
+    for b in CARDS {
+        shape(dc,b.x,b.y,b.w,b.h,2*CARD_RADIUS,rgb_to_colorref(theme.surface));
+    }
+    for (b,r,c) in [(STEM,STAND_RADIUS,0x433a33),(STAND,STAND_RADIUS,0x554941),(BODY,BODY_RADIUS,0x433a33),(BODY.inset(STROKE),BODY_RADIUS-STROKE,0x0e0b09)] {
+        shape(dc,b.x,b.y,b.w,b.h,2*r,c);
+    }
     StretchDIBits(
         dc,
-        PREVIEW_X,
-        PREVIEW_Y,
+        SCREEN.x,
+        SCREEN.y,
         w,
         h,
         0,
@@ -2509,14 +3698,14 @@ unsafe fn paint_preview_legacy(hwnd: HWND) {
         let c = ambient_center(rad).round() as i32;
         for i in 0..4 {
             let x = if i % 2 == 0 {
-                PREVIEW_X + c
+                SCREEN.x + c
             } else {
-                PREVIEW_X + 379 - c
+                SCREEN.right()-1-c
             };
             let y = if i < 2 {
-                PREVIEW_Y + c
+                SCREEN.y + c
             } else {
-                PREVIEW_Y + 217 - c
+                SCREEN.bottom()-1-c
             };
             let d = (ambient_center(rad).min(3.) * opacity).round() as i32;
             if d > 0 {
@@ -2548,21 +3737,26 @@ unsafe fn paint_preview_legacy(hwnd: HWND) {
             SetTextAlign(dc, align);
         }
     }
-    shape(dc, 452, 76, 1, 362, 0, 0x38332e);
-    words(dc, PREVIEW_X, 96, &display_caption(), 15, 500, 0xf5bd82);
-    words(dc, PANEL_X, 89, "Rounded corners", 17, 500, 0xeeeeee);
-    words(dc, PANEL_X, 171, "Corner radius", 17, 500, 0xeeeeee);
+    words(dc,MARGIN,TITLE_Y,"Arco",TITLE_SIZE as i32,600,rgb_to_colorref(theme.text));
+    words(dc,MARGIN,SECTION_Y,"Display",SECTION_SIZE as i32,400,rgb_to_colorref(theme.secondary));
+    words(dc,CONTROL_X,SECTION_Y,"Appearance",SECTION_SIZE as i32,400,rgb_to_colorref(theme.secondary));
+    shape(dc,SELECTOR.x,SELECTOR.y,SELECTOR.w,SELECTOR.h,2*CONTROL_RADIUS,rgb_to_colorref(theme.control));
+    words(dc,SELECTOR.x+10,SELECTOR.y+8,&display_caption(),BODY_SIZE as i32,500,rgb_to_colorref(theme.accent));
+    words(dc,PANEL_X,POWER_CARD.y+S12,"Rounded corners",HEADING_SIZE as i32,500,rgb_to_colorref(theme.text));
+    words(dc,PANEL_X,RADIUS_CARD.y+S12,"Corner radius",HEADING_SIZE as i32,500,rgb_to_colorref(theme.text));
+    shape(dc,VALUE_FIELD.x,VALUE_FIELD.y,VALUE_FIELD.w,VALUE_FIELD.h,2*CONTROL_RADIUS,rgb_to_colorref(theme.control));
+    words(dc,VALUE_FIELD.x+S8,VALUE_FIELD.y+5,&format!("{} px",SLIDER_RADIUS.with(Cell::get).round() as i32),BODY_SIZE as i32,500,rgb_to_colorref(theme.text));
     let position = slider_position(SLIDER_RADIUS.with(Cell::get)).round() as i32;
     let zone = slider_position(AMBIENT_MIN_RADIUS).round() as i32;
-    shape(dc, PANEL_X, TRACK_Y, SLIDER_WIDTH, 6, 6, 0x59524d);
+    shape(dc,PANEL_X,TRACK_Y,SLIDER_WIDTH,TRACK_H,TRACK_H,rgb_to_colorref(theme.track));
     shape(
         dc,
         zone,
         TRACK_Y,
         SLIDER_END - zone,
-        6,
-        6,
-        if enabled { 0xba8852 } else { 0x625850 },
+        TRACK_H,
+        TRACK_H,
+        if enabled { rgb_to_colorref(theme.accent) } else { rgb_to_colorref(theme.zone) },
     );
     shape(
         dc,
@@ -2571,7 +3765,7 @@ unsafe fn paint_preview_legacy(hwnd: HWND) {
         2,
         14,
         0,
-        if enabled { 0xf5bd82 } else { 0x86796c },
+        if enabled { rgb_to_colorref(theme.accent) } else { rgb_to_colorref(theme.track) },
     );
     words(
         dc,
@@ -2580,57 +3774,33 @@ unsafe fn paint_preview_legacy(hwnd: HWND) {
         "Ambient zone",
         12,
         400,
-        if enabled { 0xf5bd82 } else { 0xaaaaaa },
+        if enabled { rgb_to_colorref(theme.accent) } else { rgb_to_colorref(theme.secondary) },
     );
-    shape(dc, position - 8, TRACK_Y - 5, 16, 16, 16, 0xf2f0ef);
-    words(dc, PANEL_X, 263, "Square", 12, 400, 0xaaaaaa);
+    shape(dc,position-THUMB_DIA/2,TRACK_Y+TRACK_H/2-THUMB_DIA/2,THUMB_DIA,THUMB_DIA,THUMB_DIA,rgb_to_colorref(theme.thumb));
+    words(dc,PANEL_X,TRACK_Y+19,"0 px",CAPTION_SIZE as i32,400,rgb_to_colorref(theme.secondary));
     let align = SetTextAlign(dc, 2);
-    words(dc, SLIDER_END, 263, "Rounded", 12, 400, 0xaaaaaa);
+    words(dc,SLIDER_END,TRACK_Y+19,"35 px",CAPTION_SIZE as i32,400,rgb_to_colorref(theme.secondary));
     SetTextAlign(dc, align);
-    words(dc, PANEL_X, 321, "Ambient Awareness", 17, 500, 0xeeeeee);
-    for (y, active) in [(94, enabled), (327, AMBIENT_ENABLED.with(Cell::get))] {
-        shape(
-            dc,
-            SLIDER_END - 42,
-            y,
-            42,
-            24,
-            24,
-            if active { 0xd99152 } else { 0x59524d },
-        );
-        shape(
-            dc,
-            SLIDER_END - if active { 21 } else { 39 },
-            y + 3,
-            18,
-            18,
-            18,
-            0xf2f0ef,
-        );
+    words(dc,PANEL_X,AMBIENT_CARD.y+S12,"Ambient Awareness",HEADING_SIZE as i32,500,rgb_to_colorref(theme.text));
+    for (b,active) in [(POWER_CARD,enabled),(AMBIENT_CARD,AMBIENT_ENABLED.with(Cell::get))] {
+        let sw=switch_box(b);
+        let knob=switch_knob(sw,active);
+        shape(dc,sw.x,sw.y,sw.w,sw.h,SWITCH_H,rgb_to_colorref(if active {theme.accent} else {theme.track}));
+        shape(dc,knob.x,knob.y,knob.w,knob.h,SWITCH_KNOB,rgb_to_colorref(theme.thumb));
     }
-    words(
-        dc,
-        PANEL_X,
-        400,
-        "Restore default",
-        14,
-        400,
-        if HOVER.with(Cell::get) == 4 {
-            0xffffff
-        } else {
-            0xf5bd82
-        },
-    );
-    words(dc, PREVIEW_X, 464, APP_VERSION, 12, 400, 0xaaaaaa);
+    shape(dc,RESET_BUTTON.x,RESET_BUTTON.y,RESET_BUTTON.w,RESET_BUTTON.h,2*CONTROL_RADIUS,rgb_to_colorref(theme.control));
+    words(dc,RESET_BUTTON.x+S12,RESET_BUTTON.y+7,"Restore default",BODY_SIZE as i32,400,
+        rgb_to_colorref(if HOVER.with(Cell::get)==4 {theme.text} else {theme.accent}));
+    words(dc,MARGIN,FOOTER_TEXT_Y,APP_VERSION,CAPTION_SIZE as i32,400,rgb_to_colorref(theme.secondary));
     let align = SetTextAlign(dc, 2);
     words(
         dc,
         SLIDER_END,
-        464,
+        FOOTER_TEXT_Y,
         "Close to keep running",
         12,
         400,
-        0xaaaaaa,
+        rgb_to_colorref(theme.secondary),
     );
     SetTextAlign(dc, align);
     SetMapMode(dc, MM_TEXT);
@@ -2663,7 +3833,11 @@ mod polish {
     extern "system" {
         fn GdiplusStartup(token: *mut usize, input: *const Startup, output: P) -> i32;
         fn GdiplusShutdown(token: usize);
-        fn GdipCreateFromHDC(dc: HDC, g: *mut P) -> i32;
+        fn GdipCreateBitmapFromScan0(w: i32, h: i32, stride: i32, format: i32,
+            scan: *mut u8, bitmap: *mut P) -> i32;
+        fn GdipGetImageGraphicsContext(image: P, g: *mut P) -> i32;
+        fn GdipDisposeImage(image: P) -> i32;
+        fn GdipDrawLine(g: P, pen: P, x1: f32, y1: f32, x2: f32, y2: f32) -> i32;
         fn GdipDeleteGraphics(g: P) -> i32;
         fn GdipScaleWorldTransform(g: P, x: f32, y: f32, order: i32) -> i32;
         fn GdipSetInterpolationMode(g: P, mode: i32) -> i32;
@@ -2682,6 +3856,7 @@ mod polish {
         fn GdipAddPathArc(p: P, x: f32, y: f32, w: f32, h: f32, start: f32, sweep: f32) -> i32;
         fn GdipClosePathFigure(p: P) -> i32;
         fn GdipFillPath(g: P, b: P, p: P) -> i32;
+        fn GdipDrawPath(g: P, pen: P, p: P) -> i32;
         fn GdipFillRectangle(g: P, b: P, x: f32, y: f32, w: f32, h: f32) -> i32;
         fn GdipCreateFontFamilyFromName(name: *const u16, collection: P, f: *mut P) -> i32;
         fn GdipDeleteFontFamily(f: P) -> i32;
@@ -2690,6 +3865,11 @@ mod polish {
         fn GdipCreateStringFormat(attributes: i32, language: u16, format: *mut P) -> i32;
         fn GdipSetStringFormatAlign(format: P, align: i32) -> i32;
         fn GdipDeleteStringFormat(format: P) -> i32;
+        fn GdipSaveGraphics(g: P, state: *mut u32) -> i32;
+        fn GdipRestoreGraphics(g: P, state: u32) -> i32;
+        fn GdipSetClipRect(g: P, x: f32, y: f32, w: f32, h: f32, mode: i32) -> i32;
+        fn GdipMeasureString(g: P, text: *const u16, len: i32, font: P, rect: *const R,
+            format: P, bounds: *mut R, fitted: *mut i32, lines: *mut i32) -> i32;
         fn GdipDrawString(
             g: P,
             text: *const u16,
@@ -2700,6 +3880,35 @@ mod polish {
             brush: P,
         ) -> i32;
 
+    }
+    thread_local! {
+        static REVEAL_GDI_TOKEN: Cell<usize> = const { Cell::new(0) };
+    }
+    unsafe fn startup_token() -> Option<usize> {
+        let mut token = 0;
+        (GdiplusStartup(&mut token, &Startup { version: 1, callback: ptr::null_mut(),
+            background: 0, codecs: 0 }, ptr::null_mut()) == 0).then_some(token)
+    }
+    pub(super) unsafe fn begin_reveal_session() {
+        REVEAL_GDI_TOKEN.with(|v| {
+            if v.get() == 0 { if let Some(token) = startup_token() { v.set(token); } }
+        });
+    }
+    pub(super) unsafe fn end_reveal_session() {
+        let token = REVEAL_GDI_TOKEN.with(|v| v.replace(0));
+        if token != 0 { GdiplusShutdown(token); }
+    }
+    struct GdiLease(usize);
+    impl GdiLease {
+        unsafe fn acquire() -> Option<Self> {
+            if REVEAL_GDI_TOKEN.with(Cell::get) != 0 { Some(Self(0)) }
+            else { startup_token().map(Self) }
+        }
+    }
+    impl Drop for GdiLease {
+        fn drop(&mut self) {
+            if self.0 != 0 { unsafe { GdiplusShutdown(self.0); } }
+        }
     }
     unsafe fn path(x: f32, y: f32, w: f32, h: f32, r: f32) -> P {
         let mut p = ptr::null_mut();
@@ -2715,8 +3924,12 @@ mod polish {
         p
     }
     unsafe fn rect(g: P, x: f32, y: f32, w: f32, h: f32, r: f32, color: u32) {
+        fill(g, x, y, w, h, r, 0xff000000 | color);
+    }
+    unsafe fn fill(g: P, x: f32, y: f32, w: f32, h: f32, r: f32, color: u32) {
+        if w <= 0. || h <= 0. { return; }
         let mut b = ptr::null_mut();
-        if GdipCreateSolidFill(0xff000000 | color, &mut b) != 0 {
+        if GdipCreateSolidFill(color, &mut b) != 0 {
             return;
         }
         if r <= 0. {
@@ -2746,8 +3959,8 @@ mod polish {
                     (label.len() - 1) as i32,
                     font,
                     &R {
-                        x: if i % 2 == 0 { 78. } else { 222. },
-                        y: if i < 2 { 160. } else { 301. },
+                        x: if i%2==0 {SCREEN_X+25.} else {SCREEN_X+SCREEN_W-193.},
+                        y: if i<2 {SCREEN_Y+22.} else {SCREEN_Y+SCREEN_H-42.},
                         w: 168.,
                         h: 24.,
                     },
@@ -2765,9 +3978,16 @@ mod polish {
         }
     }
     unsafe fn text(g: P, f: P, x: f32, y: f32, t: &str, size: f32, color: u32) {
+        type_text(g, f, x, y, t, size, color, 0);
+    }
+    unsafe fn heading(g: P, f: P, x: f32, y: f32, t: &str, size: f32, color: u32) {
+        type_text(g, f, x, y, t, size, color, 1);
+    }
+    unsafe fn type_text(g: P, f: P, x: f32, y: f32, t: &str, size: f32, color: u32, style: i32) {
         let mut font = ptr::null_mut();
         let mut b = ptr::null_mut();
-        if GdipCreateFont(f, size, 0, 2, &mut font) != 0 {
+        if GdipCreateFont(f, size, style, 2, &mut font) != 0
+            && GdipCreateFont(f, size, 0, 2, &mut font) != 0 {
             return;
         }
         if GdipCreateSolidFill(0xff000000 | color, &mut b) == 0 {
@@ -2790,74 +4010,457 @@ mod polish {
         }
         GdipDeleteFont(font);
     }
-    unsafe fn card(g: P, x: f32, y: f32, w: f32, h: f32) {
-        rect(g, x, y, w, h, 8., 0x383838);
-        rect(g, x + 1., y + 1., w - 2., h - 2., 7., 0x292929);
+    unsafe fn card(g: P, t: FluentTheme, mica: bool, x: f32, y: f32, w: f32, h: f32) {
+        let mica = mica && !t.high_contrast;
+        fill(g, x, y, w, h, CARD_RADIUS as f32, (if mica { 0x50000000 } else { 0xff000000 }) | t.stroke);
+        // Opaque inset on fallback; gently tinted inner surface on Mica.
+        fill(g, x + STROKE as f32, y + STROKE as f32, w - 2.*STROKE as f32, h - 2.*STROKE as f32, (CARD_RADIUS-STROKE) as f32,
+            (if mica { 0xc8000000 } else { 0xff000000 }) | t.surface);
     }
-    // Brushed gunmetal: layered highlights, dark bevels and a separate live panel.
-    unsafe fn monitor_chassis(g: P) {
-        rect(g, 151., 382., 166., 8., 4., 0x1b1c1e);
-        rect(g, 214., 337., 40., 45., 4., 0x36393e);
-        rect(g, 216., 339., 9., 41., 2., 0x50545a);
-        rect(g, 151., 378., 166., 8., 3., 0x45494f);
-        rect(g, 153., 378., 162., 2., 1., 0x777b80);
-        rect(g, 51., 136., 366., 209., 9., 0x74787d);
-        rect(g, 52., 137., 364., 207., 8., 0x35383d);
-        rect(g, 54., 139., 360., 203., 7., 0x090b0e);
-        rect(g, 57., 338., 354., 2., 1., 0x51555a);
+    unsafe fn rect_box(g:P,b:DipRect,r:i32,color:u32) {
+        rect(g,b.x as f32,b.y as f32,b.w as f32,b.h as f32,r as f32,color);
+    }
+    unsafe fn monitor_chassis(g: P, t: FluentTheme) {
+        let metal = if t.dark { 0x535960 } else { 0x777e85 };
+        rect_box(g,STEM,STAND_RADIUS,metal);
+        rect_box(g,STAND,STAND_RADIUS,metal);
+        rect_box(g,BODY,BODY_RADIUS,if t.dark { 0x60666d } else { 0x42474c });
+        rect_box(g,BODY.inset(STROKE),BODY_RADIUS-STROKE,0x15171a);
     }
 
-    pub unsafe fn draw(dc: HDC, dpi: u32) -> bool {
-        let mut token = 0;
-        if GdiplusStartup(
-            &mut token,
-            &Startup {
-                version: 1,
-                callback: ptr::null_mut(),
-                background: 0,
-                codecs: 0,
-            },
-            ptr::null_mut(),
-        ) != 0
-        {
-            return false;
+    unsafe fn line(g: P, color: u32, x1: f32, y1: f32, x2: f32, y2: f32) {
+        let mut pen = ptr::null_mut();
+        if GdipCreatePen1(0xff000000 | color, 1.5, 2, &mut pen) == 0 {
+            GdipDrawLine(g, pen, x1, y1, x2, y2);
+            GdipDeletePen(pen);
         }
+    }
+    fn control_fill(t: FluentTheme, id: i32) -> u32 {
+        if PRESSED.with(Cell::get) == id { t.pressed }
+        else if HOVER.with(Cell::get) == id { t.hover }
+        else { t.control }
+    }
+    unsafe fn control(g: P, t: FluentTheme, id: i32, x: f32, y: f32, w: f32, h: f32) {
+        rect(g, x, y, w, h, CONTROL_RADIUS as f32, t.stroke);
+        rect(g, x + STROKE as f32, y + STROKE as f32, w - 2.*STROKE as f32, h - 2.*STROKE as f32,
+            (CONTROL_RADIUS-STROKE) as f32, control_fill(t, id));
+    }
+    unsafe fn control_box(g:P,t:FluentTheme,id:i32,b:DipRect) {
+        control(g,t,id,b.x as f32,b.y as f32,b.w as f32,b.h as f32);
+    }
+    unsafe fn outline_box(g:P,pen:P,b:DipRect,r:i32) {
+        drawing_outline(g,pen,b.x as f32,b.y as f32,b.w as f32,b.h as f32,r as f32);
+    }
+    unsafe fn component_heading(g:P,f:P,b:DipRect,label:&str,t:FluentTheme) {
+        heading(g,f,(b.x+CARD_PADDING) as f32,(b.y+S12) as f32,label,HEADING_SIZE,t.text);
+    }
+    unsafe fn component_body(g:P,f:P,b:DipRect,label:&str,t:FluentTheme) {
+        text(g,f,(b.x+CARD_PADDING) as f32,(b.y+S12+S24) as f32,label,BODY_SIZE,t.secondary);
+    }
+    // Dimensional Fabrication: a 96-DPI drawing in the same client coordinate
+    // space as the real settings renderer. Measurements are UI DIPs, not
+    // hardware dimensions. The native overlay radius remains a pixel setting.
+    const DRAWING_INK: u32 = 0x8ec7df;
+    const DRAWING_DETAIL: u32 = 0x537c92;
+    const DRAWING_GRID: u32 = 0x203542;
+
+    thread_local! {
+        static DRAWING_TRACE: Cell<f32> = const { Cell::new(1.0) };
+        static DRAWING_FORWARD_EXIT: Cell<bool> = const { Cell::new(false) };
+    }
+    // In the ordinary theme transition the pen advances, then its tail
+    // follows in the same direction. The exit order matches the entry order.
+    // Complete the strokes before the final material fade.
+    pub(super) fn stroke_stage(trace: f32, start: f32, end: f32, forward_exit: bool) -> f32 {
+        if forward_exit {
+            1.0 - smooth_glow((1.0-trace-start*0.78)/((end-start)*0.78))
+        } else {
+            smooth_glow((trace-start)/(end-start))
+        }
+    }
+    fn trace_stage(start: f32, end: f32) -> f32 {
+        stroke_stage(DRAWING_TRACE.with(Cell::get), start, end, DRAWING_FORWARD_EXIT.with(Cell::get))
+    }
+    pub(super) fn stroke_range(t: f32, forward_exit: bool) -> (f32,f32) {
+        let t = t.clamp(0.,1.);
+        if forward_exit { (1.-t,1.) } else { (0.,t) }
+    }
+    unsafe fn trace_line(g: P, pen: P, x: f32, y: f32, a: f32, b: f32, t: f32) {
+        if t <= 0.0 { return; }
+        let (lo,hi) = stroke_range(t,DRAWING_FORWARD_EXIT.with(Cell::get));
+        GdipDrawLine(g,pen,x+(a-x)*lo,y+(b-y)*lo,x+(a-x)*hi,y+(b-y)*hi);
+    }
+    // Intersect one segment with the visible interval of the full perimeter.
+    // Both the head and the tail move clockwise, including the rounded arcs.
+    pub(super) fn segment_range(lo: f32, hi: f32, offset: f32, length: f32) -> (f32,f32) {
+        if length <= 0.0 { return (0.,0.); }
+        (((lo-offset)/length).clamp(0.,1.), ((hi-offset)/length).clamp(0.,1.))
+    }
+    unsafe fn drawing_outline(g: P, pen: P, x: f32, y: f32, w: f32, h: f32, r: f32) {
+        if w <= 0.0 || h <= 0.0 { return; }
+        let lag = (x / SETTINGS_WIDTH as f32 + y / SETTINGS_HEIGHT as f32).clamp(0., 2.) * 0.055;
+        let t = trace_stage(0.12 + lag, 0.69 + lag);
+        if t <= 0.0 { return; }
+        let r = r.clamp(0.0, w.min(h)/2.0);
+        let horiz = w-2.*r;
+        let vert = h-2.*r;
+        let arc = std::f32::consts::FRAC_PI_2*r;
+        let total = 2.*(horiz+vert)+4.*arc;
+        let (head,tail) = stroke_range(t,DRAWING_FORWARD_EXIT.with(Cell::get));
+        let (lo,hi) = (head*total,tail*total);
+        let mut offset = 0.;
+        for (x1,y1,x2,y2,cx,cy,angle,length) in [
+            (x+r,y,x+w-r,y,x+w-2.*r,y,-90.,horiz),
+            (x+w,y+r,x+w,y+h-r,x+w-2.*r,y+h-2.*r,0.,vert),
+            (x+w-r,y+h,x+r,y+h,x,y+h-2.*r,90.,horiz),
+            (x,y+h-r,x,y+r,x,y,180.,vert),
+        ] {
+            let (a,b) = segment_range(lo,hi,offset,length);
+            if b > a {
+                GdipDrawLine(g,pen,x1+(x2-x1)*a,y1+(y2-y1)*a,
+                    x1+(x2-x1)*b,y1+(y2-y1)*b);
+            }
+            offset += length;
+            if offset >= hi { break; }
+            let (a,b) = segment_range(lo,hi,offset,arc);
+            if b > a {
+                GdipDrawArc(g,pen,cx,cy,2.*r,2.*r,angle+90.*a,90.*(b-a));
+            }
+            offset += arc;
+            if offset >= hi { break; }
+        }
+    }
+    unsafe fn drawing_line(g: P, pen: P, x: f32, y: f32, a: f32, b: f32) {
+        trace_line(g,pen,x,y,a,b,trace_stage(0.25,0.73));
+    }
+    unsafe fn dimension_line(g: P, pen: P, x: f32, y: f32, a: f32, b: f32, step: u8) {
+        let t = match step {
+            0 => trace_stage(0.45,0.64),
+            1 => trace_stage(0.55,0.79),
+            _ => trace_stage(0.72,0.86),
+        };
+        trace_line(g,pen,x,y,a,b,t);
+    }
+    // Labels use a small set of repeated sizes and a single ink color.
+    // Reuse GDI+ fonts and brushes within the drawing instead of creating
+    // and deleting dozens of objects for each animation frame.
+    #[derive(Default)]
+    struct DrawingTextCache {
+        fonts: Vec<(u32,P)>,
+        brushes: Vec<(u32,P)>,
+    }
+    impl Drop for DrawingTextCache {
+        fn drop(&mut self) {
+            unsafe {
+                for (_,font) in self.fonts.drain(..) { GdipDeleteFont(font); }
+                for (_,brush) in self.brushes.drain(..) { GdipDeleteBrush(brush); }
+            }
+        }
+    }
+    thread_local! {
+        static DRAWING_TEXT: RefCell<Option<DrawingTextCache>> = const { RefCell::new(None) };
+    }
+    unsafe fn drawing_label(g: P, f: P, x: f32, y: f32, label: &str, size: f32, color: u32) {
+        let lag = (y / SETTINGS_HEIGHT as f32).clamp(0.,1.) * 0.08;
+        let t = trace_stage(0.64+lag,0.91+lag);
+        let count = (label.chars().count() as f32*t).floor() as usize;
+        if count == 0 { return; }
+        let end = label.char_indices().nth(count).map(|(i,_)| i).unwrap_or(label.len());
+        let forward_exit = DRAWING_FORWARD_EXIT.with(Cell::get);
+        DRAWING_TEXT.with(|cell| {
+            let mut cache = cell.borrow_mut();
+            let Some(cache) = cache.as_mut() else { return; };
+            let key = size.to_bits();
+            let font = if let Some(&(_,font)) = cache.fonts.iter().find(|(k,_)| *k == key) {
+                font
+            } else {
+                let mut font = ptr::null_mut();
+                if GdipCreateFont(f,size,0,2,&mut font) != 0 { return; }
+                cache.fonts.push((key,font));
+                font
+            };
+            let brush = if let Some(&(_,brush)) = cache.brushes.iter().find(|(k,_)| *k == color) {
+                brush
+            } else {
+                let mut brush = ptr::null_mut();
+                if GdipCreateSolidFill(0xff000000|color,&mut brush) != 0 { return; }
+                cache.brushes.push((color,brush));
+                brush
+            };
+            let layout = R { x,y,w:400.,h:32. };
+            if forward_exit && count < label.chars().count() {
+                let full = wide(label);
+                let mut bounds = R { x:0.,y:0.,w:0.,h:0. };
+                let mut saved = 0u32;
+                if GdipMeasureString(g,full.as_ptr(),(full.len()-1) as i32,font,&layout,
+                    ptr::null_mut(),&mut bounds,ptr::null_mut(),ptr::null_mut()) == 0
+                    && bounds.w > 0.0 && GdipSaveGraphics(g,&mut saved) == 0 {
+                    // Keep the label stationary; erase it left-to-right.
+                    let left = bounds.x+bounds.w*(1.-t);
+                    if GdipSetClipRect(g,left,y-2.,(bounds.x+bounds.w-left+2.).max(0.),36.,1) == 0 {
+                        GdipDrawString(g,full.as_ptr(),(full.len()-1) as i32,font,
+                            &layout,ptr::null_mut(),brush);
+                    }
+                    GdipRestoreGraphics(g,saved);
+                } else {
+                    // A leading-space fallback retains the monospace layout.
+                    let skip = label.chars().count()-count;
+                    let start = label.char_indices().nth(skip).map(|(i,_)| i).unwrap_or(label.len());
+                    let suffix = wide(&format!("{}{}"," ".repeat(skip),&label[start..]));
+                    GdipDrawString(g,suffix.as_ptr(),(suffix.len()-1) as i32,font,
+                        &layout,ptr::null_mut(),brush);
+                }
+            } else {
+                let label = wide(&label[..end]);
+                GdipDrawString(g,label.as_ptr(),(label.len()-1) as i32,font,
+                    &layout,ptr::null_mut(),brush);
+            }
+        });
+    }
+    unsafe fn dim_h(g: P, f: P, pen: P, a: f32, b: f32, y: f32, offset: f32, label: &str) {
+        let yy = y + offset;
+        dimension_line(g, pen, a, y, a, yy, 0);
+        dimension_line(g, pen, b, y, b, yy, 0);
+        dimension_line(g, pen, a, yy, b, yy, 1);
+        for x in [a,b] { dimension_line(g, pen, x-2., yy+3., x+2., yy-3., 2); }
+        drawing_label(g,f, (a+b)/2.-(label.chars().count() as f32*2.7), yy-14., label, 10., DRAWING_INK);
+    }
+    unsafe fn dim_v(g: P, f: P, pen: P, a: f32, b: f32, x: f32, offset: f32, label: &str) {
+        let xx = x + offset;
+        dimension_line(g, pen, x, a, xx, a, 0);
+        dimension_line(g, pen, x, b, xx, b, 0);
+        dimension_line(g, pen, xx, a, xx, b, 1);
+        for y in [a,b] { dimension_line(g, pen, xx-3., y+2., xx+3., y-2., 2); }
+        // Keep the horizontal dimension label inside the shared outer margin.
+        drawing_label(g,f,xx+2.,(a+b)/2.-6.,label,8.,DRAWING_INK);
+    }
+    unsafe fn leader(g: P, f: P, pen: P, x: f32, y: f32, a: f32, b: f32, label: &str) {
+        dimension_line(g, pen, x, y, a, b, 0);
+        dimension_line(g, pen, a, b, a+10., b, 1);
+        drawing_label(g,f, a+12., b-7., label, 10., DRAWING_INK);
+    }
+
+    pub(super) unsafe fn draw_blueprint(bits: *mut u8, width: i32, height: i32,
+        dpi: u32, radius: f32, trace: f32, interactive: bool, solid: bool, forward_exit: bool) -> bool {
+        let Some(_gdi) = GdiLease::acquire() else { return false; };
+        let mut image = ptr::null_mut();
         let mut g = ptr::null_mut();
         let mut f = ptr::null_mut();
-        let ok = GdipCreateFromHDC(dc, &mut g) == 0
-            && GdipCreateFontFamilyFromName(wide("Segoe UI").as_ptr(), ptr::null_mut(), &mut f)
-                == 0;
+        let mut ink = ptr::null_mut();
+        let mut grid = ptr::null_mut();
+        let mut detail = ptr::null_mut();
+        let ok = GdipCreateBitmapFromScan0(width, height, width*4, 0x000e200b, bits, &mut image) == 0
+            && GdipGetImageGraphicsContext(image, &mut g) == 0
+            && (GdipCreateFontFamilyFromName(wide("Consolas").as_ptr(), ptr::null_mut(), &mut f) == 0
+                || GdipCreateFontFamilyFromName(wide("Segoe UI").as_ptr(), ptr::null_mut(), &mut f) == 0)
+            && GdipCreatePen1(0xff000000 | DRAWING_INK, 0.8, 2, &mut ink) == 0
+            && GdipCreatePen1(0xff000000 | DRAWING_GRID, 0.5, 2, &mut grid) == 0
+            && GdipCreatePen1(0xff000000 | DRAWING_DETAIL, 0.65, 2, &mut detail) == 0;
         if ok {
             GdipSetSmoothingMode(g, 4);
             GdipSetTextRenderingHint(g, 4);
-            GdipGraphicsClear(g, 0xff202020);
+            GdipGraphicsClear(g, if solid { 0xff14232d } else { 0x00000000 });
+            DRAWING_TRACE.with(|t| t.set(trace));
+            DRAWING_FORWARD_EXIT.with(|v| v.set(forward_exit));
+            DRAWING_TEXT.with(|cache| *cache.borrow_mut() = Some(DrawingTextCache::default()));
+            GdipSetPageUnit(g, 2);
+            GdipScaleWorldTransform(g, dpi as f32 / 96., dpi as f32 / 96., 0);
+            for x in (0..=SETTINGS_WIDTH).step_by(16) {
+                trace_line(g, grid, x as f32, 0., x as f32, SETTINGS_HEIGHT as f32,
+                    trace_stage(0.01,0.42));
+            }
+            for y in (0..=SETTINGS_HEIGHT).step_by(16) {
+                trace_line(g, grid, 0., y as f32, SETTINGS_WIDTH as f32, y as f32,
+                    trace_stage(0.05,0.46));
+            }
+            drawing_outline(g, ink, 1., 1., SETTINGS_WIDTH as f32-2., SETTINGS_HEIGHT as f32-2., 0.);
+            drawing_label(g,f,MARGIN as f32,TITLE_Y as f32,"Arco",TITLE_SIZE,DRAWING_INK);
+            drawing_label(g,f,120.,15.,"DIMENSIONAL FABRICATION",13.,DRAWING_INK);
+            drawing_label(g,f,120.,32.,&format!("{} DIP STROKE / R{} CARDS / {} DIP GAP / {} DIP INSET",
+                STROKE,CARD_RADIUS,COLUMN_GAP,CARD_PADDING),9.,DRAWING_INK);
+            drawing_label(g,f,650.,12.,&format!("{} x {} DIP / 96 DPI REF",SETTINGS_WIDTH,SETTINGS_HEIGHT),11.,DRAWING_INK);
+            drawing_label(g,f,MARGIN as f32,SECTION_Y as f32,DISPLAY_LABEL,SECTION_SIZE,DRAWING_INK);
+            drawing_label(g,f,CONTROL_X as f32,SECTION_Y as f32,APPEARANCE_LABEL,SECTION_SIZE,DRAWING_INK);
+
+            // The schematic and normal renderer consume the same rectangles.
+            for b in CARDS {
+                outline_box(g,ink,b,CARD_RADIUS);
+                outline_box(g,detail,b.inset(STROKE),CARD_RADIUS-STROKE);
+            }
+            for b in [DISPLAY_CARD,POWER_CARD] {
+                dim_h(g,f,detail,b.x as f32,b.right() as f32,b.y as f32,-7.,&b.w.to_string());
+            }
+            dim_v(g,f,detail,DISPLAY_CARD.y as f32,DISPLAY_CARD.bottom() as f32,
+                DISPLAY_CARD.x as f32,-15.,&DISPLAY_CARD.h.to_string());
+            for b in [POWER_CARD,RADIUS_CARD,AMBIENT_CARD,RESET_CARD] {
+                dim_v(g,f,detail,b.y as f32,b.bottom() as f32,b.right() as f32,4.,&b.h.to_string());
+            }
+            outline_box(g,ink,SELECTOR,CONTROL_RADIUS);
+            let caption=display_selector_text();
+            drawing_label(g,f,(SELECTOR.x+10) as f32,(SELECTOR.y+8) as f32,&caption,BODY_SIZE,DRAWING_INK);
+            let arrow_x=(SELECTOR.right()-16) as f32;
+            let arrow_y=(SELECTOR.y+14) as f32;
+            drawing_line(g,ink,arrow_x-5.,arrow_y,arrow_x,arrow_y+5.);
+            drawing_line(g,ink,arrow_x,arrow_y+5.,arrow_x+5.,arrow_y);
+            // Put the selector dimensions in the gap above the monitor body,
+            // leaving the real selector caption unobstructed.
+            drawing_label(g,f,(SELECTOR.x+10) as f32,(SELECTOR.bottom()+2) as f32,
+                &format!("SELECTOR {} x {} / R{}",SELECTOR.w,SELECTOR.h,CONTROL_RADIUS),9.,DRAWING_INK);
+            outline_box(g,ink,BODY,BODY_RADIUS);
+            outline_box(g,detail,BODY.inset(STROKE),BODY_RADIUS-STROKE);
+            outline_box(g,ink,SCREEN,1);
+            let r = radius.max(0.).min(35.);
+            drawing_outline(g,ink,SCREEN_X,SCREEN_Y,SCREEN_W,SCREEN_H,r.max(SCREEN_MIN_RADIUS));
+            // Reference axes and corner radius leader.
+            let cx=SCREEN_X+SCREEN_W/2.;
+            let cy=SCREEN_Y+SCREEN_H/2.;
+            drawing_line(g,detail,cx,SCREEN_Y,cx,SCREEN_Y+SCREEN_H);
+            drawing_line(g,detail,SCREEN_X,cy,SCREEN_X+SCREEN_W,cy);
+            let inset=ambient_center(r);
+            let guide=guide_opacity();
+            let drawn_radius=r.max(SCREEN_MIN_RADIUS);
+            let anchor=drawn_radius*(1.-std::f32::consts::FRAC_1_SQRT_2);
+            if guide<1./255. {
+                leader(g,f,detail,SCREEN_X+anchor,SCREEN_Y+anchor,96.,164.,
+                    &format!("SCREEN R{:.1}",drawn_radius));
+                leader(g,f,detail,BODY.x as f32,BODY.y as f32,(BODY.x+22) as f32,(BODY.y+15) as f32,
+                    &format!("BODY R{} / BEZEL {}",BODY_RADIUS,BEZEL));
+            }
+            drawing_label(g,f,cx-90.,cy-17.5,"ACTIVE AREA",CAPTION_SIZE,DRAWING_INK);
+            drawing_label(g,f,cx-90.,cy+0.5,&format!("{} x {}",SCREEN.w,SCREEN.h),15.,DRAWING_INK);
+            if guide >= 1./255. {
+                let dot=inset.min(3.)*guide;
+                for (i,(x,y)) in [(SCREEN_X+inset,SCREEN_Y+inset),
+                    (SCREEN_X+SCREEN_W-inset,SCREEN_Y+inset),
+                    (SCREEN_X+inset,SCREEN_Y+SCREEN_H-inset),
+                    (SCREEN_X+SCREEN_W-inset,SCREEN_Y+SCREEN_H-inset)].into_iter().enumerate() {
+                    if dot>0. {drawing_outline(g,ink,x-dot,y-dot,dot*2.,dot*2.,dot);}
+                    let label=GUIDE_LABELS[i];
+                    // The schematic uses monospaced annotation text. Keep its
+                    // guide anchors inside the same screen areas as the UI.
+                    let lx=if i%2==0 {SCREEN_X+25.} else {SCREEN_X+SCREEN_W-25.-label.chars().count() as f32*6.6};
+                    let ly=if i<2 {SCREEN_Y+22.} else {SCREEN_Y+SCREEN_H-42.};
+                    drawing_label(g,f,lx,ly,label,11.,DRAWING_INK);
+                }
+                drawing_label(g,f,SCREEN_X+13.,SCREEN_Y+SCREEN_H-20.,
+                    &format!("DOT DIA {:.1} / INSET {:.2}",2.*dot,inset),9.,DRAWING_INK);
+            }
+            outline_box(g,ink,STEM,STAND_RADIUS);
+            outline_box(g,ink,STAND,STAND_RADIUS);
+            dim_h(g,f,detail,STAND.x as f32,STAND.right() as f32,STAND.bottom() as f32,9.,&STAND.w.to_string());
+            drawing_label(g,f,(STEM.right()+15) as f32,(STEM.y+9) as f32,&format!("STEM {} x {}",STEM.w,STEM.h),10.,DRAWING_INK);
+            drawing_label(g,f,(DISPLAY_CARD.cx()-81) as f32,(STAND.bottom()+20) as f32,PREVIEW_LABEL,CAPTION_SIZE,DRAWING_INK);
+            drawing_label(g,f,BODY.x as f32,(STAND.bottom()+38) as f32,
+                &format!("SCREEN {}x{} R{:.1} / BODY {}x{} R{} / BEZEL {}",SCREEN.w,SCREEN.h,drawn_radius,BODY.w,BODY.h,BODY_RADIUS,BEZEL),9.,DRAWING_INK);
+            let left = PANEL_X as f32;
+            let right = SLIDER_END as f32;
+            let track = TRACK_Y as f32;
+            drawing_label(g,f,left,(POWER_CARD.y+S12) as f32,POWER_LABEL,HEADING_SIZE,DRAWING_INK);
+            drawing_label(g,f,left,(POWER_CARD.y+S12+S24) as f32,POWER_DESCRIPTION,BODY_SIZE,DRAWING_INK);
+            drawing_label(g,f,left,(RADIUS_CARD.y+S12) as f32,RADIUS_LABEL,HEADING_SIZE,DRAWING_INK);
+            outline_box(g,ink,VALUE_FIELD,CONTROL_RADIUS);
+            let value=SLIDER_RADIUS.with(Cell::get);
+            drawing_label(g,f,(VALUE_FIELD.x+S8) as f32,(VALUE_FIELD.y+5) as f32,&radius_value_text(),BODY_SIZE,DRAWING_INK);
+            drawing_label(g,f,left,(RADIUS_CARD.y+S12+S24) as f32,RADIUS_DESCRIPTION,BODY_SIZE,DRAWING_INK);
+            let zone = slider_position(AMBIENT_MIN_RADIUS);
+            let pos = slider_position(value);
+            drawing_outline(g,detail,zone,track-ZONE_OUTSET as f32,right-zone,ZONE_H as f32,ZONE_RADIUS as f32);
+            drawing_outline(g,ink,left,track,SLIDER_WIDTH as f32,TRACK_H as f32,TRACK_H as f32/2.);
+            if pos > left {
+                trace_line(g,ink,left,track+TRACK_H as f32/2.,pos,track+TRACK_H as f32/2.,trace_stage(0.25,0.73));
+            }
+            for i in 0..=7 {
+                let x=slider_position(i as f32*5.);
+                let y=track+TICK_OFFSET as f32;
+                drawing_line(g,detail,x,y,x,y+if i==5 {TICK_LONG as f32} else {TICK_SHORT as f32});
+            }
+            let inner_dia=thumb_core(DRAG.with(Cell::get),HOVER.with(Cell::get)==6);
+            for dia in [THUMB_DIA as f32,THUMB_INNER as f32,inner_dia] {
+                drawing_outline(g,ink,pos-dia/2.,track+TRACK_H as f32/2.-dia/2.,dia,dia,dia/2.);
+            }
+            drawing_label(g,f,zone-32.,track-23.,"Ambient zone",11.,DRAWING_INK);
+            drawing_label(g,f,left,263.,"0 px",CAPTION_SIZE,DRAWING_INK);
+            drawing_label(g,f,zone-32.,278.,"25 px · Default",11.,DRAWING_INK);
+            drawing_label(g,f,right-34.,263.,"35 px",CAPTION_SIZE,DRAWING_INK);
+            // Place the track measurement below the value labels and retain
+            // the thumb specification in otherwise unused space.
+            dim_h(g,f,detail,left,right,track+38.,8.,&SLIDER_WIDTH.to_string());
+            drawing_label(g,f,left,track+33.,&format!("TRACK {} / THUMB DIA {},{},{:.0}",TRACK_H,THUMB_DIA,THUMB_INNER,inner_dia),9.,DRAWING_INK);
+            drawing_label(g,f,left,(AMBIENT_CARD.y+S12) as f32,AMBIENT_LABEL,HEADING_SIZE,DRAWING_INK);
+            drawing_label(g,f,left,(AMBIENT_CARD.y+S12+S24) as f32,AMBIENT_DESCRIPTION,BODY_SIZE,DRAWING_INK);
+            for (id,b,active) in [(3,POWER_CARD,ENABLED.with(Cell::get)),(12,AMBIENT_CARD,AMBIENT_ENABLED.with(Cell::get))] {
+                let sw=switch_box(b);
+                outline_box(g,ink,sw,SWITCH_H/2);
+                if !active { outline_box(g,detail,sw.inset(STROKE),SWITCH_H/2-STROKE); }
+                outline_box(g,if active {ink} else {detail},switch_knob(sw,active),SWITCH_KNOB/2);
+                let label=format!("{} / {}x{}",if active {"ON"} else {"OFF"},sw.w,sw.h);
+                drawing_label(g,f,(sw.right()-90) as f32,(sw.bottom()+3) as f32,&label,9.,DRAWING_INK);
+                if interactive && (HOVER.with(Cell::get)==id || PRESSED.with(Cell::get)==id) && trace>0.65 {
+                    outline_box(g,detail,sw.inset(-2),SWITCH_H/2+2);
+                }
+            }
+            outline_box(g,ink,RESET_BUTTON,CONTROL_RADIUS);
+            let icon_trace=trace_stage(0.25,0.73);
+            let (lo,hi)=stroke_range(icon_trace,forward_exit);
+            if hi>lo {
+                GdipDrawArc(g,ink,(RESET_BUTTON.x+RESET_ICON_X) as f32,(RESET_BUTTON.y+RESET_ICON_Y) as f32,
+                    RESET_ICON_DIA,RESET_ICON_DIA,RESET_ICON_START+RESET_ICON_SWEEP*lo,RESET_ICON_SWEEP*(hi-lo));
+            }
+            for (x,y,a,b) in reset_arrow_lines() {drawing_line(g,ink,x,y,a,b);}
+            drawing_label(g,f,(RESET_BUTTON.x+RESET_TEXT_X) as f32,(RESET_BUTTON.y+RESET_TEXT_Y) as f32,RESET_LABEL,BODY_SIZE,DRAWING_INK);
+            drawing_label(g,f,(RESET_BUTTON.right()+S16) as f32,(RESET_BUTTON.y+8) as f32,
+                &format!("{} x {} / R{}",RESET_BUTTON.w,RESET_BUTTON.h,CONTROL_RADIUS),10.,DRAWING_INK);
+            dim_h(g,f,detail,DISPLAY_CARD.right() as f32,CONTROL_X as f32,DISPLAY_CARD.bottom() as f32,10.,&COLUMN_GAP.to_string());
+            drawing_line(g,ink,MARGIN as f32,FOOTER_Y as f32,POWER_CARD.right() as f32,FOOTER_Y as f32);
+            let enabled=ENABLED.with(Cell::get);
+            drawing_label(g,f,MARGIN as f32,FOOTER_TEXT_Y as f32,APP_VERSION,CAPTION_SIZE,DRAWING_INK);
+            drawing_outline(g,if enabled {ink} else {detail},190.,(FOOTER_TEXT_Y+6) as f32,7.,7.,3.5);
+            drawing_label(g,f,202.,FOOTER_TEXT_Y as f32,settings_status_text(enabled),CAPTION_SIZE,DRAWING_INK);
+            drawing_label(g,f,(POWER_CARD.right()-162) as f32,FOOTER_TEXT_Y as f32,settings_close_text(),CAPTION_SIZE,DRAWING_INK);
+        }
+        DRAWING_TEXT.with(|cache| { cache.borrow_mut().take(); });
+        if !detail.is_null() { GdipDeletePen(detail); }
+        if !grid.is_null() { GdipDeletePen(grid); }
+        if !ink.is_null() { GdipDeletePen(ink); }
+        if !f.is_null() { GdipDeleteFontFamily(f); }
+        if !g.is_null() { GdipDeleteGraphics(g); }
+        if !image.is_null() { GdipDisposeImage(image); }
+        ok
+    }
+
+    pub(super) unsafe fn draw(bits: *mut u8, width: i32, height: i32, dpi: u32,
+        t: FluentTheme, mica: bool) -> bool {
+        let Some(_gdi) = GdiLease::acquire() else { return false; };
+        let mut g = ptr::null_mut();
+        let mut f = ptr::null_mut();
+        let mut image = ptr::null_mut();
+        let ok = GdipCreateBitmapFromScan0(width, height, width * 4, 0x000e200b, bits, &mut image) == 0
+            && GdipGetImageGraphicsContext(image, &mut g) == 0
+            && (GdipCreateFontFamilyFromName(wide("Segoe UI Variable Text").as_ptr(), ptr::null_mut(), &mut f) == 0
+                || GdipCreateFontFamilyFromName(wide("Segoe UI").as_ptr(), ptr::null_mut(), &mut f) == 0);
+        if ok {
+            GdipSetSmoothingMode(g, 4);
+            GdipSetTextRenderingHint(g, 4);
+            GdipGraphicsClear(g, if mica { 0 } else { 0xff000000 | t.base });
             GdipSetPageUnit(g, 2);
             GdipScaleWorldTransform(g, dpi as f32 / 96., dpi as f32 / 96., 0);
             GdipSetInterpolationMode(g, 7);
             let en = ENABLED.with(Cell::get);
-            text(g, f, 24., 18., "Arco", 30., 0xf5f5f5);
-            text(g, f, 104., 30., "Settings", 12., 0xa6a6a6);
-            card(g, 24., 76., 420., 362.);
-            card(g, 468., 76., 404., 70.);
-            card(g, 468., 158., 404., 140.);
-            card(g, 468., 310., 404., 64.);
-            card(g, 468., 386., 404., 52.);
-            rect(
-                g,
-                40.,
-                90.,
-                388.,
-                30.,
-                4.,
-                if HOVER.with(Cell::get) == 13 {
-                    0x414141
-                } else {
-                    0x343434
-                },
-            );
-            text(g, f, 50., 96., &display_caption(), 14., 0xf0f0f0);
+            heading(g,f,MARGIN as f32,TITLE_Y as f32,"Arco",TITLE_SIZE,t.text);
+            text(g,f,MARGIN as f32,SECTION_Y as f32,DISPLAY_LABEL,SECTION_SIZE,t.secondary);
+            text(g,f,CONTROL_X as f32,SECTION_Y as f32,APPEARANCE_LABEL,SECTION_SIZE,t.secondary);
+            for b in CARDS {
+                card(g,t,mica,b.x as f32,b.y as f32,b.w as f32,b.h as f32);
+            }
+            control_box(g,t,13,SELECTOR);
+            let caption=display_selector_text();
+            text(g,f,(SELECTOR.x+10) as f32,(SELECTOR.y+8) as f32,&caption,BODY_SIZE,t.text);
+            let arrow_x=(SELECTOR.right()-16) as f32;
+            let arrow_y=(SELECTOR.y+14) as f32;
+            line(g,t.secondary,arrow_x-5.,arrow_y,arrow_x,arrow_y+5.);
+            line(g,t.secondary,arrow_x,arrow_y+5.,arrow_x+5.,arrow_y);
 
-            monitor_chassis(g);
+            monitor_chassis(g, t);
             // Keep the screen inside the bezel at every simulated radius.
             // Vector preview: no per-pixel gradient or bitmap allocation on drag.
             let rad = if GLIDE_LAST.with(Cell::get).is_some() {
@@ -2865,21 +4468,22 @@ mod polish {
             } else {
                 DISPLAY_RADIUS.with(Cell::get)
             };
-            rect(g, 56., 141., 356., 195., 6., 0x08090a);
-            rect(g, 56., 141., 356., 195., rad.max(6.), 0x20344f);
-            let names = ["Microphone", "Camera", "Battery / power", "Connectivity"];
+            rect(g, SCREEN_X, SCREEN_Y, SCREEN_W, SCREEN_H, SCREEN_MIN_RADIUS, 0x08090a);
+            rect(g, SCREEN_X, SCREEN_Y, SCREEN_W, SCREEN_H, rad.max(SCREEN_MIN_RADIUS),
+                if t.dark { 0x20344f } else { 0xc9deef });
+            let names = GUIDE_LABELS;
             let colors = [0xffad42, 0x42d98a, 0xff5252, 0x528eff];
             let opacity = guide_opacity();
             if opacity >= 1. / 255. {
                 let c = ambient_center(rad);
                 for i in 0..4 {
                     let x = if i % 2 == 0 {
-                        56.0 + c
+                        SCREEN_X + c
                     } else {
-                        56.0 + 356. - c
+                        SCREEN_X + SCREEN_W - c
                     };
-                    let y = if i < 2 { 141.0 + c } else { 141.0 + 195. - c };
-                    let ink = 0xf5f5f5;
+                    let y = if i < 2 { SCREEN_Y + c } else { SCREEN_Y + SCREEN_H - c };
+                    let ink = if t.dark { 0xf5f5f5 } else { 0x20344f };
 
                     let d = ambient_center(rad).min(3.) * opacity;
                     if d > 0. {
@@ -2893,37 +4497,6 @@ mod polish {
                             mix_color(0x050505, colors[i], opacity),
                         );
                     }
-                    let mut pen = ptr::null_mut();
-                    let arc_radius = rad.max(8.).min(35.);
-                    let ax = if i % 2 == 0 {
-                        56.0 + 9.
-                    } else {
-                        56.0 + 356. - 9. - 2. * arc_radius
-                    };
-                    let ay = if i < 2 {
-                        141.0 + 9.
-                    } else {
-                        141.0 + 195. - 9. - 2. * arc_radius
-                    };
-                    if GdipCreatePen1(
-                        ((opacity * 180.) as u32) << 24 | colors[i],
-                        1.2,
-                        2,
-                        &mut pen,
-                    ) == 0
-                    {
-                        GdipDrawArc(
-                            g,
-                            pen,
-                            ax,
-                            ay,
-                            2. * arc_radius,
-                            2. * arc_radius,
-                            [180., 270., 90., 0.][i],
-                            90.,
-                        );
-                        GdipDeletePen(pen);
-                    }
                     corner_label(g, f, i, names[i], ((opacity * 255.) as u32) << 24 | ink);
                 }
             }
@@ -2931,141 +4504,58 @@ mod polish {
             let right = SLIDER_END as f32;
             let track = TRACK_Y as f32;
             let position = slider_position(SLIDER_RADIUS.with(Cell::get));
-            text(g, f, 159., 402., "Display corner mapping", 12., 0xa6a6a6);
-            text(g, f, left, 89., "Rounded corners", 16., 0xf5f5f5);
-            text(
-                g,
-                f,
-                left,
-                112.,
-                "Enable rounded corners on the selected display",
-                12.,
-                0xb5b5b5,
-            );
-            text(g, f, left, 171., "Corner radius", 16., 0xf5f5f5);
-            text(
-                g,
-                f,
-                left,
-                194.,
-                "Set the radius of the screen corners",
-                12.,
-                0xb5b5b5,
-            );
-            rect(g, right - 58., 170., 58., 28., 4., 0x383838);
-            text(
-                g,
-                f,
-                right - 51.,
-                175.,
-                &format!("{} px", SLIDER_RADIUS.with(Cell::get).round() as i32),
-                14.,
-                0xf5f5f5,
-            );
-            rect(g, left, track, SLIDER_WIDTH as f32, 4., 2., 0x626262);
-            if position > left {
-                rect(g, left, track, position - left, 4., 2., 0x70bdf0);
-            }
+            text(g,f,(DISPLAY_CARD.cx()-81) as f32,(STAND.bottom()+20) as f32,PREVIEW_LABEL,CAPTION_SIZE,t.secondary);
+            component_heading(g,f,POWER_CARD,POWER_LABEL,t);
+            component_body(g,f,POWER_CARD,POWER_DESCRIPTION,t);
+            component_heading(g,f,RADIUS_CARD,RADIUS_LABEL,t);
+            component_body(g,f,RADIUS_CARD,RADIUS_DESCRIPTION,t);
+            control_box(g,t,-1,VALUE_FIELD);
+            heading(g,f,(VALUE_FIELD.x+S8) as f32,(VALUE_FIELD.y+5) as f32,
+                &radius_value_text(),BODY_SIZE,t.text);
             let zone = slider_position(AMBIENT_MIN_RADIUS);
-            rect(g, zone, track - 5., right - zone, 14., 3., 0x3b4d5d);
-            if position > zone {
-                rect(g, zone, track, position - zone, 4., 2., 0x70bdf0);
+            rect(g,zone,track-ZONE_OUTSET as f32,right-zone,ZONE_H as f32,ZONE_RADIUS as f32,t.zone);
+            rect(g,left,track,SLIDER_WIDTH as f32,TRACK_H as f32,TRACK_H as f32/2.,t.track);
+            if position > left {
+                rect(g,left,track,position-left,TRACK_H as f32,TRACK_H as f32/2.,t.accent);
             }
             for i in 0..=7 {
                 let x = slider_position(i as f32 * 5.0);
-                rect(
-                    g,
-                    x,
-                    track + 12.,
-                    1.,
-                    if i == 5 { 7. } else { 4. },
-                    0.,
-                    if i == 5 { 0x70bdf0 } else { 0x777777 },
-                );
+                rect(g,x,track+TICK_OFFSET as f32,STROKE as f32,if i==5 {TICK_LONG as f32} else {TICK_SHORT as f32},0.,
+                    if i == 5 { t.accent } else { t.track });
             }
-            text(g, f, zone - 32., track - 23., "Ambient zone", 11., 0x9acbfa);
-            text(g, f, zone - 31., 278., "25 px · Default", 10., 0x9acbfa);
-            rect(g, position - 9., track - 7., 18., 18., 9., 0x414141);
-            rect(g, position - 6., track - 4., 12., 12., 6., 0x70bdf0);
-            text(g, f, left, 263., "Square · 0 px", 12., 0xc0c0c0);
-            text(g, f, right - 99., 263., "Rounded · 35 px", 12., 0xc0c0c0);
-            text(g, f, left, 321., "Ambient Awareness", 16., 0xf5f5f5);
-            text(
-                g,
-                f,
-                left,
-                344.,
-                "Show device and connectivity activity",
-                12.,
-                0xb5b5b5,
-            );
-            for (y, active) in [(94., en), (327., AMBIENT_ENABLED.with(Cell::get))] {
-                rect(
-                    g,
-                    right - 42.,
-                    y,
-                    42.,
-                    22.,
-                    11.,
-                    if active { 0x70bdf0 } else { 0x505050 },
-                );
-                rect(
-                    g,
-                    if active { right - 19. } else { right - 39. },
-                    y + 3.,
-                    16.,
-                    16.,
-                    8.,
-                    if active { 0x202020 } else { 0xd0d0d0 },
-                );
+            text(g, f, zone - 32., track - 23., "Ambient zone", 11., t.secondary);
+            let cy=track+TRACK_H as f32/2.;
+            let inner=thumb_core(DRAG.with(Cell::get),HOVER.with(Cell::get)==6);
+            for (dia,color) in [(THUMB_DIA as f32,t.stroke),(THUMB_INNER as f32,t.thumb),(inner,t.accent)] {
+                rect(g,position-dia/2.,cy-dia/2.,dia,dia,dia/2.,color);
             }
-            rect(
-                g,
-                left,
-                394.,
-                156.,
-                30.,
-                4.,
-                if HOVER.with(Cell::get) == 4 {
-                    0x484848
-                } else {
-                    0x343434
-                },
-            );
-            text(g, f, left + 10., 400., "↶  Restore default", 13., 0xf0f0f0);
-            rect(g, 0., 452., 900., 1., 0., 0x383838);
-            text(g, f, 24., 464., APP_VERSION, 12., 0xa6a6a6);
-            rect(
-                g,
-                190.,
-                470.,
-                7.,
-                7.,
-                3.5,
-                if en { 0x59bd91 } else { 0x777777 },
-            );
-            text(
-                g,
-                f,
-                202.,
-                464.,
-                if en { "Active" } else { "Disabled" },
-                12.,
-                0xc0c0c0,
-            );
-            text(
-                g,
-                f,
-                710.,
-                464.,
-                if TRAY.with(Cell::get) {
-                    "Close to keep running"
-                } else {
-                    "Close to exit"
-                },
-                12.,
-                0xa6a6a6,
-            );
+            text(g, f, left, 263., "0 px", 12., t.secondary);
+            text(g, f, zone - 32., 278., "25 px · Default", 11., t.secondary);
+            text(g, f, right - 34., 263., "35 px", 12., t.secondary);
+            component_heading(g,f,AMBIENT_CARD,AMBIENT_LABEL,t);
+            component_body(g,f,AMBIENT_CARD,AMBIENT_DESCRIPTION,t);
+            for (id,b,active) in [(3,POWER_CARD,en),(12,AMBIENT_CARD,AMBIENT_ENABLED.with(Cell::get))] {
+                let sw=switch_box(b);
+                rect_box(g,sw,SWITCH_H/2,if active {t.accent} else {t.track});
+                if !active { rect_box(g,sw.inset(STROKE),SWITCH_H/2-STROKE,control_fill(t,id)); }
+                rect_box(g,switch_knob(sw,active),SWITCH_KNOB/2,if active {t.on_accent} else {t.secondary});
+            }
+            control_box(g,t,4,RESET_BUTTON);
+            // Consistent outline reset glyph, not font-dependent.
+            let mut pen = ptr::null_mut();
+            if GdipCreatePen1(0xff000000 | t.secondary, 1.5, 2, &mut pen) == 0 {
+                GdipDrawArc(g,pen,(RESET_BUTTON.x+RESET_ICON_X) as f32,(RESET_BUTTON.y+RESET_ICON_Y) as f32,
+                    RESET_ICON_DIA,RESET_ICON_DIA,RESET_ICON_START,RESET_ICON_SWEEP);
+                GdipDeletePen(pen);
+            }
+            for (x,y,a,b) in reset_arrow_lines() { line(g,t.secondary,x,y,a,b); }
+            text(g,f,(RESET_BUTTON.x+RESET_TEXT_X) as f32,(RESET_BUTTON.y+RESET_TEXT_Y) as f32,RESET_LABEL,BODY_SIZE,t.text);
+            rect(g,MARGIN as f32,FOOTER_Y as f32,(SETTINGS_WIDTH-2*MARGIN) as f32,STROKE as f32,0.,t.stroke);
+            text(g,f,MARGIN as f32,FOOTER_TEXT_Y as f32,APP_VERSION,CAPTION_SIZE,t.secondary);
+            rect(g,190.,(FOOTER_TEXT_Y+6) as f32,7.,7.,3.5,if en {t.accent} else {t.track});
+            text(g,f,202.,FOOTER_TEXT_Y as f32,settings_status_text(en),CAPTION_SIZE,t.secondary);
+            text(g,f,(POWER_CARD.right()-162) as f32,FOOTER_TEXT_Y as f32,
+                settings_close_text(),CAPTION_SIZE,t.secondary);
         }
         if !f.is_null() {
             GdipDeleteFontFamily(f);
@@ -3073,9 +4563,37 @@ mod polish {
         if !g.is_null() {
             GdipDeleteGraphics(g);
         }
-        GdiplusShutdown(token);
+        if !image.is_null() { GdipDisposeImage(image); }
         ok
     }
+}
+// The normal settings hit targets remain unchanged. Only the paint path changes.
+unsafe fn paint_private_view(bits: *mut u8, w: i32, h: i32, dpi: u32, state: PrivateView) -> bool {
+    let trace = state.trace(std::time::Instant::now()).clamp(0.,1.);
+    let radius = if GLIDE_LAST.with(Cell::get).is_some() { SLIDER_RADIUS.with(Cell::get) }
+        else { DISPLAY_RADIUS.with(Cell::get) };
+    if trace >= 1.0 {
+        return polish::draw_blueprint(bits,w,h,dpi,radius,1.,true,true,false);
+    }
+    if !polish::draw(bits,w,h,dpi,fluent_theme(),FLUENT_MICA_ALPHA.with(Cell::get)) { return false; }
+    if trace <= 0.0 { return true; }
+    let len = w as usize * h as usize * 4;
+    PRIVATE_DRAW.with(|buf| {
+        let mut buf = buf.borrow_mut();
+        buf.resize(len,0);
+        if !polish::draw_blueprint(buf.as_mut_ptr(),w,h,dpi,radius,trace,true,false,false) { return false; }
+        let next = std::slice::from_raw_parts_mut(bits,len);
+        let material = (smooth_glow(trace/0.82)*256.).round() as u32;
+        let slate = [45u32,35,20,255];
+        for (dst,ink) in next.chunks_exact_mut(4).zip(buf.chunks_exact(4)) {
+            let inv = 255-u32::from(ink[3]);
+            for c in 0..4 {
+                let base = (u32::from(dst[c])*(256-material)+slate[c]*material+128)/256;
+                dst[c] = (u32::from(ink[c])+(base*inv+127)/255).min(255) as u8;
+            }
+        }
+        true
+    })
 }
 unsafe fn paint_preview(hwnd: HWND) {
     let mut ps: PAINTSTRUCT = mem::zeroed();
@@ -3088,20 +4606,49 @@ unsafe fn paint_preview(hwnd: HWND) {
     let dc = CreateCompatibleDC(target);
     let mut ok = false;
     if !dc.is_null() {
-        let bmp = CreateCompatibleBitmap(target, rc.right.max(1), rc.bottom.max(1));
-        if !bmp.is_null() {
+        let w = rc.right.max(1);
+        let h = rc.bottom.max(1);
+        let mut info: BITMAPINFO = mem::zeroed();
+        info.bmiHeader.biSize = mem::size_of::<BITMAPINFOHEADER>() as u32;
+        info.bmiHeader.biWidth = w;
+        info.bmiHeader.biHeight = -h;
+        info.bmiHeader.biPlanes = 1;
+        info.bmiHeader.biBitCount = 32;
+        info.bmiHeader.biCompression = BI_RGB;
+        let mut bits: *mut c_void = ptr::null_mut();
+        let bmp = CreateDIBSection(dc, &info, DIB_RGB_COLORS, &mut bits, ptr::null_mut(), 0);
+        if !bmp.is_null() && !bits.is_null() {
             let old = SelectObject(dc, bmp);
-            ok = polish::draw(dc, window_dpi(hwnd));
-            if ok {
-                BitBlt(target, 0, 0, rc.right, rc.bottom, dc, 0, 0, SRCCOPY);
+            if !old.is_null() && old as isize != -1 {
+                let dpi = window_dpi(hwnd);
+                let private = private_view_visible();
+                if private {
+                    ok = paint_private_view(bits as *mut u8,w,h,dpi,PRIVATE_VIEW.with(Cell::get));
+                    if !ok { reset_private_view(hwnd); }
+                }
+                if !private || !ok {
+                    ok = paint_fluent_reveal(bits as *mut u8, w, h, dpi);
+                    if !ok {
+                        ok = polish::draw(bits as *mut u8, w, h, dpi,
+                            fluent_theme(), FLUENT_MICA_ALPHA.with(Cell::get));
+                    }
+                }
+                if ok {
+                    ok = BitBlt(target, 0, 0, rc.right, rc.bottom, dc, 0, 0, SRCCOPY) != 0;
+                }
+                SelectObject(dc, old);
             }
-            SelectObject(dc, old);
+            DeleteObject(bmp);
+        } else if !bmp.is_null() {
             DeleteObject(bmp);
         }
         DeleteDC(dc);
     }
     EndPaint(hwnd, &ps);
     if !ok {
+        reset_private_view(hwnd);
+        stop_fluent_reveal(hwnd);
+        disable_fluent_alpha(hwnd);
         InvalidateRect(hwnd, ptr::null(), 0);
         paint_preview_legacy(hwnd);
     }
@@ -3159,10 +4706,7 @@ unsafe fn create_settings() -> Result<(), String> {
         SWP_NOMOVE | SWP_NOZORDER | SWP_NOACTIVATE,
     );
     SETTINGS.with(|v| v.set(hwnd));
-    let dark: i32 = 1;
-    let rounded: i32 = 2;
-    DwmSetWindowAttribute(hwnd, 20, &dark as *const _ as *const c_void, 4);
-    DwmSetWindowAttribute(hwnd, 33, &rounded as *const _ as *const c_void, 4);
+    update_fluent_theme(hwnd);
     let tray_ok = Shell_NotifyIconW(NIM_ADD, &tray_data(hwnd)) != 0;
     TRAY.with(|v| v.set(tray_ok));
     if !tray_ok || !std::env::args().any(|arg| arg == "--hidden") {
@@ -3217,6 +4761,11 @@ fn main() {
             return;
         }
         let settings = SETTINGS.with(Cell::get);
+        let registered = WTSRegisterSessionNotification(settings, SESSION_SELF) != 0;
+        ARRIVAL_REGISTERED.with(|r| r.set(registered));
+        if !registered {
+            eprintln!("Secure Arrival registration failed: {}", std::io::Error::last_os_error());
+        }
         let event_hooks = OverlayEventHooks::install();
         restore_overlay_order();
         poll_battery(settings);
@@ -3238,5 +4787,227 @@ fn main() {
                 DestroyWindow(hwnd);
             }
         });
+    }
+}
+
+
+#[cfg(test)]
+mod secure_arrival_tests {
+    use super::*;
+
+    #[test]
+    fn spectrum_has_a_continuous_seam() {
+        assert_eq!(arrival_color(0.0), arrival_color(1.0));
+        assert_eq!(arrival_color(-0.25), arrival_color(0.75));
+    }
+
+    #[test]
+    fn envelope_enters_and_exits_smoothly() {
+        assert_eq!(arrival_envelope(0.0), 0.0);
+        assert_eq!(arrival_envelope(0.5), 1.0);
+        assert_eq!(arrival_envelope(ARRIVAL_SECONDS), 0.0);
+        assert!(arrival_envelope(1.2) > arrival_envelope(1.6));
+    }
+
+    #[test]
+    fn rainbow_leaves_center_and_opaque_corners_untouched() {
+        let (w, h) = (100, 80);
+        let mut pixels = vec![0; (w*h*4) as usize];
+        make_corner_mask(&mut pixels, w, h, 25.0);
+        paint_secure_arrival(&mut pixels, w, h, 25.0, 0.5);
+        assert_eq!(&pixels[..4], &[0, 0, 0, 255]);
+        let center = ((h/2*w+w/2)*4) as usize;
+        assert_eq!(&pixels[center..center+4], &[0, 0, 0, 0]);
+        let edge = (w / 2 * 4) as usize;
+        assert!(pixels[edge+3] > 0);
+        assert!(pixels.chunks_exact(4).all(|p| p[..3].iter().all(|&c| c <= p[3])));
+    }
+}
+
+
+#[cfg(test)]
+mod fluent_reconstruction_tests {
+    use super::*;
+
+    #[test]
+    fn drawing_and_ui_share_reset_icon_geometry() {
+        for (x,y,a,b) in reset_arrow_lines() {
+            for (px,py) in [(x,y),(a,b)] {
+                assert!(RESET_BUTTON.contains(px as i32,py as i32));
+            }
+        }
+        assert!(RESET_BUTTON.contains(RESET_BUTTON.x+RESET_TEXT_X,RESET_BUTTON.y+RESET_TEXT_Y));
+        assert_eq!(settings_status_text(true),"Active");
+        assert_eq!(settings_status_text(false),"Disabled");
+    }
+
+    #[test]
+    fn design_grid_and_hit_targets_share_geometry() {
+        assert_eq!(DISPLAY_CARD.x,MARGIN);
+        assert_eq!(SETTINGS_WIDTH-POWER_CARD.right(),MARGIN);
+        assert_eq!(CONTROL_X-DISPLAY_CARD.right(),COLUMN_GAP);
+        assert_eq!(DISPLAY_CARD.bottom(),RESET_CARD.bottom());
+        for pair in [POWER_CARD,RADIUS_CARD,AMBIENT_CARD,RESET_CARD].windows(2) {
+            assert_eq!(pair[1].y-pair[0].bottom(),CARD_GAP);
+        }
+        assert_eq!(PANEL_X-CONTROL_X,CARD_PADDING);
+        assert_eq!(POWER_CARD.right()-SLIDER_END,CARD_PADDING);
+        assert_eq!(hit(SELECTOR.cx(),SELECTOR.y+1),13);
+        assert_eq!(hit(POWER_CARD.cx(),POWER_CARD.y+1),3);
+        assert_eq!(hit(AMBIENT_CARD.cx(),AMBIENT_CARD.y+1),12);
+        assert_eq!(hit(RESET_BUTTON.cx(),RESET_BUTTON.y+1),4);
+        assert_eq!(hit(SLIDER_END,TRACK_Y),6);
+        assert_eq!(hit(CONTROL_X-1,TRACK_Y),0);
+        assert_eq!(slider_position(0.),PANEL_X as f32);
+        assert_eq!(slider_position(35.),SLIDER_END as f32);
+        assert_eq!(SCREEN.x-BODY.x,BEZEL);
+        assert_eq!(BODY.right()-SCREEN.right(),BEZEL);
+        for (dpi,margin) in [(96,24),(120,30),(144,36),(192,48)] {
+            assert_eq!(scaled(MARGIN,dpi),margin);
+            assert_eq!(scaled(SETTINGS_WIDTH,dpi)-scaled(POWER_CARD.right(),dpi),margin);
+        }
+    }
+
+    #[test]
+    fn private_view_requires_ten_consecutive_clicks() {
+        let now = std::time::Instant::now();
+        let mut s = PrivateView::new();
+        for i in 0..9 {
+            assert!(!s.title_click(now+std::time::Duration::from_millis(i*100)));
+        }
+        assert!(s.title_click(now+std::time::Duration::from_millis(900)));
+        assert_eq!(s.clicks,0);
+        assert!(!s.title_click(now+std::time::Duration::from_secs(2)));
+        assert!(!s.title_click(now+std::time::Duration::from_secs(4)));
+        assert_eq!(s.clicks,1);
+        assert!(title_region(28,20));
+        assert!(!title_region(110,20));
+    }
+
+    #[test]
+    fn private_view_idle_and_transition() {
+        let now = std::time::Instant::now();
+        let mut s = PrivateView::new();
+        s.active = true;
+        s.last_input = Some(now);
+        s.transition = Some((now,0.));
+        assert_eq!(s.trace(now),0.);
+        assert_eq!(s.trace(now+std::time::Duration::from_secs(1)),1.);
+        assert!(!s.expired(now+std::time::Duration::from_secs(59)));
+        assert!(s.expired(now+std::time::Duration::from_secs(60)));
+        s.active = false;
+        s.transition = Some((now,1.));
+        assert_eq!(s.trace(now+std::time::Duration::from_secs(1)),0.);
+        assert!(!s.expired(now+std::time::Duration::from_secs(60)));
+    }
+
+    #[test]
+    fn fabrication_traces_and_restores_both_endpoints() {
+        let old = [20, 30, 40, 255];
+        let target = [80, 70, 60, 128];
+        let ink = [60, 40, 20, 128];
+        for t in [0.0, FABRICATION_ENTER, 0.5, FABRICATION_EXIT, 1.0] {
+            let mut next = target;
+            composite_fabrication(&mut next, &old, &ink, t);
+            let expected = if t == 0.0 { old } else if t == 1.0 { target }
+                else { [82, 57, 30, 255] };
+            assert_eq!(next, expected);
+        }
+        assert_eq!(fabrication_trace(0.0), 0.0);
+        assert_eq!(fabrication_trace(0.5), 1.0);
+        assert_eq!(fabrication_trace(1.0), 0.0);
+        assert!((fabrication_trace(0.225)-fabrication_trace(0.775)).abs() < 0.001);
+    }
+
+    #[test]
+    fn fabrication_fast_paths_match_reference_blending() {
+        let old = [20,30,40,255];
+        let target = [20,40,60,100];
+        let slate = [45u32,35,20,255];
+        for t in [0.01,0.1,0.35,0.5,0.65,0.9,0.99] {
+            let material = fabrication_material(t);
+            let source = if t <= FABRICATION_ENTER { old } else { target };
+            for ink in [[0u8,0,0,0],[60,40,20,128],[255,128,64,255]] {
+                let mut actual = target;
+                composite_fabrication(&mut actual,&old,&ink,t);
+                let mut expected = [0u8;4];
+                for c in 0..4 {
+                    let base = (u32::from(source[c])*(256-material)+slate[c]*material+128)/256;
+                    expected[c] = (u32::from(ink[c])+(base*(255-u32::from(ink[3]))+127)/255).min(255) as u8;
+                }
+                assert_eq!(actual,expected);
+            }
+        }
+    }
+
+    #[test]
+    fn drawing_cycle_advances_without_reversing() {
+        assert_eq!(polish::stroke_range(0.25,false),(0.,0.25));
+        assert_eq!(polish::stroke_range(0.25,true),(0.75,1.));
+        assert_eq!(polish::segment_range(75.,100.,50.,30.),(25./30.,1.));
+        assert_eq!(polish::segment_range(75.,100.,0.,50.),(1.,1.));
+        for (start,end) in [(0.01,0.42),(0.12,0.69),(0.64,0.99)] {
+            assert_eq!(polish::stroke_stage(0.,start,end,false),0.);
+            assert_eq!(polish::stroke_stage(1.,start,end,false),1.);
+            assert_eq!(polish::stroke_stage(1.,start,end,true),1.);
+            assert_eq!(polish::stroke_stage(0.,start,end,true),0.);
+            let mut previous = 1.;
+            for frame in 0..=100 {
+                let remaining = polish::stroke_stage(1.-frame as f32/100.,start,end,true);
+                assert!(remaining <= previous + 0.00001);
+                previous = remaining;
+            }
+        }
+        assert_eq!(fabrication_material(1.),0);
+        assert_eq!(fabrication_material(FABRICATION_EXIT),256);
+    }
+
+    #[test]
+    fn grid_degrades_then_recovers() {
+        assert_eq!(reconstruction_block(0.0, 96), 1);
+        assert_eq!(reconstruction_block(0.5, 96), 12);
+        assert_eq!(reconstruction_block(1.0, 96), 1);
+        assert_eq!(reconstruction_block(0.5, 144), 18);
+        assert_eq!(reconstruction_block(0.25, 96), reconstruction_block(0.75, 96));
+    }
+
+    #[test]
+    fn blend_is_confined_to_peak_fragmentation() {
+        assert_eq!(reconstruction_blend(0.0), 0);
+        assert_eq!(reconstruction_blend(0.35), 0);
+        assert_eq!(reconstruction_blend(0.5), 128);
+        assert_eq!(reconstruction_blend(0.65), 256);
+        assert_eq!(reconstruction_blend(1.0), 256);
+    }
+
+    #[test]
+    fn transition_endpoints_preserve_full_resolution_and_partial_tiles() {
+        let (w, h) = (17, 13);
+        let old = vec![0u8; w*h*4];
+        let mut next = vec![255u8; old.len()];
+        composite_fluent_reconstruction(&mut next, &old, w, h, 0.0, 96);
+        assert!(next.iter().all(|&v| v == 0));
+        next.fill(255);
+        composite_fluent_reconstruction(&mut next, &old, w, h, 0.5, 96);
+        assert!(next.iter().all(|&v| v == 128));
+        next.fill(255);
+        composite_fluent_reconstruction(&mut next, &old, w, h, 1.0, 96);
+        assert!(next.iter().all(|&v| v == 255));
+    }
+
+    #[test]
+    fn averaged_tiles_remain_premultiplied_and_preserve_edges() {
+        // Old opaque colors and new alpha-varying colors; 13x1 includes
+        // a partial final tile at the 12-pixel peak grid.
+        let mut old = [0u8; 13*4];
+        let mut next = [0u8; 13*4];
+        for p in old.chunks_exact_mut(4) { p.copy_from_slice(&[100, 50, 25, 255]); }
+        for p in next.chunks_exact_mut(4) { p.copy_from_slice(&[20, 10, 5, 40]); }
+        next[48..52].copy_from_slice(&[0, 0, 0, 0]);
+        composite_fluent_reconstruction(&mut next, &old, 13, 1, 0.5, 96);
+        assert_eq!(&next[0..4], &[60, 30, 15, 148]);
+        assert_eq!(&next[44..48], &[60, 30, 15, 148]);
+        assert_eq!(&next[48..52], &[50, 25, 13, 128]);
+        assert!(next.chunks_exact(4).all(|p| p[..3].iter().all(|&c| c <= p[3])));
     }
 }

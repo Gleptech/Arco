@@ -5,12 +5,15 @@ Arco is an independent native Windows utility that adds adjustable rounded displ
 
 ## Public beta
 
-Download the portable Windows ZIP from [Releases](https://github.com/Gleptech/Arco/releases). Extract it and run Arco.exe. The executable is unsigned; Windows may display a security prompt. Only run software from sources you trust.
+Download the portable Windows ZIP from [Arco v0.9.0-beta.2](https://github.com/Gleptech/Arco/releases/tag/v0.9.0-beta.2). Extract it and run Arco.exe. The executable is unsigned; Windows may display a security prompt. Only run software from sources you trust.
 
 - Adjustable corner rounding
 - Magnetic Glide and Split Sweep motion
 - Ambient Awareness and multi-display support
 - Persistent settings and system tray controls
+- Adaptive Radius Guide and refined privacy signals
+- Secure Arrival unlock animation
+- Fluent 2 adaptive interface and motion studies
 
 ## Design gallery
 
