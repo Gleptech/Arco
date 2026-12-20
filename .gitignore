@@ -1,0 +1,9 @@
+/target/
+.env
+.env.*
+*.log
+*.zip
+.vscode/
+.idea/
+Thumbs.db
+.DS_Store
