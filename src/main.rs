@@ -1954,7 +1954,7 @@ unsafe fn retarget_privacy(hwnd: HWND, flags: u8) {
     if privacy_animating() { PRIVACY_DIRTY.with(|v| v.set(true)); start_motion_clock(hwnd); }
 }
 // Optional Spectral Pulse / Privacy Fusion. Values are physical pixels.
-// A microphone alone owns the orange center pill; a camera alone owns the
+// A microphone alone owns the white center pill; a camera alone owns the
 // original green corner dot. Fusion adds separate, circular colored dots.
 const SPECTRAL_AMBER: [f32; 3] = [53.0, 159.0, 255.0]; // BGRA
 const SPECTRAL_GREEN: [f32; 3] = [134.0, 223.0, 54.0];
@@ -2167,8 +2167,8 @@ fn paint_fusion(pixels: &mut [u8], monitor: &MonitorRect, radius: f32, motion: F
             paint_spectral_capsule(pixels, monitor, cx, cy, 2.0*r, 2.0*r, color, opacity);
         }
     }
-    // Orange mic-only; transition to neutral white without any green tint.
-    let ink = std::array::from_fn(|i| SPECTRAL_AMBER[i] + (SPECTRAL_WHITE[i]-SPECTRAL_AMBER[i])*f);
+    // The center pill and waveform stay neutral white in both modes.
+    let ink = SPECTRAL_WHITE;
     let blend = smooth_glow(motion.voice * 6.0);
     let open = smooth_glow(m);
     paint_spectral_capsule(pixels, monitor, center, y, 96.0*scale*open, 8.0*scale*open,
