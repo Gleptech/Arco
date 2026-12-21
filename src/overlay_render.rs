@@ -68,7 +68,13 @@ pub(super) fn make_corner_mask(pixels: &mut [u8], width: i32, height: i32, radiu
 }
 
 // Two feathered highlights separate at the apex and follow the adjoining edges.
-pub(super) fn paint_split_sweep(pixels: &mut [u8], width: i32, height: i32, radius: f32, progress: f32) {
+pub(super) fn paint_split_sweep(
+    pixels: &mut [u8],
+    width: i32,
+    height: i32,
+    radius: f32,
+    progress: f32,
+) {
     let radius = radius.min(width as f32 / 2.0).min(height as f32 / 2.0);
     let travel = 1.0 - (1.0 - progress).powi(2);
     let fade = smooth_glow(progress / 0.09) * (1.0 - smooth_glow((progress - 0.24) / 0.76));
@@ -132,8 +138,12 @@ pub(super) fn paint_split_sweep(pixels: &mut [u8], width: i32, height: i32, radi
 pub(super) fn arrival_color(turn: f32) -> [f32; 3] {
     // BGRA order for the layered DIB; restrained, luminous accents.
     const PALETTE: [[f32; 3]; 7] = [
-        [113., 77., 255.], [68., 159., 255.], [101., 222., 249.],
-        [174., 230., 91.], [255., 184., 72.], [255., 112., 121.],
+        [113., 77., 255.],
+        [68., 159., 255.],
+        [101., 222., 249.],
+        [174., 230., 91.],
+        [255., 184., 72.],
+        [255., 112., 121.],
         [113., 77., 255.],
     ];
     let p = turn.rem_euclid(1.0) * 6.0;
@@ -142,14 +152,17 @@ pub(super) fn arrival_color(turn: f32) -> [f32; 3] {
     std::array::from_fn(|c| PALETTE[i][c] + (PALETTE[i + 1][c] - PALETTE[i][c]) * t)
 }
 pub(super) fn arrival_envelope(elapsed: f32) -> f32 {
-    smooth_glow(elapsed / 0.28) *
-        (1.0 - smooth_glow((elapsed - 0.72) / (ARRIVAL_SECONDS - 0.72)))
+    smooth_glow(elapsed / 0.28) * (1.0 - smooth_glow((elapsed - 0.72) / (ARRIVAL_SECONDS - 0.72)))
 }
 // Blend a temporary spectrum along the rounded display perimeter.
 pub(super) fn paint_secure_arrival(pixels: &mut [u8], w: i32, h: i32, radius: f32, elapsed: f32) {
-    if w < 2 || h < 2 || !(0.0..ARRIVAL_SECONDS).contains(&elapsed) { return; }
+    if w < 2 || h < 2 || !(0.0..ARRIVAL_SECONDS).contains(&elapsed) {
+        return;
+    }
     let envelope = arrival_envelope(elapsed);
-    if envelope <= 0.0 { return; }
+    if envelope <= 0.0 {
+        return;
+    }
     let r = radius.min(w as f32 / 2.0).min(h as f32 / 2.0);
     let band = (r + 9.0).ceil() as i32;
     let wf = w as f32;
@@ -163,13 +176,21 @@ pub(super) fn paint_secure_arrival(pixels: &mut [u8], w: i32, h: i32, radius: f3
         let yy = y as f32 + 0.5;
         let v = yy.min(hf - yy);
         for k in 0..count {
-            let x = if full || k < side { k } else { w - side + k - side };
+            let x = if full || k < side {
+                k
+            } else {
+                w - side + k - side
+            };
             let xx = x as f32 + 0.5;
             let u = xx.min(wf - xx);
             let depth = if u < r && v < r {
                 r - (r - u).hypot(r - v)
-            } else { u.min(v) };
-            if !(0.0..9.0).contains(&depth) { continue; }
+            } else {
+                u.min(v)
+            };
+            if !(0.0..9.0).contains(&depth) {
+                continue;
+            }
             // Radial angle in normalized monitor space: precisely one spectrum
             // regardless of screen aspect ratio, with a gradual clockwise drift.
             let angle = (yy / hf - 0.5).atan2(xx / wf - 0.5);
@@ -184,7 +205,8 @@ pub(super) fn paint_secure_arrival(pixels: &mut [u8], w: i32, h: i32, radius: f3
             let contribution = alpha * (255.0 - f32::from(pixel[3]));
             for c in 0..3 {
                 pixel[c] = (f32::from(pixel[c]) + color[c] * contribution / 255.0)
-                    .round().clamp(0.0, 255.0) as u8;
+                    .round()
+                    .clamp(0.0, 255.0) as u8;
             }
             pixel[3] = (f32::from(pixel[3]) + contribution).round().min(255.0) as u8;
         }

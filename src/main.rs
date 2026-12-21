@@ -8,19 +8,19 @@ mod polish;
 mod settings_store;
 
 #[cfg(test)]
-mod secure_arrival_tests;
-#[cfg(test)]
 mod fluent_reconstruction_tests;
 #[cfg(test)]
 mod rendering_tests;
+#[cfg(test)]
+mod secure_arrival_tests;
 
 use motion::{magnetic, smooth_glow};
+#[cfg(test)]
+use overlay_render::{arrival_color, arrival_envelope};
 use overlay_render::{
     connectivity_glow, is_inside_rounded_rect, make_corner_mask, paint_secure_arrival,
     paint_split_sweep,
 };
-#[cfg(test)]
-use overlay_render::{arrival_color, arrival_envelope};
 use settings_store::{load_settings, save_settings, startup_command};
 
 use std::{
@@ -96,7 +96,8 @@ unsafe fn cancel_arrival(hwnd: HWND, repaint: bool) {
 unsafe fn begin_arrival(hwnd: HWND) {
     cancel_arrival(hwnd, true);
     // Give the desktop compositor time to switch away from the lock screen.
-    let start = std::time::Instant::now() + std::time::Duration::from_millis(ARRIVAL_DELAY_MS as u64);
+    let start =
+        std::time::Instant::now() + std::time::Duration::from_millis(ARRIVAL_DELAY_MS as u64);
     ARRIVAL_START.with(|s| s.set(Some(start)));
     if SetTimer(hwnd, ARRIVAL_TIMER, ARRIVAL_FRAME_MS, None) == 0 {
         ARRIVAL_START.with(|s| s.set(None));
@@ -109,7 +110,9 @@ unsafe fn arrival_tick(hwnd: HWND) {
         return;
     };
     let now = std::time::Instant::now();
-    if now < start { return; }
+    if now < start {
+        return;
+    }
     if now.duration_since(start).as_secs_f32() >= ARRIVAL_SECONDS {
         cancel_arrival(hwnd, true);
     } else {
@@ -126,7 +129,6 @@ unsafe fn arrival_tick(hwnd: HWND) {
         });
     }
 }
-
 
 // Out-of-context WinEvent callbacks run on the installing UI thread.
 // Raw user32 declarations keep the existing windows-sys feature set intact.
@@ -1143,7 +1145,12 @@ unsafe fn tray_menu(hwnd: HWND) {
         );
     }
     AppendMenuW(menu, MF_STRING, 214, wide("Clear ambient tests").as_ptr());
-    AppendMenuW(menu, MF_STRING, 215, wide("Preview Secure Arrival").as_ptr());
+    AppendMenuW(
+        menu,
+        MF_STRING,
+        215,
+        wide("Preview Secure Arrival").as_ptr(),
+    );
     AppendMenuW(menu, MF_SEPARATOR, 0, ptr::null());
     AppendMenuW(menu, MF_STRING, 102, wide("Exit Arco").as_ptr());
     let mut point: POINT = mem::zeroed();
@@ -1238,7 +1245,6 @@ unsafe extern "system" fn window_proc(
 ) -> LRESULT {
     DefWindowProcW(hwnd, msg, wparam, lparam)
 }
-
 
 unsafe fn create_overlay(class_name: *const u16, monitor: MonitorRect) -> Result<(), String> {
     if monitor.width <= 0 || monitor.height <= 0 {
@@ -1426,7 +1432,10 @@ const SIGNAL_ENTRY_SECONDS: f32 = 0.22;
 const SIGNAL_RETRACT_SECONDS: f32 = 0.26;
 const MOTION_MSG: u32 = WM_APP + 4;
 #[link(name = "winmm")]
-extern "system" { fn timeBeginPeriod(period: u32) -> u32; fn timeEndPeriod(period: u32) -> u32; }
+extern "system" {
+    fn timeBeginPeriod(period: u32) -> u32;
+    fn timeEndPeriod(period: u32) -> u32;
+}
 struct MotionClock {
     stop: std::sync::mpsc::Sender<()>,
     pending: std::sync::Arc<std::sync::atomic::AtomicBool>,
@@ -1435,17 +1444,35 @@ struct MotionClock {
 thread_local! { static MOTION_CLOCK: RefCell<Option<MotionClock>> = const { RefCell::new(None) }; }
 unsafe fn motion_hz() -> u32 {
     OVERLAYS.with(|overlays| {
-        overlays.borrow().iter().filter(|(_, m)| is_active_display(m)).map(|(_, m)| {
-            let device: Vec<u16> = format!(r"\\.\DISPLAY{}", m.label.trim_start_matches("Display ")).encode_utf16().chain(std::iter::once(0)).collect();
-            let mut mode: DEVMODEW = mem::zeroed();
-            mode.dmSize = mem::size_of::<DEVMODEW>() as u16;
-            if EnumDisplaySettingsW(device.as_ptr(), ENUM_CURRENT_SETTINGS, &mut mode) != 0 && mode.dmDisplayFrequency > 1 { mode.dmDisplayFrequency.clamp(30, 240) } else { 60 }
-        }).max().unwrap_or(60)
+        overlays
+            .borrow()
+            .iter()
+            .filter(|(_, m)| is_active_display(m))
+            .map(|(_, m)| {
+                let device: Vec<u16> =
+                    format!(r"\\.\DISPLAY{}", m.label.trim_start_matches("Display "))
+                        .encode_utf16()
+                        .chain(std::iter::once(0))
+                        .collect();
+                let mut mode: DEVMODEW = mem::zeroed();
+                mode.dmSize = mem::size_of::<DEVMODEW>() as u16;
+                if EnumDisplaySettingsW(device.as_ptr(), ENUM_CURRENT_SETTINGS, &mut mode) != 0
+                    && mode.dmDisplayFrequency > 1
+                {
+                    mode.dmDisplayFrequency.clamp(30, 240)
+                } else {
+                    60
+                }
+            })
+            .max()
+            .unwrap_or(60)
     })
 }
 // Post frame messages at the active display refresh rate without blocking the UI.
 unsafe fn start_motion_clock(hwnd: HWND) {
-    if MOTION_CLOCK.with(|c| c.borrow().is_some()) { return; }
+    if MOTION_CLOCK.with(|c| c.borrow().is_some()) {
+        return;
+    }
     let interval = std::time::Duration::from_secs_f64(1.0 / motion_hz() as f64);
     let (stop, rx) = std::sync::mpsc::channel();
     let pending = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
@@ -1457,20 +1484,38 @@ unsafe fn start_motion_clock(hwnd: HWND) {
         let mut deadline = std::time::Instant::now() + interval;
         loop {
             match rx.recv_timeout(deadline.saturating_duration_since(std::time::Instant::now())) {
-                Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {}, _ => break,
+                Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {}
+                _ => break,
             }
             if !flag.swap(true, Ordering::AcqRel) {
-                if unsafe { PostMessageW(window as HWND, MOTION_MSG, 0, 0) } == 0 { break; }
+                if unsafe { PostMessageW(window as HWND, MOTION_MSG, 0, 0) } == 0 {
+                    break;
+                }
             }
             deadline += interval;
-            if deadline <= std::time::Instant::now() { deadline = std::time::Instant::now() + interval; }
+            if deadline <= std::time::Instant::now() {
+                deadline = std::time::Instant::now() + interval;
+            }
         }
-        if fine { unsafe { timeEndPeriod(1); } }
+        if fine {
+            unsafe {
+                timeEndPeriod(1);
+            }
+        }
     });
-    MOTION_CLOCK.with(|c| *c.borrow_mut() = Some(MotionClock { stop, pending, worker }));
+    MOTION_CLOCK.with(|c| {
+        *c.borrow_mut() = Some(MotionClock {
+            stop,
+            pending,
+            worker,
+        })
+    });
 }
 fn stop_motion_clock() {
-    if let Some(clock) = MOTION_CLOCK.with(|c| c.borrow_mut().take()) { let _ = clock.stop.send(()); let _ = clock.worker.join(); }
+    if let Some(clock) = MOTION_CLOCK.with(|c| c.borrow_mut().take()) {
+        let _ = clock.stop.send(());
+        let _ = clock.worker.join();
+    }
 }
 
 const SIGNAL_RELEASE_SECONDS: f32 = 0.35;
@@ -1483,19 +1528,35 @@ thread_local! {
     static RADIUS_GUIDE: Cell<Option<(std::time::Instant, Option<std::time::Instant>)>> = const { Cell::new(None) };
 }
 unsafe fn sample_radius_ink() {
-    if RADIUS_INK.with(|cache| !cache.borrow().is_empty()) { return; }
+    if RADIUS_INK.with(|cache| !cache.borrow().is_empty()) {
+        return;
+    }
     let dc = GetDC(ptr::null_mut());
     if !dc.is_null() {
         OVERLAYS.with(|overlays| {
             for (_, monitor) in overlays.borrow().iter() {
-                if !is_active_display(monitor) { continue; }
+                if !is_active_display(monitor) {
+                    continue;
+                }
                 let mut inks = [255.0; 4];
                 for corner in 0..4 {
-                    let x = if corner % 2 == 0 { 40 } else { monitor.width - 41 };
+                    let x = if corner % 2 == 0 {
+                        40
+                    } else {
+                        monitor.width - 41
+                    };
                     let y = if corner < 2 { 40 } else { monitor.height - 41 };
-                    let color = GetPixel(dc, monitor.left + x.clamp(0, monitor.width-1), monitor.top + y.clamp(0, monitor.height-1));
-                    let l = 0.2126 * (color & 255) as f32 + 0.7152 * ((color >> 8) & 255) as f32 + 0.0722 * ((color >> 16) & 255) as f32;
-                    if color != u32::MAX && l > 145.0 { inks[corner] = 0.0; }
+                    let color = GetPixel(
+                        dc,
+                        monitor.left + x.clamp(0, monitor.width - 1),
+                        monitor.top + y.clamp(0, monitor.height - 1),
+                    );
+                    let l = 0.2126 * (color & 255) as f32
+                        + 0.7152 * ((color >> 8) & 255) as f32
+                        + 0.0722 * ((color >> 16) & 255) as f32;
+                    if color != u32::MAX && l > 145.0 {
+                        inks[corner] = 0.0;
+                    }
                 }
                 RADIUS_INK.with(|cache| cache.borrow_mut().insert(monitor.id.clone(), inks));
             }
@@ -1504,25 +1565,55 @@ unsafe fn sample_radius_ink() {
     }
 }
 fn signal_entry_progress(now: std::time::Instant) -> f32 {
-    SIGNAL_ENTRY.with(Cell::get).map(|(start, from, to)| {
-        let duration = if to > from { SIGNAL_ENTRY_SECONDS } else { SIGNAL_RETRACT_SECONDS };
-        let t = (now.saturating_duration_since(start).as_secs_f32() / duration).clamp(0.0, 1.0);
-        let ease = if to > from { 1.0 - (1.0-t).powi(3) } else { t*t*(3.0-2.0*t) };
-        from + (to-from)*ease
-    }).unwrap_or(0.0)
+    SIGNAL_ENTRY
+        .with(Cell::get)
+        .map(|(start, from, to)| {
+            let duration = if to > from {
+                SIGNAL_ENTRY_SECONDS
+            } else {
+                SIGNAL_RETRACT_SECONDS
+            };
+            let t = (now.saturating_duration_since(start).as_secs_f32() / duration).clamp(0.0, 1.0);
+            let ease = if to > from {
+                1.0 - (1.0 - t).powi(3)
+            } else {
+                t * t * (3.0 - 2.0 * t)
+            };
+            from + (to - from) * ease
+        })
+        .unwrap_or(0.0)
 }
 fn retarget_signal_entry(now: std::time::Instant, visible: bool) {
     let to = if visible { 1.0 } else { 0.0 };
-    if SIGNAL_ENTRY.with(Cell::get).map(|(_, _, target)| target).unwrap_or(0.0) != to {
+    if SIGNAL_ENTRY
+        .with(Cell::get)
+        .map(|(_, _, target)| target)
+        .unwrap_or(0.0)
+        != to
+    {
         let from = signal_entry_progress(now);
         SIGNAL_ENTRY.with(|v| v.set(Some((now, from, to))));
     }
 }
 fn signal_opacity(now: std::time::Instant) -> f32 {
-    let smooth = |x: f32| { let t = x.clamp(0.0, 1.0); t*t*(3.0-2.0*t) };
+    let smooth = |x: f32| {
+        let t = x.clamp(0.0, 1.0);
+        t * t * (3.0 - 2.0 * t)
+    };
     match RADIUS_GUIDE.with(Cell::get) {
-        Some((_, Some(end))) => SIGNAL_FADE_FROM.with(Cell::get) * (1.0-smooth(now.saturating_duration_since(end).as_secs_f32()/SIGNAL_RELEASE_SECONDS)),
-        Some((_, None)) => SIGNAL_RECOVER.with(Cell::get).map(|(t, from)| from+(1.0-from)*smooth(now.saturating_duration_since(t).as_secs_f32()/0.12)).unwrap_or(1.0),
+        Some((_, Some(end))) => {
+            SIGNAL_FADE_FROM.with(Cell::get)
+                * (1.0
+                    - smooth(
+                        now.saturating_duration_since(end).as_secs_f32() / SIGNAL_RELEASE_SECONDS,
+                    ))
+        }
+        Some((_, None)) => SIGNAL_RECOVER
+            .with(Cell::get)
+            .map(|(t, from)| {
+                from + (1.0 - from) * smooth(now.saturating_duration_since(t).as_secs_f32() / 0.12)
+            })
+            .unwrap_or(1.0),
         None => 0.0,
     }
 }
@@ -1552,35 +1643,84 @@ unsafe fn release_radius_guide(hwnd: HWND) {
 }
 unsafe fn radius_guide_tick(_hwnd: HWND) {
     let state = RADIUS_GUIDE.with(Cell::get);
-    if state.is_none() { return; }
-    let done = state.and_then(|(_, end)| end).map(|end| end.elapsed().as_secs_f32() >= SIGNAL_RELEASE_SECONDS).unwrap_or(false);
-    if done { RADIUS_GUIDE.with(|v| v.set(None)); }
+    if state.is_none() {
+        return;
+    }
+    let done = state
+        .and_then(|(_, end)| end)
+        .map(|end| end.elapsed().as_secs_f32() >= SIGNAL_RELEASE_SECONDS)
+        .unwrap_or(false);
+    if done {
+        RADIUS_GUIDE.with(|v| v.set(None));
+    }
     let now = std::time::Instant::now();
     let was_visible = SIGNAL_ENTRY.with(Cell::get).is_some();
     if done || DISPLAY_RADIUS.with(Cell::get) >= SIGNAL_ENTRY_RADIUS || was_visible {
         repaint_displays(true, false);
     }
-    if done || (DISPLAY_RADIUS.with(Cell::get) < SIGNAL_ENTRY_RADIUS && signal_entry_progress(now) <= 0.0) {
+    if done
+        || (DISPLAY_RADIUS.with(Cell::get) < SIGNAL_ENTRY_RADIUS
+            && signal_entry_progress(now) <= 0.0)
+    {
         SIGNAL_ENTRY.with(|v| v.set(None));
     }
 }
 unsafe fn paint_radius_guide(pixels: &mut [u8], monitor: &MonitorRect, radius: f32) {
-    let Some((start, _end)) = RADIUS_GUIDE.with(Cell::get) else { return; };
-    let r = radius.min(monitor.width as f32 / 2.0).min(monitor.height as f32 / 2.0);
-    if monitor.width < 100 || monitor.height < 100 { return; }
+    let Some((start, _end)) = RADIUS_GUIDE.with(Cell::get) else {
+        return;
+    };
+    let r = radius
+        .min(monitor.width as f32 / 2.0)
+        .min(monitor.height as f32 / 2.0);
+    if monitor.width < 100 || monitor.height < 100 {
+        return;
+    }
     let now = std::time::Instant::now();
     let entry_ease = signal_entry_progress(now);
-    if entry_ease <= 0.0 { return; }
+    if entry_ease <= 0.0 {
+        return;
+    }
     let elapsed = now.duration_since(start).as_secs_f32();
-    let entry_t = 1.0 - (1.0-entry_ease).cbrt();
+    let entry_t = 1.0 - (1.0 - entry_ease).cbrt();
     let dot_scale = entry_ease.sqrt();
     let fade = signal_opacity(now);
     let phase = (elapsed / SIGNAL_PULSE_SECONDS).fract();
-    let inks = RADIUS_INK.with(|cache| cache.borrow().get(&monitor.id).copied().unwrap_or([255.0; 4]));
-    paint_signal_geometry(pixels, monitor, r, entry_ease, entry_t, dot_scale, fade, phase, 1.0, inks.map(|v| Some([v; 3])));
+    let inks = RADIUS_INK.with(|cache| {
+        cache
+            .borrow()
+            .get(&monitor.id)
+            .copied()
+            .unwrap_or([255.0; 4])
+    });
+    paint_signal_geometry(
+        pixels,
+        monitor,
+        r,
+        entry_ease,
+        entry_t,
+        dot_scale,
+        fade,
+        phase,
+        1.0,
+        inks.map(|v| Some([v; 3])),
+    );
 }
-fn paint_signal_geometry(pixels: &mut [u8], monitor: &MonitorRect, r: f32, entry_ease: f32, entry_t: f32, dot_scale: f32, fade: f32, phase: f32, pulse_gain: f32, inks: [Option<[f32;3]>;4]) {
-    let smooth = |x: f32| { let t = x.clamp(0.0, 1.0); t*t*(3.0-2.0*t) };
+fn paint_signal_geometry(
+    pixels: &mut [u8],
+    monitor: &MonitorRect,
+    r: f32,
+    entry_ease: f32,
+    entry_t: f32,
+    dot_scale: f32,
+    fade: f32,
+    phase: f32,
+    pulse_gain: f32,
+    inks: [Option<[f32; 3]>; 4],
+) {
+    let smooth = |x: f32| {
+        let t = x.clamp(0.0, 1.0);
+        t * t * (3.0 - 2.0 * t)
+    };
     let growth = (r - SIGNAL_MIN_RADIUS).max(0.0);
     let center = growth + 10.0;
     let half_arc = growth * std::f32::consts::FRAC_PI_4;
@@ -1590,17 +1730,28 @@ fn paint_signal_geometry(pixels: &mut [u8], monitor: &MonitorRect, r: f32, entry
     for i in (-6i32..=6).filter(|i| *i != 0).chain(std::iter::once(0)) {
         let n = i.abs() as f32;
         let d = n * 10.0 / extent;
-        if i != 0 && d >= 1.0 { continue; }
-        let progress = if i == 0 { 1.0 } else { smooth((growth - (n-1.0)*2.6)/5.5) * smooth(entry_t) };
-        if progress <= 0.0 { continue; }
-        let strength = (1.0-d).max(0.0).powf(0.85);
-        let s = i as f32 * 10.0 * progress;
-        let wave = pulse_gain * (-((s.abs()/extent - (-0.22 + phase*1.5))/0.21).powi(2)).exp();
-        let opacity = if i == 0 {
-            0.86 + 0.14*fade*pulse_gain*(phase*std::f32::consts::TAU).cos()
+        if i != 0 && d >= 1.0 {
+            continue;
+        }
+        let progress = if i == 0 {
+            1.0
         } else {
-            (0.10 + 0.58*strength + 0.85*SIGNAL_PULSE_INTENSITY*wave*fade).min(1.0)*progress
-        } * fade * if i == 0 { dot_scale } else { 1.0 };
+            smooth((growth - (n - 1.0) * 2.6) / 5.5) * smooth(entry_t)
+        };
+        if progress <= 0.0 {
+            continue;
+        }
+        let strength = (1.0 - d).max(0.0).powf(0.85);
+        let s = i as f32 * 10.0 * progress;
+        let wave =
+            pulse_gain * (-((s.abs() / extent - (-0.22 + phase * 1.5)) / 0.21).powi(2)).exp();
+        let opacity = if i == 0 {
+            0.86 + 0.14 * fade * pulse_gain * (phase * std::f32::consts::TAU).cos()
+        } else {
+            (0.10 + 0.58 * strength + 0.85 * SIGNAL_PULSE_INTENSITY * wave * fade).min(1.0)
+                * progress
+        } * fade
+            * if i == 0 { dot_scale } else { 1.0 };
         let (cx, cy, tx, ty) = if s < -half_arc {
             (10.0, center - s - half_arc, 0.0, -1.0)
         } else if s > half_arc {
@@ -1610,31 +1761,69 @@ fn paint_signal_geometry(pixels: &mut [u8], monitor: &MonitorRect, r: f32, entry
             let (sn, cs) = a.sin_cos();
             (center - growth * cs, center - growth * sn, sn, -cs)
         } else {
-            (10.0, 10.0, std::f32::consts::FRAC_1_SQRT_2, -std::f32::consts::FRAC_1_SQRT_2)
+            (
+                10.0,
+                10.0,
+                std::f32::consts::FRAC_1_SQRT_2,
+                -std::f32::consts::FRAC_1_SQRT_2,
+            )
         };
         // Launch the origin diagonally from the physical screen corner.
-        let (cx, cy) = if i == 0 { (cx * entry_ease, cy * entry_ease) } else { (cx, cy) };
+        let (cx, cy) = if i == 0 {
+            (cx * entry_ease, cy * entry_ease)
+        } else {
+            (cx, cy)
+        };
         let half_width = 1.2 * progress * if i == 0 { dot_scale } else { 1.0 };
-        let half_height = if i == 0 { (2.4 + 2.6*smooth(growth/9.0))*0.5*dot_scale } else { 2.5*(0.35+0.65*strength)*progress };
+        let half_height = if i == 0 {
+            (2.4 + 2.6 * smooth(growth / 9.0)) * 0.5 * dot_scale
+        } else {
+            2.5 * (0.35 + 0.65 * strength) * progress
+        };
         let cap = half_height.min(half_width);
         let straight = (half_height - half_width).abs();
         let bound = half_width.max(half_height) + 1.0;
         for corner in 0..4 {
-            let Some(ink) = inks[corner] else { continue; };
-            for y in ((cy-bound).floor() as i32).max(0)..=((cy+bound).ceil() as i32).min(monitor.height/2-1) {
-                for x in ((cx-bound).floor() as i32).max(0)..=((cx+bound).ceil() as i32).min(monitor.width/2-1) {
+            let Some(ink) = inks[corner] else {
+                continue;
+            };
+            for y in ((cy - bound).floor() as i32).max(0)
+                ..=((cy + bound).ceil() as i32).min(monitor.height / 2 - 1)
+            {
+                for x in ((cx - bound).floor() as i32).max(0)
+                    ..=((cx + bound).ceil() as i32).min(monitor.width / 2 - 1)
+                {
                     let dx = x as f32 + 0.5 - cx;
                     let dy = y as f32 + 0.5 - cy;
                     let along = dx * tx + dy * ty;
                     let across = -dx * ty + dy * tx;
-                    let dist = if half_height >= half_width { (across.abs() - straight).max(0.0).hypot(along) } else { (along.abs() - straight).max(0.0).hypot(across) };
+                    let dist = if half_height >= half_width {
+                        (across.abs() - straight).max(0.0).hypot(along)
+                    } else {
+                        (along.abs() - straight).max(0.0).hypot(across)
+                    };
                     let alpha = opacity * (cap + 0.5 - dist).clamp(0.0, 1.0);
-                    if alpha <= 0.0 { continue; }
-                    let px = if corner % 2 == 0 { x } else { monitor.width - 1 - x };
-                    let py = if corner < 2 { y } else { monitor.height - 1 - y };
-                    let index = (py as usize * monitor.width as usize + px as usize)*4;
-                    for c in 0..3 { pixels[index+c] = (ink[c]*alpha + pixels[index+c] as f32*(1.0-alpha)).round() as u8; }
-                    pixels[index+3] = (255.0*alpha + pixels[index+3] as f32*(1.0-alpha)).round() as u8;
+                    if alpha <= 0.0 {
+                        continue;
+                    }
+                    let px = if corner % 2 == 0 {
+                        x
+                    } else {
+                        monitor.width - 1 - x
+                    };
+                    let py = if corner < 2 {
+                        y
+                    } else {
+                        monitor.height - 1 - y
+                    };
+                    let index = (py as usize * monitor.width as usize + px as usize) * 4;
+                    for c in 0..3 {
+                        pixels[index + c] = (ink[c] * alpha
+                            + pixels[index + c] as f32 * (1.0 - alpha))
+                            .round() as u8;
+                    }
+                    pixels[index + 3] =
+                        (255.0 * alpha + pixels[index + 3] as f32 * (1.0 - alpha)).round() as u8;
                 }
             }
         }
@@ -1645,45 +1834,77 @@ thread_local! {
     static PRIVACY_DIRTY: Cell<bool> = const { Cell::new(false) };
     static PRIVACY_MOTION: Cell<[Option<(std::time::Instant,f32,f32)>;2]> = const { Cell::new([None;2]) };
 }
-fn privacy_progress(state: Option<(std::time::Instant,f32,f32)>, now: std::time::Instant) -> f32 {
-    state.map(|(start,from,to)| {
-        let duration = if to > from { 0.55 } else { 0.35 };
-        let t = (now.saturating_duration_since(start).as_secs_f32()/duration).clamp(0.0,1.0);
-        from+(to-from)*t*t*(3.0-2.0*t)
-    }).unwrap_or(0.0)
+fn privacy_progress(state: Option<(std::time::Instant, f32, f32)>, now: std::time::Instant) -> f32 {
+    state
+        .map(|(start, from, to)| {
+            let duration = if to > from { 0.55 } else { 0.35 };
+            let t = (now.saturating_duration_since(start).as_secs_f32() / duration).clamp(0.0, 1.0);
+            from + (to - from) * t * t * (3.0 - 2.0 * t)
+        })
+        .unwrap_or(0.0)
 }
 fn privacy_animating() -> bool {
-    PRIVACY_MOTION.with(|v| v.get().iter().flatten().any(|(start,from,to)| start.elapsed().as_secs_f32() < if to > from {0.55} else {0.35}))
+    PRIVACY_MOTION.with(|v| {
+        v.get().iter().flatten().any(|(start, from, to)| {
+            start.elapsed().as_secs_f32() < if to > from { 0.55 } else { 0.35 }
+        })
+    })
 }
 unsafe fn retarget_privacy(hwnd: HWND, flags: u8) {
     let now = std::time::Instant::now();
     PRIVACY_MOTION.with(|v| {
         let mut states = v.get();
         for i in 0..2 {
-            let to = if flags & (1<<i) != 0 {1.0} else {0.0};
-            if states[i].map(|(_,_,t)| t).unwrap_or(0.0) != to {
-                states[i] = Some((now,privacy_progress(states[i],now),to));
+            let to = if flags & (1 << i) != 0 { 1.0 } else { 0.0 };
+            if states[i].map(|(_, _, t)| t).unwrap_or(0.0) != to {
+                states[i] = Some((now, privacy_progress(states[i], now), to));
             }
         }
         v.set(states);
     });
-    if privacy_animating() { PRIVACY_DIRTY.with(|v| v.set(true)); start_motion_clock(hwnd); }
+    if privacy_animating() {
+        PRIVACY_DIRTY.with(|v| v.set(true));
+        start_motion_clock(hwnd);
+    }
 }
 fn paint_privacy_signal(pixels: &mut [u8], monitor: &MonitorRect) {
-    if monitor.width < 100 || monitor.height < 100 { return; }
+    if monitor.width < 100 || monitor.height < 100 {
+        return;
+    }
     let now = std::time::Instant::now();
     let states = PRIVACY_MOTION.with(Cell::get);
     for i in 0..2 {
-        let p = privacy_progress(states[i],now);
-        if p <= 0.0 { continue; }
-        let entry = (p*2.0).min(1.0);
-        let radius = 10.0 + 22.0*((p-0.25)/0.75).clamp(0.0,1.0);
-        let mut inks = [None;4];
-        inks[i] = Some(if i == 0 {[66.0,173.0,255.0]} else {[138.0,217.0,66.0]});
-        let elapsed = states[i].map(|(start,_,_)| now.saturating_duration_since(start).as_secs_f32()).unwrap_or(0.0);
-        let duration = states[i].map(|(_,from,to)| if to > from {0.55} else {0.35}).unwrap_or(0.55);
-        let pulse = (1.0-elapsed/duration).clamp(0.0,1.0);
-        paint_signal_geometry(pixels,monitor,radius,entry,entry,entry.sqrt(),entry,(elapsed/SIGNAL_PULSE_SECONDS).fract(),pulse,inks);
+        let p = privacy_progress(states[i], now);
+        if p <= 0.0 {
+            continue;
+        }
+        let entry = (p * 2.0).min(1.0);
+        let radius = 10.0 + 22.0 * ((p - 0.25) / 0.75).clamp(0.0, 1.0);
+        let mut inks = [None; 4];
+        inks[i] = Some(if i == 0 {
+            [66.0, 173.0, 255.0]
+        } else {
+            [138.0, 217.0, 66.0]
+        });
+        let elapsed = states[i]
+            .map(|(start, _, _)| now.saturating_duration_since(start).as_secs_f32())
+            .unwrap_or(0.0);
+        let duration = states[i]
+            .map(|(_, from, to)| if to > from { 0.55 } else { 0.35 })
+            .unwrap_or(0.55);
+        let pulse = (1.0 - elapsed / duration).clamp(0.0, 1.0);
+        paint_signal_geometry(
+            pixels,
+            monitor,
+            radius,
+            entry,
+            entry,
+            entry.sqrt(),
+            entry,
+            (elapsed / SIGNAL_PULSE_SECONDS).fract(),
+            pulse,
+            inks,
+        );
     }
 }
 
@@ -1755,8 +1976,13 @@ unsafe fn paint_overlay(
         if let Some(start) = ARRIVAL_START.with(Cell::get) {
             let now = std::time::Instant::now();
             if now >= start {
-                paint_secure_arrival(pixels, monitor.width, monitor.height, radius,
-                    now.duration_since(start).as_secs_f32());
+                paint_secure_arrival(
+                    pixels,
+                    monitor.width,
+                    monitor.height,
+                    radius,
+                    now.duration_since(start).as_secs_f32(),
+                );
             }
         }
     }
@@ -1779,7 +2005,9 @@ unsafe fn paint_overlay(
     if is_active_display(monitor) {
         paint_radius_guide(pixels, monitor, radius);
     }
-    if ambient && radius >= AMBIENT_MIN_RADIUS { paint_privacy_signal(pixels, monitor); }
+    if ambient && radius >= AMBIENT_MIN_RADIUS {
+        paint_privacy_signal(pixels, monitor);
+    }
 
     let destination = POINT {
         x: monitor.left,
@@ -2046,10 +2274,19 @@ unsafe fn glide_tick(hwnd: HWND) {
         let rounded = next.round() as i32;
         let previous = RADIUS.with(|v| v.replace(rounded));
         ENABLED.with(|v| v.set(rounded > 0));
-        if rounded < CORNER_RADIUS { AMBIENT_ENABLED.with(|v| v.set(false)); }
-        else if previous < CORNER_RADIUS { AMBIENT_ENABLED.with(|v| v.set(true)); }
-        let visual = if !dragging && settled { target_radius() } else { next };
-        if DISPLAY_RADIUS.with(Cell::get) != visual { render_radius(visual); }
+        if rounded < CORNER_RADIUS {
+            AMBIENT_ENABLED.with(|v| v.set(false));
+        } else if previous < CORNER_RADIUS {
+            AMBIENT_ENABLED.with(|v| v.set(true));
+        }
+        let visual = if !dragging && settled {
+            target_radius()
+        } else {
+            next
+        };
+        if DISPLAY_RADIUS.with(Cell::get) != visual {
+            render_radius(visual);
+        }
         GLIDE_COMMIT.with(|v| v.set(Some(now)));
     }
     if next != old {
@@ -2071,7 +2308,9 @@ unsafe fn release_glide(hwnd: HWND) {
             raw.round()
         })
     });
-    if GLIDE_LAST.with(Cell::get).is_none() { GLIDE_LAST.with(|v| v.set(Some(std::time::Instant::now()))); }
+    if GLIDE_LAST.with(Cell::get).is_none() {
+        GLIDE_LAST.with(|v| v.set(Some(std::time::Instant::now())));
+    }
     start_motion_clock(hwnd);
 }
 
@@ -2113,18 +2352,38 @@ struct FluentTheme {
     thumb: u32,
 }
 const DARK_THEME: FluentTheme = FluentTheme {
-    dark: true, high_contrast: false, base: 0x202020, surface: 0x292929,
-    stroke: 0x3b3b3b, text: 0xf5f5f5, secondary: 0xbdbdbd,
-    control: 0x343434, hover: 0x414141, pressed: 0x252525,
-    accent: 0x70bdf0, on_accent: 0x102433, track: 0x777777,
-    zone: 0x354c60, thumb: 0xf3f3f3,
+    dark: true,
+    high_contrast: false,
+    base: 0x202020,
+    surface: 0x292929,
+    stroke: 0x3b3b3b,
+    text: 0xf5f5f5,
+    secondary: 0xbdbdbd,
+    control: 0x343434,
+    hover: 0x414141,
+    pressed: 0x252525,
+    accent: 0x70bdf0,
+    on_accent: 0x102433,
+    track: 0x777777,
+    zone: 0x354c60,
+    thumb: 0xf3f3f3,
 };
 const LIGHT_THEME: FluentTheme = FluentTheme {
-    dark: false, high_contrast: false, base: 0xf3f3f3, surface: 0xfafafa,
-    stroke: 0xd9d9d9, text: 0x202020, secondary: 0x555555,
-    control: 0xffffff, hover: 0xededed, pressed: 0xe0e0e0,
-    accent: 0x0067a6, on_accent: 0xffffff, track: 0x777777,
-    zone: 0xd6e8f7, thumb: 0xffffff,
+    dark: false,
+    high_contrast: false,
+    base: 0xf3f3f3,
+    surface: 0xfafafa,
+    stroke: 0xd9d9d9,
+    text: 0x202020,
+    secondary: 0x555555,
+    control: 0xffffff,
+    hover: 0xededed,
+    pressed: 0xe0e0e0,
+    accent: 0x0067a6,
+    on_accent: 0xffffff,
+    track: 0x777777,
+    zone: 0xd6e8f7,
+    thumb: 0xffffff,
 };
 const FLUENT_REVEAL_TIMER: usize = 53;
 const FLUENT_REVEAL_SECONDS: f32 = 1.800;
@@ -2151,12 +2410,17 @@ struct RevealTargetKey {
 impl RevealTargetKey {
     fn capture(radius: f32) -> Self {
         Self {
-            theme: fluent_theme(), mica: FLUENT_MICA_ALPHA.with(Cell::get),
-            radius: radius.to_bits(), slider: SLIDER_RADIUS.with(Cell::get).to_bits(),
-            guide: (guide_opacity().clamp(0.,1.)*255.).round() as u8,
-            enabled: ENABLED.with(Cell::get), hover: HOVER.with(Cell::get),
-            pressed: PRESSED.with(Cell::get), drag: DRAG.with(Cell::get),
-            ambient: AMBIENT_ENABLED.with(Cell::get), tray: TRAY.with(Cell::get),
+            theme: fluent_theme(),
+            mica: FLUENT_MICA_ALPHA.with(Cell::get),
+            radius: radius.to_bits(),
+            slider: SLIDER_RADIUS.with(Cell::get).to_bits(),
+            guide: (guide_opacity().clamp(0., 1.) * 255.).round() as u8,
+            enabled: ENABLED.with(Cell::get),
+            hover: HOVER.with(Cell::get),
+            pressed: PRESSED.with(Cell::get),
+            drag: DRAG.with(Cell::get),
+            ambient: AMBIENT_ENABLED.with(Cell::get),
+            tray: TRAY.with(Cell::get),
             caption: display_caption(),
         }
     }
@@ -2202,18 +2466,33 @@ struct PrivateView {
 }
 impl PrivateView {
     const fn new() -> Self {
-        Self { active: false, last_input: None, last_click: None, clicks: 0,
-            title_down: false, menu_open: false, last_mouse: None, transition: None }
+        Self {
+            active: false,
+            last_input: None,
+            last_click: None,
+            clicks: 0,
+            title_down: false,
+            menu_open: false,
+            last_mouse: None,
+            transition: None,
+        }
     }
     fn trace(self, now: std::time::Instant) -> f32 {
         let target = if self.active { 1.0 } else { 0.0 };
-        self.transition.map(|(start, from)| {
-            let t = (now.saturating_duration_since(start).as_secs_f32() / PRIVATE_VIEW_SECONDS).clamp(0.,1.);
-            from + (target-from)*t
-        }).unwrap_or(target)
+        self.transition
+            .map(|(start, from)| {
+                let t = (now.saturating_duration_since(start).as_secs_f32() / PRIVATE_VIEW_SECONDS)
+                    .clamp(0., 1.);
+                from + (target - from) * t
+            })
+            .unwrap_or(target)
     }
     fn title_click(&mut self, now: std::time::Instant) -> bool {
-        if self.last_click.map(|t| now.saturating_duration_since(t) > TITLE_CLICK_GAP).unwrap_or(true) {
+        if self
+            .last_click
+            .map(|t| now.saturating_duration_since(t) > TITLE_CLICK_GAP)
+            .unwrap_or(true)
+        {
             self.clicks = 0;
         }
         self.last_click = Some(now);
@@ -2222,10 +2501,16 @@ impl PrivateView {
             self.clicks = 0;
             self.last_click = None;
             true
-        } else { false }
+        } else {
+            false
+        }
     }
     fn expired(self, now: std::time::Instant) -> bool {
-        self.active && self.last_input.map(|t| now.saturating_duration_since(t) >= PRIVATE_VIEW_IDLE).unwrap_or(false)
+        self.active
+            && self
+                .last_input
+                .map(|t| now.saturating_duration_since(t) >= PRIVATE_VIEW_IDLE)
+                .unwrap_or(false)
     }
 }
 thread_local! {
@@ -2233,10 +2518,13 @@ thread_local! {
     static PRIVATE_DRAW: RefCell<Vec<u8>> = const { RefCell::new(Vec::new()) };
 }
 fn title_region(x: i32, y: i32) -> bool {
-    TITLE_REGION.contains(x,y)
+    TITLE_REGION.contains(x, y)
 }
 fn private_view_visible() -> bool {
-    PRIVATE_VIEW.with(|v| { let s = v.get(); s.active || s.transition.is_some() })
+    PRIVATE_VIEW.with(|v| {
+        let s = v.get();
+        s.active || s.transition.is_some()
+    })
 }
 unsafe fn reset_private_view(hwnd: HWND) {
     KillTimer(hwnd, PRIVATE_VIEW_TIMER);
@@ -2299,7 +2587,9 @@ fn private_activity(mouse: Option<(i32, i32)>) {
         let mut s = v.get();
         if s.active && (mouse.is_none() || mouse != s.last_mouse) {
             s.last_input = Some(std::time::Instant::now());
-            if mouse.is_some() { s.last_mouse = mouse; }
+            if mouse.is_some() {
+                s.last_mouse = mouse;
+            }
             v.set(s);
         }
     });
@@ -2307,28 +2597,40 @@ fn private_activity(mouse: Option<(i32, i32)>) {
 fn private_title_down(x: i32, y: i32) {
     PRIVATE_VIEW.with(|v| {
         let mut s = v.get();
-        s.title_down = title_region(x,y);
-        if !s.title_down { s.clicks = 0; s.last_click = None; }
+        s.title_down = title_region(x, y);
+        if !s.title_down {
+            s.clicks = 0;
+            s.last_click = None;
+        }
         v.set(s);
     });
 }
 unsafe fn private_title_up(hwnd: HWND, x: i32, y: i32) {
     let toggle = PRIVATE_VIEW.with(|v| {
         let mut s = v.get();
-        let valid = s.title_down && title_region(x,y);
+        let valid = s.title_down && title_region(x, y);
         s.title_down = false;
-        let toggle = if valid { s.title_click(std::time::Instant::now()) }
-            else { s.clicks = 0; s.last_click = None; false };
+        let toggle = if valid {
+            s.title_click(std::time::Instant::now())
+        } else {
+            s.clicks = 0;
+            s.last_click = None;
+            false
+        };
         v.set(s);
         toggle
     });
-    if toggle { set_private_view(hwnd, !PRIVATE_VIEW.with(|v| v.get().active)); }
+    if toggle {
+        set_private_view(hwnd, !PRIVATE_VIEW.with(|v| v.get().active));
+    }
 }
 
 unsafe fn stop_fluent_reveal(hwnd: HWND) {
     KillTimer(hwnd, FLUENT_REVEAL_TIMER);
     if let Some(reveal) = FLUENT_REVEAL.with(|v| v.borrow_mut().take()) {
-        if reveal.fine_timer { timeEndPeriod(1); }
+        if reveal.fine_timer {
+            timeEndPeriod(1);
+        }
     }
     polish::end_reveal_session();
 }
@@ -2336,20 +2638,36 @@ unsafe fn start_fluent_reveal(hwnd: HWND, from: FluentTheme) {
     stop_fluent_reveal(hwnd);
     polish::begin_reveal_session();
     let fine_timer = timeBeginPeriod(1) == 0;
-    FLUENT_REVEAL.with(|v| *v.borrow_mut() = Some(FluentReveal {
-        from, started: std::time::Instant::now(), snapshot: Vec::new(),
-        target: Vec::new(), target_key: None, dpi: 0, fine_timer,
-        blueprint: Vec::new(), blueprint_solid: false, blueprint_exit: false,
-        blueprint_dpi: 0, blueprint_trace: u32::MAX, blueprint_key: None,
-        width: 0, height: 0,
-    }));
+    FLUENT_REVEAL.with(|v| {
+        *v.borrow_mut() = Some(FluentReveal {
+            from,
+            started: std::time::Instant::now(),
+            snapshot: Vec::new(),
+            target: Vec::new(),
+            target_key: None,
+            dpi: 0,
+            fine_timer,
+            blueprint: Vec::new(),
+            blueprint_solid: false,
+            blueprint_exit: false,
+            blueprint_dpi: 0,
+            blueprint_trace: u32::MAX,
+            blueprint_key: None,
+            width: 0,
+            height: 0,
+        })
+    });
     if SetTimer(hwnd, FLUENT_REVEAL_TIMER, 16, None) == 0 {
         stop_fluent_reveal(hwnd);
     }
 }
 unsafe fn fluent_reveal_tick(hwnd: HWND) {
-    let done = FLUENT_REVEAL.with(|v| v.borrow().as_ref()
-        .map(|r| r.started.elapsed().as_secs_f32() >= FLUENT_REVEAL_SECONDS).unwrap_or(true));
+    let done = FLUENT_REVEAL.with(|v| {
+        v.borrow()
+            .as_ref()
+            .map(|r| r.started.elapsed().as_secs_f32() >= FLUENT_REVEAL_SECONDS)
+            .unwrap_or(true)
+    });
     if done || IsWindowVisible(hwnd) == 0 || IsIconic(hwnd) != 0 {
         stop_fluent_reveal(hwnd);
     }
@@ -2362,7 +2680,8 @@ unsafe fn fluent_reveal_tick(hwnd: HWND) {
 fn reconstruction_block(progress: f32, dpi: u32) -> usize {
     let t = progress.clamp(0.0, 1.0);
     let limit = (FLUENT_RECONSTRUCTION_MAX_DIP * dpi.max(96) as f32 / 96.0)
-        .round().clamp(1.0, 96.0) as usize;
+        .round()
+        .clamp(1.0, 96.0) as usize;
     let degradation = (std::f32::consts::PI * t).sin().max(0.0).powf(1.5);
     1 + (degradation * (limit - 1) as f32).round() as usize
 }
@@ -2376,15 +2695,33 @@ fn reconstruction_blend(progress: f32) -> u32 {
 // Both images contain premultiplied BGRA, including Mica alpha. Average the
 // colors and alpha together, then fill each aligned tile. No per-frame
 // allocations or additional temporary full-size images are needed.
-fn composite_fluent_reconstruction(next: &mut [u8], old: &[u8],
-    w: usize, h: usize, progress: f32, dpi: u32) {
-    let Some(len) = w.checked_mul(h).and_then(|n| n.checked_mul(4)) else { return; };
-    if len == 0 || next.len() != len || old.len() != len || progress >= 1.0 { return; }
-    if progress <= 0.0 { next.copy_from_slice(old); return; }
+fn composite_fluent_reconstruction(
+    next: &mut [u8],
+    old: &[u8],
+    w: usize,
+    h: usize,
+    progress: f32,
+    dpi: u32,
+) {
+    let Some(len) = w.checked_mul(h).and_then(|n| n.checked_mul(4)) else {
+        return;
+    };
+    if len == 0 || next.len() != len || old.len() != len || progress >= 1.0 {
+        return;
+    }
+    if progress <= 0.0 {
+        next.copy_from_slice(old);
+        return;
+    }
     let block = reconstruction_block(progress, dpi);
     let blend = reconstruction_blend(progress);
-    if block == 1 && blend == 0 { next.copy_from_slice(old); return; }
-    if block == 1 && blend == 256 { return; }
+    if block == 1 && blend == 0 {
+        next.copy_from_slice(old);
+        return;
+    }
+    if block == 1 && blend == 256 {
+        return;
+    }
 
     for y in (0..h).step_by(block) {
         let end_y = (y + block).min(h);
@@ -2400,12 +2737,16 @@ fn composite_fluent_reconstruction(next: &mut [u8], old: &[u8],
                 let end = (yy * w + end_x) * 4;
                 if blend != 256 {
                     for pixel in old[start..end].chunks_exact(4) {
-                        for c in 0..4 { from[c] += u32::from(pixel[c]); }
+                        for c in 0..4 {
+                            from[c] += u32::from(pixel[c]);
+                        }
                     }
                 }
                 if blend != 0 {
                     for pixel in next[start..end].chunks_exact(4) {
-                        for c in 0..4 { to[c] += u32::from(pixel[c]); }
+                        for c in 0..4 {
+                            to[c] += u32::from(pixel[c]);
+                        }
                     }
                 }
             }
@@ -2433,44 +2774,64 @@ fn fabrication_trace(progress: f32) -> f32 {
         (progress / FABRICATION_ENTER).clamp(0.0, 1.0)
     } else if progress > FABRICATION_EXIT {
         ((1.0 - progress) / (1.0 - FABRICATION_EXIT)).clamp(0.0, 1.0)
-    } else { 1.0 }
+    } else {
+        1.0
+    }
 }
 
 fn fabrication_material(progress: f32) -> u32 {
-    let span = if progress > FABRICATION_EXIT { 0.34 } else { 0.82 };
-    (smooth_glow(fabrication_trace(progress)/span)*256.0).round() as u32
+    let span = if progress > FABRICATION_EXIT {
+        0.34
+    } else {
+        0.82
+    };
+    (smooth_glow(fabrication_trace(progress) / span) * 256.0).round() as u32
 }
 
-fn composite_fabrication(next: &mut [u8], old: &[u8], blueprint: &[u8],
-    progress: f32) {
-    if next.len() != old.len() || next.len() != blueprint.len() { return; }
-    if progress <= 0.0 { next.copy_from_slice(old); return; }
-    if progress >= 1.0 { return; }
+fn composite_fabrication(next: &mut [u8], old: &[u8], blueprint: &[u8], progress: f32) {
+    if next.len() != old.len() || next.len() != blueprint.len() {
+        return;
+    }
+    if progress <= 0.0 {
+        next.copy_from_slice(old);
+        return;
+    }
+    if progress >= 1.0 {
+        return;
+    }
     let material = fabrication_material(progress);
     let slate = [45u32, 35, 20, 255]; // Premultiplied BGRA, #14232d.
     let entering = progress <= FABRICATION_ENTER;
-    let mut lut = [[0u8;256];4];
+    let mut lut = [[0u8; 256]; 4];
     for c in 0..4 {
-        for (value,out) in lut[c].iter_mut().enumerate() {
-            *out = ((value as u32*(256-material)+slate[c]*material+128)/256) as u8;
+        for (value, out) in lut[c].iter_mut().enumerate() {
+            *out = ((value as u32 * (256 - material) + slate[c] * material + 128) / 256) as u8;
         }
     }
-    for ((dst, from), ink) in next.chunks_exact_mut(4)
-        .zip(old.chunks_exact(4)).zip(blueprint.chunks_exact(4)) {
+    for ((dst, from), ink) in next
+        .chunks_exact_mut(4)
+        .zip(old.chunks_exact(4))
+        .zip(blueprint.chunks_exact(4))
+    {
         if ink[3] == 255 {
             dst.copy_from_slice(ink);
             continue;
         }
         let source = if entering { from } else { &*dst };
-        let base = [lut[0][source[0] as usize], lut[1][source[1] as usize],
-            lut[2][source[2] as usize], lut[3][source[3] as usize]];
+        let base = [
+            lut[0][source[0] as usize],
+            lut[1][source[1] as usize],
+            lut[2][source[2] as usize],
+            lut[3][source[3] as usize],
+        ];
         if ink[3] == 0 {
             dst.copy_from_slice(&base);
             continue;
         }
-        let inv_alpha = 255-u32::from(ink[3]);
+        let inv_alpha = 255 - u32::from(ink[3]);
         for c in 0..4 {
-            dst[c] = (u32::from(ink[c])+(u32::from(base[c])*inv_alpha+127)/255).min(255) as u8;
+            dst[c] =
+                (u32::from(ink[c]) + (u32::from(base[c]) * inv_alpha + 127) / 255).min(255) as u8;
         }
     }
 }
@@ -2480,9 +2841,13 @@ fn composite_fabrication(next: &mut [u8], old: &[u8], blueprint: &[u8],
 unsafe fn paint_fluent_reveal(bits: *mut u8, w: i32, h: i32, dpi: u32) -> bool {
     FLUENT_REVEAL.with(|cell| {
         let mut state = cell.borrow_mut();
-        let Some(r) = state.as_mut() else { return false; };
+        let Some(r) = state.as_mut() else {
+            return false;
+        };
         let progress = r.started.elapsed().as_secs_f32() / FLUENT_REVEAL_SECONDS;
-        if progress >= 1.0 { return false; }
+        if progress >= 1.0 {
+            return false;
+        }
         let len = w as usize * h as usize * 4;
         if r.width != w || r.height != h || r.dpi != dpi {
             r.snapshot.clear();
@@ -2500,14 +2865,29 @@ unsafe fn paint_fluent_reveal(bits: *mut u8, w: i32, h: i32, dpi: u32) -> bool {
         let forward_exit = progress > FABRICATION_EXIT;
         let radius = if GLIDE_LAST.with(Cell::get).is_some() {
             SLIDER_RADIUS.with(Cell::get)
-        } else { DISPLAY_RADIUS.with(Cell::get) };
-        let blueprint_key=RevealTargetKey::capture(radius);
-        if r.blueprint.len() != len || r.blueprint_dpi != dpi || r.blueprint_trace != trace
-            || r.blueprint_solid != solid || r.blueprint_exit != forward_exit
-            || r.blueprint_key.as_ref() != Some(&blueprint_key) {
+        } else {
+            DISPLAY_RADIUS.with(Cell::get)
+        };
+        let blueprint_key = RevealTargetKey::capture(radius);
+        if r.blueprint.len() != len
+            || r.blueprint_dpi != dpi
+            || r.blueprint_trace != trace
+            || r.blueprint_solid != solid
+            || r.blueprint_exit != forward_exit
+            || r.blueprint_key.as_ref() != Some(&blueprint_key)
+        {
             r.blueprint.resize(len, 0);
-            if polish::draw_blueprint(r.blueprint.as_mut_ptr(), w, h, dpi, radius,
-                trace as f32 / 256.0, false, solid, forward_exit) {
+            if polish::draw_blueprint(
+                r.blueprint.as_mut_ptr(),
+                w,
+                h,
+                dpi,
+                radius,
+                trace as f32 / 256.0,
+                false,
+                solid,
+                forward_exit,
+            ) {
                 r.blueprint_trace = trace;
                 r.blueprint_exit = forward_exit;
                 r.blueprint_solid = solid;
@@ -2527,8 +2907,8 @@ unsafe fn paint_fluent_reveal(bits: *mut u8, w: i32, h: i32, dpi: u32) -> bool {
         let fallback = r.blueprint.len() != len;
         let entering = progress <= FABRICATION_ENTER;
         if (entering || fallback) && r.snapshot.len() != len {
-            r.snapshot.resize(len,0);
-            if !polish::draw(r.snapshot.as_mut_ptr(),w,h,dpi,r.from,false) {
+            r.snapshot.resize(len, 0);
+            if !polish::draw(r.snapshot.as_mut_ptr(), w, h, dpi, r.from, false) {
                 r.snapshot.clear();
                 return false;
             }
@@ -2536,8 +2916,8 @@ unsafe fn paint_fluent_reveal(bits: *mut u8, w: i32, h: i32, dpi: u32) -> bool {
         if !entering || fallback {
             let key = RevealTargetKey::capture(radius);
             if r.target.len() != len || r.target_key.as_ref() != Some(&key) {
-                r.target.resize(len,0);
-                if !polish::draw(r.target.as_mut_ptr(),w,h,dpi,key.theme,key.mica) {
+                r.target.resize(len, 0);
+                if !polish::draw(r.target.as_mut_ptr(), w, h, dpi, key.theme, key.mica) {
                     r.target.clear();
                     r.target_key = None;
                     return false;
@@ -2547,26 +2927,46 @@ unsafe fn paint_fluent_reveal(bits: *mut u8, w: i32, h: i32, dpi: u32) -> bool {
             next.copy_from_slice(&r.target);
         }
         if fallback {
-            composite_fluent_reconstruction(next, &r.snapshot,w as usize,h as usize,progress,dpi);
+            composite_fluent_reconstruction(
+                next,
+                &r.snapshot,
+                w as usize,
+                h as usize,
+                progress,
+                dpi,
+            );
         } else {
             // During exit, the old image is irrelevant. A valid same-length
             // reference permits the compositor to use the cached target.
             let old = if entering { &r.snapshot } else { &r.target };
-            composite_fabrication(next,old,&r.blueprint,progress);
+            composite_fabrication(next, old, &r.blueprint, progress);
         }
         true
     })
 }
-fn fluent_theme() -> FluentTheme { FLUENT_THEME.with(Cell::get) }
+fn fluent_theme() -> FluentTheme {
+    FLUENT_THEME.with(Cell::get)
+}
 fn rgb_to_colorref(c: u32) -> u32 {
     ((c & 255) << 16) | (c & 0xff00) | ((c >> 16) & 255)
 }
 #[repr(C)]
-struct ContrastState { size: u32, flags: u32, scheme: *mut u16 }
+struct ContrastState {
+    size: u32,
+    flags: u32,
+    scheme: *mut u16,
+}
 #[link(name = "advapi32")]
 extern "system" {
-    fn RegGetValueW(key: *mut c_void, subkey: *const u16, value: *const u16,
-        flags: u32, kind: *mut u32, data: *mut c_void, size: *mut u32) -> i32;
+    fn RegGetValueW(
+        key: *mut c_void,
+        subkey: *const u16,
+        value: *const u16,
+        flags: u32,
+        kind: *mut u32,
+        data: *mut c_void,
+        size: *mut u32,
+    ) -> i32;
 }
 #[link(name = "user32")]
 extern "system" {
@@ -2581,28 +2981,50 @@ unsafe fn personalization_value(name: &str) -> Option<u32> {
     let result = RegGetValueW(
         (-2147483647isize) as *mut c_void, // HKEY_CURRENT_USER
         wide(r"Software\Microsoft\Windows\CurrentVersion\Themes\Personalize").as_ptr(),
-        wide(name).as_ptr(), 0x10, ptr::null_mut(),
-        &mut value as *mut _ as *mut c_void, &mut size,
+        wide(name).as_ptr(),
+        0x10,
+        ptr::null_mut(),
+        &mut value as *mut _ as *mut c_void,
+        &mut size,
     );
     (result == 0 && size == 4).then_some(value)
 }
 unsafe fn update_fluent_theme(hwnd: HWND) {
-    let mut contrast = ContrastState { size: mem::size_of::<ContrastState>() as u32,
-        flags: 0, scheme: ptr::null_mut() };
-    let high = arco_theme_spi(0x0042, contrast.size, &mut contrast as *mut _ as *mut c_void, 0) != 0
+    let mut contrast = ContrastState {
+        size: mem::size_of::<ContrastState>() as u32,
+        flags: 0,
+        scheme: ptr::null_mut(),
+    };
+    let high = arco_theme_spi(
+        0x0042,
+        contrast.size,
+        &mut contrast as *mut _ as *mut c_void,
+        0,
+    ) != 0
         && contrast.flags & 1 != 0;
     let window = rgb_to_colorref(arco_theme_color(5)); // system window background
     let dark = personalization_value("AppsUseLightTheme")
-        .map(|v| v == 0).unwrap_or(window & 255 < 128);
+        .map(|v| v == 0)
+        .unwrap_or(window & 255 < 128);
     let mut theme = if dark { DARK_THEME } else { LIGHT_THEME };
     if high {
         let color = |index| rgb_to_colorref(arco_theme_color(index));
         theme = FluentTheme {
-            dark: window & 255 < 128, high_contrast: true,
-            base: window, surface: window, stroke: color(8), text: color(8),
-            secondary: color(8), control: window, hover: window,
-            pressed: window, accent: color(13), on_accent: color(14),
-            track: color(8), zone: window, thumb: window,
+            dark: window & 255 < 128,
+            high_contrast: true,
+            base: window,
+            surface: window,
+            stroke: color(8),
+            text: color(8),
+            secondary: color(8),
+            control: window,
+            hover: window,
+            pressed: window,
+            accent: color(13),
+            on_accent: color(14),
+            track: color(8),
+            zone: window,
+            thumb: window,
         };
     }
     let previous = FLUENT_THEME.with(|v| v.replace(theme));
@@ -2619,9 +3041,17 @@ unsafe fn update_fluent_theme(hwnd: HWND) {
             reset_private_view(hwnd);
         }
     }
-    if !animations_allowed || high || previous.high_contrast != theme.high_contrast || private_view_visible() {
+    if !animations_allowed
+        || high
+        || previous.high_contrast != theme.high_contrast
+        || private_view_visible()
+    {
         stop_fluent_reveal(hwnd);
-    } else if ready && previous.dark != theme.dark && IsWindowVisible(hwnd) != 0 && IsIconic(hwnd) == 0 {
+    } else if ready
+        && previous.dark != theme.dark
+        && IsWindowVisible(hwnd) != 0
+        && IsIconic(hwnd) == 0
+    {
         start_fluent_reveal(hwnd, previous);
     }
     let transparency = personalization_value("EnableTransparency").unwrap_or(1) != 0;
@@ -2631,7 +3061,8 @@ unsafe fn update_fluent_theme(hwnd: HWND) {
     DwmSetWindowAttribute(hwnd, 33, &rounded as *const _ as *const c_void, 4);
     // Windows 11 22H2+ supports the documented system backdrop attribute.
     let backdrop: i32 = if transparency && !high { 2 } else { 1 };
-    let backdrop_ok = DwmSetWindowAttribute(hwnd, 38, &backdrop as *const _ as *const c_void, 4) >= 0;
+    let backdrop_ok =
+        DwmSetWindowAttribute(hwnd, 38, &backdrop as *const _ as *const c_void, 4) >= 0;
     // 24H2+ supports premultiplied redirection alpha. On older builds the
     // client is deliberately solid, with native Mica still requested for the frame.
     let alpha: i32 = (backdrop == 2 && backdrop_ok) as i32;
@@ -2649,20 +3080,30 @@ use design::*;
 const PREVIEW_BEZEL: u32 = 0x090b0e;
 
 fn display_selector_text() -> String {
-    let caption=display_caption();
-    let caption=caption.trim_end_matches('▾').trim_end();
-    if caption.chars().count()>39 {
-        format!("{}…",caption.chars().take(38).collect::<String>())
-    } else { caption.to_owned() }
+    let caption = display_caption();
+    let caption = caption.trim_end_matches('▾').trim_end();
+    if caption.chars().count() > 39 {
+        format!("{}…", caption.chars().take(38).collect::<String>())
+    } else {
+        caption.to_owned()
+    }
 }
 fn radius_value_text() -> String {
-    format!("{} px",SLIDER_RADIUS.with(Cell::get).round() as i32)
+    format!("{} px", SLIDER_RADIUS.with(Cell::get).round() as i32)
 }
-fn settings_status_text(enabled:bool) -> &'static str {
-    if enabled { "Active" } else { "Disabled" }
+fn settings_status_text(enabled: bool) -> &'static str {
+    if enabled {
+        "Active"
+    } else {
+        "Disabled"
+    }
 }
 fn settings_close_text() -> &'static str {
-    if TRAY.with(Cell::get) { "Close to keep running" } else { "Close to exit" }
+    if TRAY.with(Cell::get) {
+        "Close to keep running"
+    } else {
+        "Close to exit"
+    }
 }
 
 fn slider_position(radius: f32) -> f32 {
@@ -2670,16 +3111,26 @@ fn slider_position(radius: f32) -> f32 {
 }
 
 fn hit(x: i32, y: i32) -> i32 {
-    if POWER_CARD.contains(x,y) { 3 }
-    else if SELECTOR.contains(x,y) { 13 }
-    else if AMBIENT_CARD.contains(x,y) { 12 }
-    else if RESET_HIT.contains(x,y) { 4 }
-    else if SLIDER_HIT.contains(x,y) { 6 }
-    else { 0 }
+    if POWER_CARD.contains(x, y) {
+        3
+    } else if SELECTOR.contains(x, y) {
+        13
+    } else if AMBIENT_CARD.contains(x, y) {
+        12
+    } else if RESET_HIT.contains(x, y) {
+        4
+    } else if SLIDER_HIT.contains(x, y) {
+        6
+    } else {
+        0
+    }
 }
 unsafe fn activate(id: i32) {
     match id {
-        13 => { display_menu(SETTINGS.with(Cell::get)); private_activity(None); },
+        13 => {
+            display_menu(SETTINGS.with(Cell::get));
+            private_activity(None);
+        }
         3 => toggle_overlay(),
         4 => restore_default(),
         12 => {
@@ -2746,13 +3197,34 @@ unsafe extern "system" fn settings_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LP
             0
         }
         MOTION_MSG => {
-            if MOTION_CLOCK.with(|c| c.borrow().is_none()) { return 0; }
+            if MOTION_CLOCK.with(|c| c.borrow().is_none()) {
+                return 0;
+            }
             let before = DISPLAY_RADIUS.with(Cell::get);
-            if GLIDE_LAST.with(Cell::get).is_some() { glide_tick(hwnd); }
-            if before == DISPLAY_RADIUS.with(Cell::get) { radius_guide_tick(hwnd); }
-            if PRIVACY_DIRTY.with(Cell::get) { repaint_displays(false, true); PRIVACY_DIRTY.with(|v| v.set(privacy_animating())); }
-            if GLIDE_LAST.with(Cell::get).is_none() && RADIUS_GUIDE.with(Cell::get).is_none() && !privacy_animating() { stop_motion_clock(); }
-            else { MOTION_CLOCK.with(|c| { if let Some(clock) = c.borrow().as_ref() { clock.pending.store(false, std::sync::atomic::Ordering::Release); } }); }
+            if GLIDE_LAST.with(Cell::get).is_some() {
+                glide_tick(hwnd);
+            }
+            if before == DISPLAY_RADIUS.with(Cell::get) {
+                radius_guide_tick(hwnd);
+            }
+            if PRIVACY_DIRTY.with(Cell::get) {
+                repaint_displays(false, true);
+                PRIVACY_DIRTY.with(|v| v.set(privacy_animating()));
+            }
+            if GLIDE_LAST.with(Cell::get).is_none()
+                && RADIUS_GUIDE.with(Cell::get).is_none()
+                && !privacy_animating()
+            {
+                stop_motion_clock();
+            } else {
+                MOTION_CLOCK.with(|c| {
+                    if let Some(clock) = c.borrow().as_ref() {
+                        clock
+                            .pending
+                            .store(false, std::sync::atomic::Ordering::Release);
+                    }
+                });
+            }
             0
         }
         WM_TIMER if wp == RADIUS_GUIDE_TIMER => {
@@ -2866,7 +3338,7 @@ unsafe extern "system" fn settings_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LP
         }
         WM_MOUSEMOVE => {
             let (x, y) = mouse_xy(hwnd, lp);
-            private_activity(Some((x,y)));
+            private_activity(Some((x, y)));
             let id = hit(x, y);
             if HOVER.with(|v| v.replace(id)) != id {
                 refresh_ui();
@@ -2913,7 +3385,13 @@ unsafe extern "system" fn settings_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LP
             0
         }
         WM_CANCELMODE | WM_CAPTURECHANGED => {
-            PRIVATE_VIEW.with(|v| { let mut s = v.get(); s.title_down = false; s.clicks = 0; s.last_click = None; v.set(s); });
+            PRIVATE_VIEW.with(|v| {
+                let mut s = v.get();
+                s.title_down = false;
+                s.clicks = 0;
+                s.last_click = None;
+                v.set(s);
+            });
             PRESSED.with(|v| v.set(0));
             if DRAG.with(|d| d.replace(false)) {
                 release_radius_guide(hwnd);
@@ -2923,12 +3401,20 @@ unsafe extern "system" fn settings_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LP
             0
         }
         WM_ENTERMENULOOP => {
-            PRIVATE_VIEW.with(|v| { let mut s = v.get(); s.menu_open = true; v.set(s); });
+            PRIVATE_VIEW.with(|v| {
+                let mut s = v.get();
+                s.menu_open = true;
+                v.set(s);
+            });
             private_activity(None);
             DefWindowProcW(hwnd, msg, wp, lp)
         }
         WM_EXITMENULOOP => {
-            PRIVATE_VIEW.with(|v| { let mut s = v.get(); s.menu_open = false; v.set(s); });
+            PRIVATE_VIEW.with(|v| {
+                let mut s = v.get();
+                s.menu_open = false;
+                v.set(s);
+            });
             private_activity(None);
             DefWindowProcW(hwnd, msg, wp, lp)
         }
@@ -3218,7 +3704,7 @@ unsafe fn paint_preview_legacy(hwnd: HWND) {
     SetWindowExtEx(dc, 96, 96, ptr::null_mut());
     SetViewportExtEx(dc, dpi as i32, dpi as i32, ptr::null_mut());
     let enabled = ENABLED.with(Cell::get);
-    let (w,h)=(SCREEN.w,SCREEN.h);
+    let (w, h) = (SCREEN.w, SCREEN.h);
     let mut pixels = vec![0u32; (w * h) as usize];
     let rad = DISPLAY_RADIUS.with(Cell::get);
     for y in 0..h {
@@ -3226,14 +3712,15 @@ unsafe fn paint_preview_legacy(hwnd: HWND) {
             let center_x = x as f32 + 0.5;
             let center_y = y as f32 + 0.5;
             let index = (y * w + x) as usize;
-            pixels[index] =
-                if !is_inside_rounded_rect(center_x, center_y, w, h, SCREEN_MIN_RADIUS) {
-                    PREVIEW_BEZEL
-                } else if !is_inside_rounded_rect(center_x, center_y, w, h, rad.max(SCREEN_MIN_RADIUS)) {
-                    0x050505
-                } else {
-                    preview_color(x, y, y as f32 / (h-1) as f32)
-                };
+            pixels[index] = if !is_inside_rounded_rect(center_x, center_y, w, h, SCREEN_MIN_RADIUS)
+            {
+                PREVIEW_BEZEL
+            } else if !is_inside_rounded_rect(center_x, center_y, w, h, rad.max(SCREEN_MIN_RADIUS))
+            {
+                0x050505
+            } else {
+                preview_color(x, y, y as f32 / (h - 1) as f32)
+            };
         }
     }
     let mut info: BITMAPINFO = mem::zeroed();
@@ -3244,10 +3731,23 @@ unsafe fn paint_preview_legacy(hwnd: HWND) {
     info.bmiHeader.biBitCount = 32;
     info.bmiHeader.biCompression = BI_RGB;
     for b in CARDS {
-        shape(dc,b.x,b.y,b.w,b.h,2*CARD_RADIUS,rgb_to_colorref(theme.surface));
+        shape(
+            dc,
+            b.x,
+            b.y,
+            b.w,
+            b.h,
+            2 * CARD_RADIUS,
+            rgb_to_colorref(theme.surface),
+        );
     }
-    for (b,r,c) in [(STEM,STAND_RADIUS,0x433a33),(STAND,STAND_RADIUS,0x554941),(BODY,BODY_RADIUS,0x433a33),(BODY.inset(STROKE),BODY_RADIUS-STROKE,0x0e0b09)] {
-        shape(dc,b.x,b.y,b.w,b.h,2*r,c);
+    for (b, r, c) in [
+        (STEM, STAND_RADIUS, 0x433a33),
+        (STAND, STAND_RADIUS, 0x554941),
+        (BODY, BODY_RADIUS, 0x433a33),
+        (BODY.inset(STROKE), BODY_RADIUS - STROKE, 0x0e0b09),
+    ] {
+        shape(dc, b.x, b.y, b.w, b.h, 2 * r, c);
     }
     StretchDIBits(
         dc,
@@ -3273,12 +3773,12 @@ unsafe fn paint_preview_legacy(hwnd: HWND) {
             let x = if i % 2 == 0 {
                 SCREEN.x + c
             } else {
-                SCREEN.right()-1-c
+                SCREEN.right() - 1 - c
             };
             let y = if i < 2 {
                 SCREEN.y + c
             } else {
-                SCREEN.bottom()-1-c
+                SCREEN.bottom() - 1 - c
             };
             let d = (ambient_center(rad).min(3.) * opacity).round() as i32;
             if d > 0 {
@@ -3310,18 +3810,98 @@ unsafe fn paint_preview_legacy(hwnd: HWND) {
             SetTextAlign(dc, align);
         }
     }
-    words(dc,MARGIN,TITLE_Y,"Arco",TITLE_SIZE as i32,600,rgb_to_colorref(theme.text));
-    words(dc,MARGIN,SECTION_Y,"Display",SECTION_SIZE as i32,400,rgb_to_colorref(theme.secondary));
-    words(dc,CONTROL_X,SECTION_Y,"Appearance",SECTION_SIZE as i32,400,rgb_to_colorref(theme.secondary));
-    shape(dc,SELECTOR.x,SELECTOR.y,SELECTOR.w,SELECTOR.h,2*CONTROL_RADIUS,rgb_to_colorref(theme.control));
-    words(dc,SELECTOR.x+10,SELECTOR.y+8,&display_caption(),BODY_SIZE as i32,500,rgb_to_colorref(theme.accent));
-    words(dc,PANEL_X,POWER_CARD.y+S12,"Rounded corners",HEADING_SIZE as i32,500,rgb_to_colorref(theme.text));
-    words(dc,PANEL_X,RADIUS_CARD.y+S12,"Corner radius",HEADING_SIZE as i32,500,rgb_to_colorref(theme.text));
-    shape(dc,VALUE_FIELD.x,VALUE_FIELD.y,VALUE_FIELD.w,VALUE_FIELD.h,2*CONTROL_RADIUS,rgb_to_colorref(theme.control));
-    words(dc,VALUE_FIELD.x+S8,VALUE_FIELD.y+5,&format!("{} px",SLIDER_RADIUS.with(Cell::get).round() as i32),BODY_SIZE as i32,500,rgb_to_colorref(theme.text));
+    words(
+        dc,
+        MARGIN,
+        TITLE_Y,
+        "Arco",
+        TITLE_SIZE as i32,
+        600,
+        rgb_to_colorref(theme.text),
+    );
+    words(
+        dc,
+        MARGIN,
+        SECTION_Y,
+        "Display",
+        SECTION_SIZE as i32,
+        400,
+        rgb_to_colorref(theme.secondary),
+    );
+    words(
+        dc,
+        CONTROL_X,
+        SECTION_Y,
+        "Appearance",
+        SECTION_SIZE as i32,
+        400,
+        rgb_to_colorref(theme.secondary),
+    );
+    shape(
+        dc,
+        SELECTOR.x,
+        SELECTOR.y,
+        SELECTOR.w,
+        SELECTOR.h,
+        2 * CONTROL_RADIUS,
+        rgb_to_colorref(theme.control),
+    );
+    words(
+        dc,
+        SELECTOR.x + 10,
+        SELECTOR.y + 8,
+        &display_caption(),
+        BODY_SIZE as i32,
+        500,
+        rgb_to_colorref(theme.accent),
+    );
+    words(
+        dc,
+        PANEL_X,
+        POWER_CARD.y + S12,
+        "Rounded corners",
+        HEADING_SIZE as i32,
+        500,
+        rgb_to_colorref(theme.text),
+    );
+    words(
+        dc,
+        PANEL_X,
+        RADIUS_CARD.y + S12,
+        "Corner radius",
+        HEADING_SIZE as i32,
+        500,
+        rgb_to_colorref(theme.text),
+    );
+    shape(
+        dc,
+        VALUE_FIELD.x,
+        VALUE_FIELD.y,
+        VALUE_FIELD.w,
+        VALUE_FIELD.h,
+        2 * CONTROL_RADIUS,
+        rgb_to_colorref(theme.control),
+    );
+    words(
+        dc,
+        VALUE_FIELD.x + S8,
+        VALUE_FIELD.y + 5,
+        &format!("{} px", SLIDER_RADIUS.with(Cell::get).round() as i32),
+        BODY_SIZE as i32,
+        500,
+        rgb_to_colorref(theme.text),
+    );
     let position = slider_position(SLIDER_RADIUS.with(Cell::get)).round() as i32;
     let zone = slider_position(AMBIENT_MIN_RADIUS).round() as i32;
-    shape(dc,PANEL_X,TRACK_Y,SLIDER_WIDTH,TRACK_H,TRACK_H,rgb_to_colorref(theme.track));
+    shape(
+        dc,
+        PANEL_X,
+        TRACK_Y,
+        SLIDER_WIDTH,
+        TRACK_H,
+        TRACK_H,
+        rgb_to_colorref(theme.track),
+    );
     shape(
         dc,
         zone,
@@ -3329,7 +3909,11 @@ unsafe fn paint_preview_legacy(hwnd: HWND) {
         SLIDER_END - zone,
         TRACK_H,
         TRACK_H,
-        if enabled { rgb_to_colorref(theme.accent) } else { rgb_to_colorref(theme.zone) },
+        if enabled {
+            rgb_to_colorref(theme.accent)
+        } else {
+            rgb_to_colorref(theme.zone)
+        },
     );
     shape(
         dc,
@@ -3338,7 +3922,11 @@ unsafe fn paint_preview_legacy(hwnd: HWND) {
         2,
         14,
         0,
-        if enabled { rgb_to_colorref(theme.accent) } else { rgb_to_colorref(theme.track) },
+        if enabled {
+            rgb_to_colorref(theme.accent)
+        } else {
+            rgb_to_colorref(theme.track)
+        },
     );
     words(
         dc,
@@ -3347,24 +3935,106 @@ unsafe fn paint_preview_legacy(hwnd: HWND) {
         "Ambient zone",
         12,
         400,
-        if enabled { rgb_to_colorref(theme.accent) } else { rgb_to_colorref(theme.secondary) },
+        if enabled {
+            rgb_to_colorref(theme.accent)
+        } else {
+            rgb_to_colorref(theme.secondary)
+        },
     );
-    shape(dc,position-THUMB_DIA/2,TRACK_Y+TRACK_H/2-THUMB_DIA/2,THUMB_DIA,THUMB_DIA,THUMB_DIA,rgb_to_colorref(theme.thumb));
-    words(dc,PANEL_X,TRACK_Y+19,"0 px",CAPTION_SIZE as i32,400,rgb_to_colorref(theme.secondary));
+    shape(
+        dc,
+        position - THUMB_DIA / 2,
+        TRACK_Y + TRACK_H / 2 - THUMB_DIA / 2,
+        THUMB_DIA,
+        THUMB_DIA,
+        THUMB_DIA,
+        rgb_to_colorref(theme.thumb),
+    );
+    words(
+        dc,
+        PANEL_X,
+        TRACK_Y + 19,
+        "0 px",
+        CAPTION_SIZE as i32,
+        400,
+        rgb_to_colorref(theme.secondary),
+    );
     let align = SetTextAlign(dc, 2);
-    words(dc,SLIDER_END,TRACK_Y+19,"35 px",CAPTION_SIZE as i32,400,rgb_to_colorref(theme.secondary));
+    words(
+        dc,
+        SLIDER_END,
+        TRACK_Y + 19,
+        "35 px",
+        CAPTION_SIZE as i32,
+        400,
+        rgb_to_colorref(theme.secondary),
+    );
     SetTextAlign(dc, align);
-    words(dc,PANEL_X,AMBIENT_CARD.y+S12,"Ambient Awareness",HEADING_SIZE as i32,500,rgb_to_colorref(theme.text));
-    for (b,active) in [(POWER_CARD,enabled),(AMBIENT_CARD,AMBIENT_ENABLED.with(Cell::get))] {
-        let sw=switch_box(b);
-        let knob=switch_knob(sw,active);
-        shape(dc,sw.x,sw.y,sw.w,sw.h,SWITCH_H,rgb_to_colorref(if active {theme.accent} else {theme.track}));
-        shape(dc,knob.x,knob.y,knob.w,knob.h,SWITCH_KNOB,rgb_to_colorref(theme.thumb));
+    words(
+        dc,
+        PANEL_X,
+        AMBIENT_CARD.y + S12,
+        "Ambient Awareness",
+        HEADING_SIZE as i32,
+        500,
+        rgb_to_colorref(theme.text),
+    );
+    for (b, active) in [
+        (POWER_CARD, enabled),
+        (AMBIENT_CARD, AMBIENT_ENABLED.with(Cell::get)),
+    ] {
+        let sw = switch_box(b);
+        let knob = switch_knob(sw, active);
+        shape(
+            dc,
+            sw.x,
+            sw.y,
+            sw.w,
+            sw.h,
+            SWITCH_H,
+            rgb_to_colorref(if active { theme.accent } else { theme.track }),
+        );
+        shape(
+            dc,
+            knob.x,
+            knob.y,
+            knob.w,
+            knob.h,
+            SWITCH_KNOB,
+            rgb_to_colorref(theme.thumb),
+        );
     }
-    shape(dc,RESET_BUTTON.x,RESET_BUTTON.y,RESET_BUTTON.w,RESET_BUTTON.h,2*CONTROL_RADIUS,rgb_to_colorref(theme.control));
-    words(dc,RESET_BUTTON.x+S12,RESET_BUTTON.y+7,"Restore default",BODY_SIZE as i32,400,
-        rgb_to_colorref(if HOVER.with(Cell::get)==4 {theme.text} else {theme.accent}));
-    words(dc,MARGIN,FOOTER_TEXT_Y,APP_VERSION,CAPTION_SIZE as i32,400,rgb_to_colorref(theme.secondary));
+    shape(
+        dc,
+        RESET_BUTTON.x,
+        RESET_BUTTON.y,
+        RESET_BUTTON.w,
+        RESET_BUTTON.h,
+        2 * CONTROL_RADIUS,
+        rgb_to_colorref(theme.control),
+    );
+    words(
+        dc,
+        RESET_BUTTON.x + S12,
+        RESET_BUTTON.y + 7,
+        "Restore default",
+        BODY_SIZE as i32,
+        400,
+        rgb_to_colorref(if HOVER.with(Cell::get) == 4 {
+            theme.text
+        } else {
+            theme.accent
+        }),
+    );
+    words(
+        dc,
+        MARGIN,
+        FOOTER_TEXT_Y,
+        APP_VERSION,
+        CAPTION_SIZE as i32,
+        400,
+        rgb_to_colorref(theme.secondary),
+    );
     let align = SetTextAlign(dc, 2);
     words(
         dc,
@@ -3386,27 +4056,53 @@ unsafe fn paint_preview_legacy(hwnd: HWND) {
 
 // The normal settings hit targets remain unchanged. Only the paint path changes.
 unsafe fn paint_private_view(bits: *mut u8, w: i32, h: i32, dpi: u32, state: PrivateView) -> bool {
-    let trace = state.trace(std::time::Instant::now()).clamp(0.,1.);
-    let radius = if GLIDE_LAST.with(Cell::get).is_some() { SLIDER_RADIUS.with(Cell::get) }
-        else { DISPLAY_RADIUS.with(Cell::get) };
+    let trace = state.trace(std::time::Instant::now()).clamp(0., 1.);
+    let radius = if GLIDE_LAST.with(Cell::get).is_some() {
+        SLIDER_RADIUS.with(Cell::get)
+    } else {
+        DISPLAY_RADIUS.with(Cell::get)
+    };
     if trace >= 1.0 {
-        return polish::draw_blueprint(bits,w,h,dpi,radius,1.,true,true,false);
+        return polish::draw_blueprint(bits, w, h, dpi, radius, 1., true, true, false);
     }
-    if !polish::draw(bits,w,h,dpi,fluent_theme(),FLUENT_MICA_ALPHA.with(Cell::get)) { return false; }
-    if trace <= 0.0 { return true; }
+    if !polish::draw(
+        bits,
+        w,
+        h,
+        dpi,
+        fluent_theme(),
+        FLUENT_MICA_ALPHA.with(Cell::get),
+    ) {
+        return false;
+    }
+    if trace <= 0.0 {
+        return true;
+    }
     let len = w as usize * h as usize * 4;
     PRIVATE_DRAW.with(|buf| {
         let mut buf = buf.borrow_mut();
-        buf.resize(len,0);
-        if !polish::draw_blueprint(buf.as_mut_ptr(),w,h,dpi,radius,trace,true,false,false) { return false; }
-        let next = std::slice::from_raw_parts_mut(bits,len);
-        let material = (smooth_glow(trace/0.82)*256.).round() as u32;
-        let slate = [45u32,35,20,255];
-        for (dst,ink) in next.chunks_exact_mut(4).zip(buf.chunks_exact(4)) {
-            let inv = 255-u32::from(ink[3]);
+        buf.resize(len, 0);
+        if !polish::draw_blueprint(
+            buf.as_mut_ptr(),
+            w,
+            h,
+            dpi,
+            radius,
+            trace,
+            true,
+            false,
+            false,
+        ) {
+            return false;
+        }
+        let next = std::slice::from_raw_parts_mut(bits, len);
+        let material = (smooth_glow(trace / 0.82) * 256.).round() as u32;
+        let slate = [45u32, 35, 20, 255];
+        for (dst, ink) in next.chunks_exact_mut(4).zip(buf.chunks_exact(4)) {
+            let inv = 255 - u32::from(ink[3]);
             for c in 0..4 {
-                let base = (u32::from(dst[c])*(256-material)+slate[c]*material+128)/256;
-                dst[c] = (u32::from(ink[c])+(base*inv+127)/255).min(255) as u8;
+                let base = (u32::from(dst[c]) * (256 - material) + slate[c] * material + 128) / 256;
+                dst[c] = (u32::from(ink[c]) + (base * inv + 127) / 255).min(255) as u8;
             }
         }
         true
@@ -3440,14 +4136,28 @@ unsafe fn paint_preview(hwnd: HWND) {
                 let dpi = window_dpi(hwnd);
                 let private = private_view_visible();
                 if private {
-                    ok = paint_private_view(bits as *mut u8,w,h,dpi,PRIVATE_VIEW.with(Cell::get));
-                    if !ok { reset_private_view(hwnd); }
+                    ok = paint_private_view(
+                        bits as *mut u8,
+                        w,
+                        h,
+                        dpi,
+                        PRIVATE_VIEW.with(Cell::get),
+                    );
+                    if !ok {
+                        reset_private_view(hwnd);
+                    }
                 }
                 if !private || !ok {
                     ok = paint_fluent_reveal(bits as *mut u8, w, h, dpi);
                     if !ok {
-                        ok = polish::draw(bits as *mut u8, w, h, dpi,
-                            fluent_theme(), FLUENT_MICA_ALPHA.with(Cell::get));
+                        ok = polish::draw(
+                            bits as *mut u8,
+                            w,
+                            h,
+                            dpi,
+                            fluent_theme(),
+                            FLUENT_MICA_ALPHA.with(Cell::get),
+                        );
                     }
                 }
                 if ok {
@@ -3582,7 +4292,10 @@ fn main() {
         let registered = WTSRegisterSessionNotification(settings, SESSION_SELF) != 0;
         ARRIVAL_REGISTERED.with(|r| r.set(registered));
         if !registered {
-            eprintln!("Secure Arrival registration failed: {}", std::io::Error::last_os_error());
+            eprintln!(
+                "Secure Arrival registration failed: {}",
+                std::io::Error::last_os_error()
+            );
         }
         let event_hooks = OverlayEventHooks::install();
         restore_overlay_order();
@@ -3607,4 +4320,3 @@ fn main() {
         });
     }
 }
-

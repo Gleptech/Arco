@@ -17,15 +17,11 @@ jobs:
     runs-on: windows-latest
     timeout-minutes: 15
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v5
       - name: Select stable Rust (MSVC)
         run: rustup default stable-x86_64-pc-windows-msvc
-      - name: Report standard Rust formatting
-        shell: pwsh
-        run: |
-          cargo fmt --all
-          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          git -c core.quotepath=false diff --no-color -- src build.rs
+      - name: Check Rust formatting
+        run: cargo fmt --all -- --check
       - name: Run regression tests
         run: cargo test --locked --all-targets
       - name: Build release executable
