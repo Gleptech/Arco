@@ -762,6 +762,38 @@ impl AudioCom {
         }
     }
 }
+// Keep Core Audio endpoint meter interfaces on the UI COM apartment. A peak
+// meter reads scalar levels only; it does not start or own a capture stream.
+thread_local! {
+    static MIC_METERS: RefCell<Vec<AudioCom>> = const { RefCell::new(Vec::new()) };
+    static MIC_METER_COM: Cell<bool> = const { Cell::new(false) };
+    static MIC_METER_READY: Cell<bool> = const { Cell::new(false) };
+}
+unsafe fn start_microphone_meter() {
+    let hr = CoInitializeEx(ptr::null_mut(), 0);
+    MIC_METER_COM.with(|v| v.set(hr >= 0));
+    MIC_METER_READY.with(|v| v.set(hr >= 0 || hr == 0x80010106u32 as i32));
+}
+unsafe fn stop_microphone_meter() {
+    MIC_METERS.with(|v| v.borrow_mut().clear());
+    MIC_METER_READY.with(|v| v.set(false));
+    if MIC_METER_COM.with(|v| v.replace(false)) { CoUninitialize(); }
+}
+unsafe fn microphone_peak() -> f32 {
+    MIC_METERS.with(|v| {
+        let meters = v.borrow();
+        let mut peak = 0.0f32;
+        for meter in meters.iter() {
+            let get: unsafe extern "system" fn(*mut c_void, *mut f32) -> i32 =
+                mem::transmute(meter.slot(3));
+            let mut value = 0.0f32;
+            if get(meter.0, &mut value) >= 0 && value.is_finite() {
+                peak = peak.max(value.clamp(0.0, 1.0));
+            }
+        }
+        peak
+    })
+}
 unsafe fn capture_sessions() -> Option<bool> {
     let clsid = NetworkGuid {
         a: 0xbcde0395,
@@ -798,7 +830,14 @@ unsafe fn capture_sessions() -> Option<bool> {
     if count(devices.0, &mut n) < 0 {
         return None;
     }
+    let meter_iid = NetworkGuid {
+        a: 0xc02216f6, b: 0x8c67, c: 0x4b5b,
+        d: [0x9d, 0x00, 0xd0, 0x08, 0xe7, 0x3e, 0x00, 0x64],
+    };
+    let want_meters = FUSION_ENABLED.with(Cell::get) && MIC_METER_READY.with(Cell::get);
     let mut complete = true;
+    let mut found = false;
+    let mut meters = Vec::new();
     for i in 0..n {
         p = ptr::null_mut();
         let Some(device) = AudioCom::from_result(item(devices.0, i, &mut p), p) else {
@@ -836,6 +875,7 @@ unsafe fn capture_sessions() -> Option<bool> {
             complete = false;
             continue;
         }
+        let mut device_active = false;
         for j in 0..total {
             p = ptr::null_mut();
             let Some(session) = AudioCom::from_result(item(list.0, j, &mut p), p) else {
@@ -847,14 +887,27 @@ unsafe fn capture_sessions() -> Option<bool> {
             let mut value = 0;
             let hr = state(session.0, &mut value);
             if hr >= 0 && value == 1 {
-                return Some(true);
+                found = true;
+                device_active = true;
+                break;
             }
             if hr < 0 {
                 complete = false;
             }
         }
+        if device_active && want_meters {
+            p = ptr::null_mut();
+            if let Some(meter) = AudioCom::from_result(
+                activate(device.0, &meter_iid, 23, ptr::null_mut(), &mut p), p,
+            ) {
+                meters.push(meter);
+            }
+        }
     }
-    if complete {
+    MIC_METERS.with(|v| *v.borrow_mut() = meters);
+    if found {
+        Some(true)
+    } else if complete {
         Some(false)
     } else {
         None
@@ -866,6 +919,7 @@ unsafe fn native_microphone_active() -> Option<bool> {
         return None;
     }
     let result = capture_sessions();
+    if result.is_none() { MIC_METERS.with(|v| v.borrow_mut().clear()); }
     if init >= 0 {
         CoUninitialize();
     }
@@ -1178,9 +1232,8 @@ unsafe fn ambient_tick(hwnd: HWND) {
                 .map(|v| v.elapsed().as_secs_f32() < 1.2)
                 .unwrap_or(false));
     if AMBIENT_ANIM.with(Cell::get).is_none() {
-        if fusion_running() && fusion_eligible() && !FUSION_REDUCED.with(Cell::get) {
-            SetTimer(hwnd, AMBIENT_TIMER, 16, None);
-        } else if flags & 1 == 0 && flags & 4 == 0 && !event_pulsing {
+        if fusion_needs_frame() { start_motion_clock(hwnd); }
+        if flags & 1 == 0 && flags & 4 == 0 && !event_pulsing && !fusion_needs_frame() {
             KillTimer(hwnd, AMBIENT_TIMER);
         } else {
             SetTimer(hwnd, AMBIENT_TIMER, 50, None);
@@ -1900,90 +1953,72 @@ unsafe fn retarget_privacy(hwnd: HWND, flags: u8) {
     });
     if privacy_animating() { PRIVACY_DIRTY.with(|v| v.set(true)); start_motion_clock(hwnd); }
 }
-fn paint_privacy_signal(pixels: &mut [u8], monitor: &MonitorRect, gain: f32) {
-    if monitor.width < 100 || monitor.height < 100 || gain <= 0.0 { return; }
-    let now = std::time::Instant::now();
-    let states = PRIVACY_MOTION.with(Cell::get);
-    for i in 0..2 {
-        let p = privacy_progress(states[i],now);
-        if p <= 0.0 { continue; }
-        let entry = (p*2.0).min(1.0);
-        let radius = 10.0 + 22.0*((p-0.25)/0.75).clamp(0.0,1.0);
-        let mut inks = [None;4];
-        inks[i] = Some(if i == 0 {[66.0,173.0,255.0]} else {[138.0,217.0,66.0]});
-        let elapsed = states[i].map(|(start,_,_)| now.saturating_duration_since(start).as_secs_f32()).unwrap_or(0.0);
-        let duration = states[i].map(|(_,from,to)| if to > from {0.55} else {0.35}).unwrap_or(0.55);
-        let pulse = (1.0-elapsed/duration).clamp(0.0,1.0);
-        paint_signal_geometry(pixels,monitor,radius,entry,entry,entry.sqrt(),entry*gain,(elapsed/SIGNAL_PULSE_SECONDS).fract(),pulse,inks);
-    }
-}
+// Optional Spectral Pulse / Privacy Fusion. Values are physical pixels.
+// A microphone alone owns the orange center pill; a camera alone owns the
+// original green corner dot. Fusion adds separate, circular colored dots.
+const SPECTRAL_AMBER: [f32; 3] = [53.0, 159.0, 255.0]; // BGRA
+const SPECTRAL_GREEN: [f32; 3] = [134.0, 223.0, 54.0];
+const SPECTRAL_WHITE: [f32; 3] = [245.0; 3];
+const SPECTRAL_HISTORY: usize = 96;
+const SPECTRAL_SAMPLE: f32 = 0.010;
 
-// Optional Privacy Fusion. All geometry is measured in physical pixels, on the
-// same 10 px inset track as the existing Radius Guide.
-const FUSION_PITCH: f32 = 10.0;
-const FUSION_SEGMENTS: usize = 12;
-const FUSION_PERIOD: f32 = 2.6;
-const FUSION_INSET: f32 = 10.0;
-const FUSION_AMBER: [f32;3] = [66.0,173.0,255.0]; // premultiplied BGRA order
-const FUSION_GREEN: [f32;3] = [138.0,217.0,66.0];
-
-#[derive(Clone, Copy)]
-struct FusionSpring { x: f32, v: f32 }
-impl FusionSpring {
-    const fn new(x: f32) -> Self { Self { x, v: 0.0 } }
-    fn step(&mut self, target: f32, dt: f32, stiffness: f32, damping: f32) {
-        self.v += (stiffness*(target-self.x)-damping*self.v)*dt;
-        self.x += self.v*dt;
-        if (target-self.x).abs() < 0.0005 && self.v.abs() < 0.002 {
-            self.x = target; self.v = 0.0;
-        }
-    }
-}
 #[derive(Clone, Copy)]
 struct FusionMotion {
-    gather: FusionSpring, spread: FusionSpring, anchor: FusionSpring,
-    color: FusionSpring, visible: FusionSpring, phase: f32, joined: bool,
+    mic: f32,
+    joined: f32,
+    voice: f32,
+    phase: f32,
+    history: [f32; SPECTRAL_HISTORY],
+    cursor: usize,
+    remainder: f32,
+}
+fn spectral_ease(value: f32, target: f32, dt: f32, tau: f32) -> f32 {
+    let next = target + (value - target) * (-dt / tau).exp();
+    if (next - target).abs() < 0.001 { target } else { next }
 }
 impl FusionMotion {
     const fn new() -> Self {
-        Self { gather: FusionSpring::new(0.0), spread: FusionSpring::new(0.0),
-            anchor: FusionSpring::new(0.0), color: FusionSpring::new(0.0),
-            visible: FusionSpring::new(0.0), phase: 0.0, joined: false }
+        Self { mic: 0.0, joined: 0.0, voice: 0.0, phase: 0.0,
+            history: [0.0; SPECTRAL_HISTORY], cursor: 0, remainder: 0.0 }
     }
-    fn step(&mut self, flags: u8, enabled: bool, reduced: bool, dt: f32) {
-        let both = enabled && flags & 3 == 3;
-        let survivor = match flags & 3 { 1 => -1.0, 2 => 1.0, _ => 0.0 };
+    fn targets(flags: u8, enabled: bool) -> (f32, f32) {
+        ((enabled && flags & 1 != 0) as u8 as f32, (enabled && flags & 3 == 3) as u8 as f32)
+    }
+    fn step(&mut self, flags: u8, enabled: bool, reduced: bool, dt: f32, peak: f32) {
+        let (mic, joined) = Self::targets(flags, enabled);
         if reduced {
             *self = Self::new();
-            if both {
-                self.gather.x=1.0; self.spread.x=1.0; self.visible.x=1.0; self.joined=true;
-            }
+            self.mic = mic;
+            self.joined = joined;
             return;
         }
-        if !both { self.joined = false; }
-        let mut remaining = dt.clamp(0.0, 0.12);
-        while remaining > 0.00001 {
-            let h = remaining.min(1.0/240.0);
-            remaining -= h;
-            let returning = !both && self.spread.x > 0.018;
-            self.gather.step(if both || returning {1.0} else {0.0},h,132.0,21.0);
-            if both && self.gather.x >= 0.965 { self.joined = true; }
-            self.spread.step(if both && self.joined {1.0} else {0.0},h,112.0,20.0);
-            // On withdrawal the entire ribbon contracts into the surviving
-            // sensor's corner. If the option is turned off with both sensors
-            // active, split back to both original positions instead.
-            let anchor = if !both && (returning || self.gather.x > 0.01) { survivor } else {0.0};
-            self.anchor.step(anchor,h,105.0,20.0);
-            self.color.step(if both {0.0} else {survivor},h,105.0,20.0);
-            self.visible.step(if flags & 3 != 0 {1.0} else {0.0},h,130.0,22.0);
+        let dt = dt.clamp(0.0, 0.12);
+        self.mic = spectral_ease(self.mic, mic, dt, if mic > self.mic { 0.105 } else { 0.085 });
+        self.joined = spectral_ease(self.joined, joined, dt, if joined > self.joined { 0.140 } else { 0.095 });
+        let target = if mic > 0.0 { peak.clamp(0.0, 1.0) } else { 0.0 };
+        self.voice = spectral_ease(self.voice, target, dt, if target > self.voice { 0.038 } else { 0.100 });
+        self.phase = (self.phase + dt * 15.0) % std::f32::consts::TAU;
+        self.remainder += dt;
+        while self.remainder >= SPECTRAL_SAMPLE {
+            self.remainder -= SPECTRAL_SAMPLE;
+            self.cursor = (self.cursor + 1) % SPECTRAL_HISTORY;
+            self.history[self.cursor] = self.voice;
         }
-        if both && self.joined { self.phase = (self.phase + dt) % FUSION_PERIOD; }
-        else { self.phase = 0.0; }
     }
-    fn original_gain(self) -> f32 { 1.0 - smooth_glow(self.gather.x / 0.22) }
+    fn delayed(self, seconds: f32) -> f32 {
+        if seconds <= 0.0 { return self.voice; }
+        let age = ((seconds - self.remainder) / SPECTRAL_SAMPLE).max(0.0);
+        let i = (age.floor() as usize).min(SPECTRAL_HISTORY - 2);
+        let f = age.fract();
+        let a = self.history[(self.cursor + SPECTRAL_HISTORY - i) % SPECTRAL_HISTORY];
+        let b = self.history[(self.cursor + SPECTRAL_HISTORY - i - 1) % SPECTRAL_HISTORY];
+        a + (b - a) * f
+    }
     fn running(self, flags: u8, enabled: bool) -> bool {
-        (enabled && flags & 3 == 3) || self.gather.x > 0.001 || self.spread.x > 0.001
-            || self.gather.v.abs() > 0.002 || self.spread.v.abs() > 0.002
+        let (mic, joined) = Self::targets(flags, enabled);
+        (self.mic - mic).abs() > 0.001 || (self.joined - joined).abs() > 0.001
+            || (mic > 0.0 && (self.voice > 0.001 ||
+                (joined > 0.0 && self.history.iter().any(|&p| p > 0.001))))
     }
 }
 thread_local! {
@@ -1991,217 +2026,209 @@ thread_local! {
     static FUSION_REDUCED: Cell<bool> = const { Cell::new(false) };
     static FUSION_MOTION: Cell<FusionMotion> = const { Cell::new(FusionMotion::new()) };
     static FUSION_LAST: Cell<Option<std::time::Instant>> = const { Cell::new(None) };
+    static SPECTRAL_PEAK: Cell<(Option<std::time::Instant>, f32)> = const { Cell::new((None, 0.0)) };
+    static SPECTRAL_TEST_START: Cell<Option<std::time::Instant>> = const { Cell::new(None) };
 }
 unsafe fn read_fusion_motion_preference() {
     let mut animate = 1i32;
-    if arco_theme_spi(0x1042,0,&mut animate as *mut _ as *mut c_void,0) != 0 {
+    if arco_theme_spi(0x1042, 0, &mut animate as *mut _ as *mut c_void, 0) != 0 {
         FUSION_REDUCED.with(|v| v.set(animate == 0));
     }
+}
+fn spectral_peak(now: std::time::Instant, flags: u8, enabled: bool, reduced: bool) -> f32 {
+    if !enabled || reduced || flags & 1 == 0 || !fusion_eligible() {
+        SPECTRAL_PEAK.with(|v| v.set((None, 0.0)));
+        SPECTRAL_TEST_START.with(|v| v.set(None));
+        return 0.0;
+    }
+    if TEST_FLAGS.with(Cell::get) & 1 != 0 {
+        let start = SPECTRAL_TEST_START.with(|v| {
+            let previous = v.get().unwrap_or(now);
+            v.set(Some(previous));
+            previous
+        });
+        // Only the explicit tray test uses simulated speech.
+        return (now.saturating_duration_since(start).as_secs_f32() * 2.7).sin().max(0.0).powi(6);
+    }
+    SPECTRAL_TEST_START.with(|v| v.set(None));
+    if !MIC_ACTIVE.with(Cell::get) { return 0.0; }
+    SPECTRAL_PEAK.with(|cache| {
+        let (last, value) = cache.get();
+        if last.map(|t| now.saturating_duration_since(t).as_millis() < 24).unwrap_or(false) {
+            return value;
+        }
+        // Endpoint peak metering only. No capture stream or audio samples.
+        let raw = unsafe { microphone_peak() };
+        let value = ((raw - 0.025) / 0.50).clamp(0.0, 1.0).sqrt();
+        cache.set((Some(now), value));
+        value
+    })
 }
 fn advance_fusion(now: std::time::Instant) {
     let dt = FUSION_LAST.with(|v| v.replace(Some(now))).map(|t|
         now.saturating_duration_since(t).as_secs_f32()).unwrap_or(0.016);
+    let flags = AMBIENT.with(Cell::get);
+    let enabled = FUSION_ENABLED.with(Cell::get);
+    let reduced = FUSION_REDUCED.with(Cell::get);
+    let peak = spectral_peak(now, flags, enabled, reduced);
     FUSION_MOTION.with(|state| {
         let mut motion = state.get();
-        motion.step(AMBIENT.with(Cell::get), FUSION_ENABLED.with(Cell::get),
-            FUSION_REDUCED.with(Cell::get), dt);
+        motion.step(flags, enabled, reduced, dt, peak);
         state.set(motion);
     });
 }
 fn fusion_running() -> bool {
-    FUSION_MOTION.with(Cell::get).running(AMBIENT.with(Cell::get),FUSION_ENABLED.with(Cell::get))
+    FUSION_MOTION.with(Cell::get).running(AMBIENT.with(Cell::get), FUSION_ENABLED.with(Cell::get))
 }
 fn fusion_eligible() -> bool {
-    OVERLAYS.with(|overlays| overlays.borrow().iter().any(|(_,m)| {
-        let (r,ambient) = render_profile(m);
+    OVERLAYS.with(|overlays| overlays.borrow().iter().any(|(_, m)| {
+        let (r, ambient) = render_profile(m);
         ambient && r >= AMBIENT_MIN_RADIUS && m.width >= 100 && m.height >= 100
     }))
+}
+fn fusion_needs_frame() -> bool {
+    !FUSION_REDUCED.with(Cell::get) && fusion_running() && fusion_eligible()
 }
 unsafe fn toggle_privacy_fusion(hwnd: HWND) {
     FUSION_ENABLED.with(|v| v.set(!v.get()));
     FUSION_LAST.with(|v| v.set(Some(std::time::Instant::now())));
-    // Reuse the existing ambient scheduler; no new always-running thread.
-    if fusion_running() && fusion_eligible() { SetTimer(hwnd,AMBIENT_TIMER,16,None); }
-    repaint_displays(false,true);
+    // Refresh endpoint meters immediately; reuse the ambient and motion clocks.
+    poll_camera(hwnd);
+    if fusion_eligible() { SetTimer(hwnd, AMBIENT_TIMER, 16, None); }
+    repaint_displays(false, true);
+    if fusion_needs_frame() { start_motion_clock(hwnd); }
     save_settings();
     refresh_ui();
 }
-#[derive(Clone, Copy)]
-struct FusionTrack { w: f32, radius: f32, arc: f32, leg: f32, total: f32 }
-impl FusionTrack {
-    fn new(w: i32, h: i32, radius: f32) -> Self {
-        let radius = radius.min(w as f32/2.0).min(h as f32/2.0).max(FUSION_INSET+1.0);
-        let arc = (radius-FUSION_INSET)*std::f32::consts::FRAC_PI_2;
-        let leg = 20.0f32.min((h as f32/2.0-radius-4.0).max(0.0));
-        Self { w:w as f32, radius, arc, leg, total:2.0*(arc+leg)+w as f32-2.0*radius }
-    }
-    fn apex(self) -> f32 { self.leg+self.arc*0.5 }
-    fn point(self, s: f32) -> (f32,f32) {
-        let s = s.clamp(0.0,self.total);
-        let flip = s > self.total/2.0;
-        let u = if flip {self.total-s} else {s};
-        let (x,y) = if u < self.leg {
-            (FUSION_INSET,self.radius+self.leg-u)
-        } else if u < self.leg+self.arc {
-            let r=self.radius-FUSION_INSET;
-            let a=(u-self.leg)/r;
-            (self.radius-r*a.cos(),self.radius-r*a.sin())
-        } else { (self.radius+u-self.leg-self.arc,FUSION_INSET) };
-        (if flip {self.w-x} else {x},y)
-    }
-    // Closest point on the inset arc, measured in the same arc-length space.
-    fn project(self,x:f32,y:f32)->(f32,f32) {
-        let flip=x>self.w/2.0;
-        let u=if flip {self.w-x} else {x};
-        let (s,dist)=if u>=self.radius {
-            (self.leg+self.arc+u-self.radius,(y-FUSION_INSET).abs())
-        } else if y>=self.radius {
-            let yy=y.min(self.radius+self.leg);
-            (self.radius+self.leg-yy,(u-FUSION_INSET).hypot(y-yy))
-        } else {
-            let dx=self.radius-u; let dy=self.radius-y;
-            let r=self.radius-FUSION_INSET;
-            (self.leg+dy.atan2(dx)*r,(dx.hypot(dy)-r).abs())
-        };
-        (if flip {self.total-s} else {s},dist)
-    }
+fn fusion_blend(pixels: &mut [u8], w: i32, x: i32, y: i32, color: [f32; 3], alpha: f32) {
+    let a = alpha.clamp(0.0, 1.0);
+    if a <= 0.0 { return; }
+    let index = (y as usize * w as usize + x as usize) * 4;
+    for c in 0..3 { pixels[index+c] = (color[c]*a + pixels[index+c] as f32*(1.0-a)).round() as u8; }
+    pixels[index+3] = (255.0*a + pixels[index+3] as f32*(1.0-a)).round() as u8;
 }
-fn fusion_mix(a:[f32;3],b:[f32;3],t:f32)->[f32;3] {
-    let t=t.clamp(0.0,1.0);
-    std::array::from_fn(|i| a[i]+(b[i]-a[i])*t)
-}
-fn fusion_ink(track: FusionTrack, s:f32, bias:f32)->[f32;3] {
-    fusion_mix(FUSION_AMBER,FUSION_GREEN,(s/track.total)*(1.0-bias.abs())+(bias+1.0)*0.5*bias.abs())
-}
-fn fusion_wave(phase:f32, position:f32, reduced:bool)->f32 {
-    if reduced { return 0.0; }
-    let front = (phase/FUSION_PERIOD)*1.45-0.15;
-    (-((position-front)/0.145).powi(2)).exp()
-}
-fn fusion_blend(pixels:&mut [u8],w:i32,x:i32,y:i32,color:[f32;3],alpha:f32) {
-    let a=alpha.clamp(0.0,1.0);
-    if a<=0.0 {return;}
-    let index=(y as usize*w as usize+x as usize)*4;
-    for c in 0..3 { pixels[index+c]=(color[c]*a+pixels[index+c] as f32*(1.0-a)).round() as u8; }
-    pixels[index+3]=(255.0*a+pixels[index+3] as f32*(1.0-a)).round() as u8;
-}
-// Draw a single rounded capsule on the real track. Using closest-point
-// projection keeps the core and every segment perfectly aligned at the bends.
-fn paint_fusion_capsule(pixels:&mut [u8],monitor:&MonitorRect,track:FusionTrack,
-    start:f32,end:f32,half:f32,opacity:f32,phase:f32,bias:f32,reduced:bool,pulsing:bool,forced_ink:Option<[f32;3]>) {
-    if half<0.05 || opacity<0.002 {return;}
-    let start=start.clamp(0.0,track.total); let end=end.clamp(start,track.total);
-    let p0=track.point(start); let p1=track.point(end);
-    let bound=half+1.5;
-    let x0=((p0.0-bound).floor() as i32).max(0);
-    let x1=((p1.0+bound).ceil() as i32).min(monitor.width-1);
-    for x in x0..=x1 {
-        // Only visit the narrow edge strips, not the desktop interior.
-        let top=if x as f32 >= track.radius && x as f32 <= track.w-track.radius {
-            (FUSION_INSET-bound).floor() as i32
-        } else { 0 };
-        let bottom=if x as f32 >= track.radius && x as f32 <= track.w-track.radius {
-            (FUSION_INSET+bound).ceil() as i32
-        } else { (p0.1.max(p1.1).max(track.radius)+bound).ceil() as i32 };
-        for y in top.max(0)..=bottom.min(monitor.height-1) {
-            let px=x as f32+0.5; let py=y as f32+0.5;
-            let (s,dist)=track.project(px,py);
-            let dist=if s<start {(px-p0.0).hypot(py-p0.1)}
-                else if s>end {(px-p1.0).hypot(py-p1.1)} else {dist};
-            let wave=if pulsing {fusion_wave(phase,((s/track.total)-0.5).abs()*2.0,reduced)} else {0.0};
-            let alpha=opacity*(0.78+0.22*wave)*(half+0.5-dist).clamp(0.0,1.0);
-            fusion_blend(pixels,monitor.width,x,y,forced_ink.unwrap_or_else(|| fusion_ink(track,s,bias)),alpha);
+// Antialiased straight capsule; equal width/height produces a true circle.
+fn paint_spectral_capsule(pixels: &mut [u8], monitor: &MonitorRect,
+    cx: f32, cy: f32, width: f32, height: f32, color: [f32; 3], opacity: f32) {
+    if opacity <= 0.001 || width < 0.05 || height < 0.05 { return; }
+    let hw = width * 0.5;
+    let hh = height * 0.5;
+    let radius = hw.min(hh);
+    for y in ((cy-hh-1.0).floor() as i32).max(0)..=((cy+hh+1.0).ceil() as i32).min(monitor.height-1) {
+        for x in ((cx-hw-1.0).floor() as i32).max(0)..=((cx+hw+1.0).ceil() as i32).min(monitor.width-1) {
+            let dx = ((x as f32+0.5-cx).abs() - (hw-radius)).max(0.0);
+            let dy = ((y as f32+0.5-cy).abs() - (hh-radius)).max(0.0);
+            let alpha = opacity * (radius + 0.5 - dx.hypot(dy)).clamp(0.0,1.0);
+            fusion_blend(pixels, monitor.width, x, y, color, alpha);
         }
     }
 }
-fn paint_fusion(pixels:&mut [u8],monitor:&MonitorRect,radius:f32,motion:FusionMotion) {
-    if monitor.width<100 || monitor.height<100 { return; }
-    let g=motion.gather.x.clamp(0.0,1.0);
-    let spread=motion.spread.x.clamp(0.0,1.0);
-    let visible=motion.visible.x.clamp(0.0,1.0);
-    let f=smooth_glow(g/0.22);
-    if f<0.002 || visible<0.002 {return;}
-    let track=FusionTrack::new(monitor.width,monitor.height,radius);
-    let center=track.total*0.5;
-    let apex=track.apex();
-    let desired=center+motion.anchor.x.clamp(-1.0,1.0)*(center-apex);
-    // Keep the complete shrinking ribbon on the track, even during a reversal.
-    let target=desired.clamp(center*spread,track.total-center*spread);
-    let ribbon=smooth_glow(spread/0.08);
-    let reduced=FUSION_REDUCED.with(Cell::get);
-    // The two colored capsules physically travel from their original corners.
-    // Preserve the original sensor animation when the preference is off.
-    for (i, origin, ink) in [(0,apex,FUSION_AMBER),(1,track.total-apex,FUSION_GREEN)] {
-        let p=privacy_progress(PRIVACY_MOTION.with(Cell::get)[i],std::time::Instant::now());
-        let s=origin+(target-origin)*g;
-        let stretch=(motion.gather.v.abs()*1.3).min(5.0);
-        paint_fusion_capsule(pixels,monitor,track,s-stretch,s+stretch,2.5,
-            f*(1.0-ribbon)*p,motion.phase,0.0,reduced,false,Some(ink));
+fn paint_privacy_signal(pixels: &mut [u8], monitor: &MonitorRect, radius: f32, motion: FusionMotion) {
+    if monitor.width < 100 || monitor.height < 100 { return; }
+    let now = std::time::Instant::now();
+    let states = PRIVACY_MOTION.with(Cell::get);
+    let flags = AMBIENT.with(Cell::get);
+    let reduced = FUSION_REDUCED.with(Cell::get);
+    let inset = ambient_center(radius.min(monitor.width as f32/2.0).min(monitor.height as f32/2.0));
+    for i in 0..2 {
+        let p = if reduced { ((flags & (1 << i)) != 0) as u8 as f32 }
+            else { privacy_progress(states[i], now) };
+        let gain = if i == 0 { 1.0 - smooth_glow(motion.mic * 2.0) }
+            else { 1.0 - motion.joined };
+        let diameter = 6.0 * p.sqrt();
+        let cx = if i == 0 { inset } else { monitor.width as f32 - inset };
+        paint_spectral_capsule(pixels, monitor, cx, inset, diameter, diameter,
+            if i == 0 { SPECTRAL_AMBER } else { SPECTRAL_GREEN }, p * gain);
     }
-    if ribbon<0.002 { return; }
-    // Reserve a physical 10 px pitch along each corner, with a sustained
-    // center core. On compact displays, reduce pitch uniformly to fit.
-    let pitch=FUSION_PITCH.min(track.total*0.30/(FUSION_SEGMENTS as f32+0.5));
-    let taper=pitch*(FUSION_SEGMENTS as f32+0.5);
-    let core=center-taper;
-    let core_wave=fusion_wave(motion.phase,0.0,reduced);
-    let core_half=1.65+0.38*core_wave;
-    let opacity=f*ribbon*visible;
-    paint_fusion_capsule(pixels,monitor,track,target-core*spread,target+core*spread,
-        core_half,opacity,motion.phase,motion.color.x,reduced,true,None);
-    let segment_visibility=smooth_glow((spread-0.12)/0.24);
-    for side in [-1.0f32,1.0] {
-        for j in 0..FUSION_SEGMENTS {
-            let u=j as f32/(FUSION_SEGMENTS-1) as f32;
-            let distance=core+pitch*(j as f32+1.0);
-            let pos=target+side*distance*spread;
-            if pos<0.0 || pos>track.total {continue;}
-            let wave=fusion_wave(motion.phase,distance/center,reduced);
-            // Decrease capsule length to zero: the last segment is a true circle.
-            let half_length=pitch*0.22*(1.0-u).powf(1.7)*spread;
-            let half=(1.75-0.90*u.powf(1.25))*(1.0+0.40*wave)*(0.65+0.35*spread);
-            let alpha=opacity*segment_visibility*(0.50+0.28*(1.0-u)+0.22*wave);
-            paint_fusion_capsule(pixels,monitor,track,pos-half_length,pos+half_length,
-                half,alpha,motion.phase,motion.color.x,reduced,false,None);
+}
+fn paint_fusion(pixels: &mut [u8], monitor: &MonitorRect, radius: f32, motion: FusionMotion) {
+    if monitor.width < 100 || monitor.height < 100 { return; }
+    let m = motion.mic.clamp(0.0, 1.0);
+    let f = motion.joined.clamp(0.0, 1.0);
+    let scale = (monitor.width as f32 / 280.0).min(1.0);
+    let center = monitor.width as f32 * 0.5;
+    let y = 20.0 * scale;
+    let corner = ambient_center(radius);
+    // Whisper echo propagates in both directions with the same delay and
+    // amplitude. Orange and green are never mixed.
+    for side in [-1.0f32, 1.0] {
+        let color = if side < 0.0 { SPECTRAL_AMBER } else { SPECTRAL_GREEN };
+        let origin = if side < 0.0 { corner } else { monitor.width as f32 - corner };
+        for i in 0..7 {
+            let u = i as f32 / 6.0;
+            let delay = 0.120 + i as f32 * 0.065;
+            let p = (motion.delayed(delay) + 0.20 * motion.delayed(delay + 0.240)).clamp(0.0, 1.0) * f;
+            let r = (4.2 - u * 2.9) * scale * (1.0 + 0.08*p);
+            let target = center + side * (58.0 + u * 65.0 + 0.8*p) * scale;
+            let t = smooth_glow(f);
+            let cx = origin + (target-origin)*t;
+            let cy = corner + (y-corner)*t;
+            let opacity = f * smooth_glow((f - 0.10 - (1.0-u)*0.08) / 0.25);
+            paint_spectral_capsule(pixels, monitor, cx, cy, 2.0*r, 2.0*r, color, opacity);
         }
+    }
+    // Orange mic-only; transition to neutral white without any green tint.
+    let ink = std::array::from_fn(|i| SPECTRAL_AMBER[i] + (SPECTRAL_WHITE[i]-SPECTRAL_AMBER[i])*f);
+    let blend = smooth_glow(motion.voice * 6.0);
+    let open = smooth_glow(m);
+    paint_spectral_capsule(pixels, monitor, center, y, 96.0*scale*open, 8.0*scale*open,
+        ink, m*(1.0-blend));
+    for i in 0..15 {
+        let q = i as f32 - 7.0;
+        let env = (std::f32::consts::PI * i as f32 / 14.0).sin().max(0.0).powf(0.7);
+        let p = motion.delayed(q.abs()*0.022);
+        let texture = 0.35 + 0.65*(motion.phase + i as f32*0.65).sin().abs();
+        let h = (5.0 + p*env*29.0*texture)*scale*open;
+        paint_spectral_capsule(pixels, monitor, center+q*6.5*scale*open, y, 4.0*scale*open,
+            h, ink, m*blend);
     }
 }
 #[cfg(test)]
 mod privacy_fusion_tests {
     use super::*;
     #[test]
-    fn arc_length_track_is_symmetric_and_round_trips() {
-        let t=FusionTrack::new(1920,1080,32.0);
-        for i in 0..=100 {
-            let s=t.total*i as f32/100.0;
-            let (x,y)=t.point(s);
-            let (rx,ry)=t.point(t.total-s);
-            assert!((x+rx-t.w).abs()<0.01 && (y-ry).abs()<0.01);
-            let (p,d)=t.project(x,y);
-            assert!((p-s).abs()<0.01 && d<0.01);
+    fn all_four_states_and_preference_reversals_settle() {
+        let mut m = FusionMotion::new();
+        for flags in [0, 1, 3, 1, 3, 2, 0, 2, 3, 0] {
+            for _ in 0..240 { m.step(flags, true, false, 1.0/120.0, 0.0); }
+            assert_eq!((m.mic, m.joined), FusionMotion::targets(flags, true));
+            assert!(!m.running(flags, true));
+        }
+        for _ in 0..240 { m.step(3, true, false, 1.0/120.0, 0.0); }
+        for _ in 0..240 { m.step(3, false, false, 1.0/120.0, 0.0); }
+        assert_eq!((m.mic, m.joined), (0.0, 0.0));
+    }
+    #[test]
+    fn mic_remains_active_during_camera_transitions() {
+        let mut m = FusionMotion::new();
+        for _ in 0..240 { m.step(1, true, false, 1.0/120.0, 0.8); }
+        for flags in [3,1,3] {
+            for _ in 0..240 {
+                m.step(flags, true, false, 1.0/120.0, 0.8);
+                assert_eq!(m.mic, 1.0);
+                assert!(m.voice > 0.6);
+            }
         }
     }
     #[test]
-    fn fusion_returns_to_either_sensor_and_preserves_disabled_state() {
-        let mut m=FusionMotion::new();
-        for _ in 0..240 {m.step(3,false,false,1.0/120.0);}
-        assert_eq!(m.original_gain(),1.0);
-        for survivor in [1,2,3,0] {
-            for _ in 0..240 {m.step(3,true,false,1.0/120.0);}
-            assert!(m.spread.x>0.99 && m.original_gain()<0.01);
-            for _ in 0..360 {m.step(survivor,false,false,1.0/120.0);}
-            assert!(!m.running(survivor,false));
-            assert!(m.original_gain()>0.99);
-        }
+    fn whisper_delay_and_silence() {
+        let mut m = FusionMotion::new();
+        for _ in 0..6 { m.step(3, true, false, 0.010, 1.0); }
+        assert!(m.voice > 0.5 && m.delayed(0.120) == 0.0);
+        for _ in 0..20 { m.step(3, true, false, 0.010, 0.0); }
+        assert!(m.delayed(0.200) > 0.1 && m.delayed(0.510) == 0.0);
+        for _ in 0..240 { m.step(3, true, false, 0.010, 0.0); }
+        assert_eq!(m.voice, 0.0);
+        assert!(!m.running(3, true));
     }
     #[test]
-    fn reduced_motion_is_static_and_restores_original_immediately() {
-        let mut m=FusionMotion::new();
-        m.step(3,true,true,0.016);
-        assert_eq!(m.spread.x,1.0);
-        m.step(2,true,true,0.016);
-        assert_eq!(m.original_gain(),1.0);
-        assert!(!m.running(2,true));
+    fn reduced_motion_uses_static_indicator_without_echo() {
+        let mut m = FusionMotion::new();
+        m.step(3, true, true, 0.016, 1.0);
+        assert_eq!((m.mic, m.joined, m.voice), (1.0, 1.0, 0.0));
+        m.step(2, true, true, 0.016, 1.0);
+        assert_eq!((m.mic, m.joined), (0.0, 0.0));
+        assert!(!m.running(2, true));
     }
 }
 
@@ -2278,11 +2305,11 @@ unsafe fn paint_overlay(
         }
     }
     let fusion = FUSION_MOTION.with(Cell::get);
-    let privacy_gain = if monitor.width >= 100 && monitor.height >= 100 {fusion.original_gain()} else {1.0};
     if ambient && radius >= AMBIENT_MIN_RADIUS {
         let mut levels = signal_levels();
-        levels[0] *= privacy_gain;
-        levels[1] *= privacy_gain;
+        // Privacy dots are painted once, independently of the legacy ambient geometry.
+        levels[0] = 0.0;
+        levels[1] = 0.0;
         paint_corner_aura(pixels, monitor.width, monitor.height, radius);
         paint_ambient(
             pixels,
@@ -2302,7 +2329,7 @@ unsafe fn paint_overlay(
         paint_radius_guide(pixels, monitor, radius);
     }
     if ambient && radius >= AMBIENT_MIN_RADIUS {
-        paint_privacy_signal(pixels, monitor, privacy_gain);
+        paint_privacy_signal(pixels, monitor, radius, fusion);
         paint_fusion(pixels,monitor,radius,fusion);
     }
 
@@ -3300,7 +3327,7 @@ mod design {
     pub const AMBIENT_LABEL:&str="Ambient Awareness";
     pub const AMBIENT_DESCRIPTION:&str="Show device and connection activity";
     pub const FUSION_LABEL:&str="Privacy Fusion";
-    pub const FUSION_DESCRIPTION:&str="Combine both active privacy signals";
+    pub const FUSION_DESCRIPTION:&str="Voice pulse and privacy fusion";
     pub const PREVIEW_LABEL:&str="Live display preview";
     pub const RESET_LABEL:&str="Restore default";
     pub const GUIDE_LABELS:[&str;4]=["Microphone","Camera","Battery / power","Connectivity"];
@@ -3490,8 +3517,8 @@ unsafe extern "system" fn settings_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LP
             let before = DISPLAY_RADIUS.with(Cell::get);
             if GLIDE_LAST.with(Cell::get).is_some() { glide_tick(hwnd); }
             if before == DISPLAY_RADIUS.with(Cell::get) { radius_guide_tick(hwnd); }
-            if PRIVACY_DIRTY.with(Cell::get) { repaint_displays(false, true); PRIVACY_DIRTY.with(|v| v.set(privacy_animating())); }
-            if GLIDE_LAST.with(Cell::get).is_none() && RADIUS_GUIDE.with(Cell::get).is_none() && !privacy_animating() { stop_motion_clock(); }
+            if PRIVACY_DIRTY.with(Cell::get) || fusion_needs_frame() { repaint_displays(false, true); PRIVACY_DIRTY.with(|v| v.set(privacy_animating())); }
+            if GLIDE_LAST.with(Cell::get).is_none() && RADIUS_GUIDE.with(Cell::get).is_none() && !privacy_animating() && !fusion_needs_frame() { stop_motion_clock(); }
             else { MOTION_CLOCK.with(|c| { if let Some(clock) = c.borrow().as_ref() { clock.pending.store(false, std::sync::atomic::Ordering::Release); } }); }
             0
         }
@@ -3791,6 +3818,7 @@ unsafe extern "system" fn settings_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LP
             KillTimer(hwnd, DISPLAY_REFRESH_TIMER);
             KillTimer(hwnd, NETWORK_TIMER);
             KillTimer(hwnd, CAMERA_TIMER);
+            stop_microphone_meter();
             stop_camera_monitor();
             KillTimer(hwnd, POWER_TIMER);
             KillTimer(hwnd, AMBIENT_TIMER);
@@ -5097,6 +5125,7 @@ fn main() {
         poll_battery(settings);
         SetTimer(settings, POWER_TIMER, 30000, None);
         start_camera_monitor();
+        start_microphone_meter();
         poll_camera(settings);
         SetTimer(settings, CAMERA_TIMER, 1000, None);
         poll_network(settings);
