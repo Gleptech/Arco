@@ -43,7 +43,6 @@ extern "system" {
     fn GdipAddPathArc(p: P, x: f32, y: f32, w: f32, h: f32, start: f32, sweep: f32) -> i32;
     fn GdipClosePathFigure(p: P) -> i32;
     fn GdipFillPath(g: P, b: P, p: P) -> i32;
-    fn GdipDrawPath(g: P, pen: P, p: P) -> i32;
     fn GdipFillRectangle(g: P, b: P, x: f32, y: f32, w: f32, h: f32) -> i32;
     fn GdipCreateFontFamilyFromName(name: *const u16, collection: P, f: *mut P) -> i32;
     fn GdipDeleteFontFamily(f: P) -> i32;
