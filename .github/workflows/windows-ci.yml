@@ -1,0 +1,26 @@
+name: Windows CI
+
+on:
+  push:
+    branches:
+      - main
+      - refactor/code-quality
+  pull_request:
+    branches:
+      - main
+
+permissions:
+  contents: read
+
+jobs:
+  build-and-test:
+    runs-on: windows-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+      - name: Select stable Rust (MSVC)
+        run: rustup default stable-x86_64-pc-windows-msvc
+      - name: Run regression tests
+        run: cargo test --locked --all-targets
+      - name: Build release executable
+        run: cargo build --locked --release
