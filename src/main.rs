@@ -398,6 +398,10 @@ fn load_settings() {
             PROFILES.with(|profiles| {
                 let mut profiles = profiles.borrow_mut();
                 for line in lines {
+                    if let Some(value) = line.strip_prefix("privacy-fusion=") {
+                        FUSION_ENABLED.with(|v| v.set(value == "true"));
+                        continue;
+                    }
                     let mut fields = line.split('\t');
                     if let (Some(id), Some(radius), Some(enabled), Some(ambient)) =
                         (fields.next(), fields.next(), fields.next(), fields.next())
@@ -431,6 +435,7 @@ fn save_settings() {
             "{}\n{}\n{}\n{}\n",
             mirror.radius, mirror.enabled, mirror.ambient, mode
         );
+        contents.push_str(if FUSION_ENABLED.with(Cell::get) {"privacy-fusion=true\n"} else {"privacy-fusion=false\n"});
         PROFILES.with(|profiles| {
             use std::fmt::Write;
             for (id, profile) in profiles.borrow().iter() {
@@ -530,6 +535,7 @@ fn render_profile(monitor: &MonitorRect) -> (f32, bool) {
 
 unsafe fn repaint_displays(active_only: bool, ambient_only: bool) {
     let now = std::time::Instant::now();
+    advance_fusion(now);
     let guide_active = RADIUS_GUIDE.with(|v| v.get().is_some());
     let wants_entry = guide_active && DISPLAY_RADIUS.with(Cell::get) >= SIGNAL_ENTRY_RADIUS;
     retarget_signal_entry(now, wants_entry);
@@ -1053,6 +1059,7 @@ unsafe fn update_signals(hwnd: HWND) {
             0
         });
     let old = AMBIENT.with(|v| v.replace(next));
+    if (old ^ next) & 3 != 0 { FUSION_LAST.with(|v| v.set(Some(std::time::Instant::now()))); }
     retarget_privacy(hwnd, next);
     if old == next {
         return;
@@ -1171,7 +1178,9 @@ unsafe fn ambient_tick(hwnd: HWND) {
                 .map(|v| v.elapsed().as_secs_f32() < 1.2)
                 .unwrap_or(false));
     if AMBIENT_ANIM.with(Cell::get).is_none() {
-        if flags & 1 == 0 && flags & 4 == 0 && !event_pulsing {
+        if fusion_running() && fusion_eligible() && !FUSION_REDUCED.with(Cell::get) {
+            SetTimer(hwnd, AMBIENT_TIMER, 16, None);
+        } else if flags & 1 == 0 && flags & 4 == 0 && !event_pulsing {
             KillTimer(hwnd, AMBIENT_TIMER);
         } else {
             SetTimer(hwnd, AMBIENT_TIMER, 50, None);
@@ -1192,6 +1201,7 @@ unsafe fn toggle_overlay() {
     save_settings();
 }
 unsafe fn restore_default() {
+    if FUSION_ENABLED.with(Cell::get) { toggle_privacy_fusion(SETTINGS.with(Cell::get)); }
     ENABLED.with(|v| v.set(true));
     AMBIENT_ENABLED.with(|v| v.set(true));
     RADIUS.with(|v| v.set(CORNER_RADIUS));
@@ -1242,6 +1252,8 @@ unsafe fn tray_menu(hwnd: HWND) {
     }
     AppendMenuW(menu, MF_STRING, 214, wide("Clear ambient tests").as_ptr());
     AppendMenuW(menu, MF_STRING, 215, wide("Preview Secure Arrival").as_ptr());
+    AppendMenuW(menu, MF_STRING | if FUSION_ENABLED.with(Cell::get) { MF_CHECKED } else {0},
+        216, wide("Privacy Fusion").as_ptr());
     AppendMenuW(menu, MF_SEPARATOR, 0, ptr::null());
     AppendMenuW(menu, MF_STRING, 102, wide("Exit Arco").as_ptr());
     let mut point: POINT = mem::zeroed();
@@ -1888,8 +1900,8 @@ unsafe fn retarget_privacy(hwnd: HWND, flags: u8) {
     });
     if privacy_animating() { PRIVACY_DIRTY.with(|v| v.set(true)); start_motion_clock(hwnd); }
 }
-fn paint_privacy_signal(pixels: &mut [u8], monitor: &MonitorRect) {
-    if monitor.width < 100 || monitor.height < 100 { return; }
+fn paint_privacy_signal(pixels: &mut [u8], monitor: &MonitorRect, gain: f32) {
+    if monitor.width < 100 || monitor.height < 100 || gain <= 0.0 { return; }
     let now = std::time::Instant::now();
     let states = PRIVACY_MOTION.with(Cell::get);
     for i in 0..2 {
@@ -1902,7 +1914,294 @@ fn paint_privacy_signal(pixels: &mut [u8], monitor: &MonitorRect) {
         let elapsed = states[i].map(|(start,_,_)| now.saturating_duration_since(start).as_secs_f32()).unwrap_or(0.0);
         let duration = states[i].map(|(_,from,to)| if to > from {0.55} else {0.35}).unwrap_or(0.55);
         let pulse = (1.0-elapsed/duration).clamp(0.0,1.0);
-        paint_signal_geometry(pixels,monitor,radius,entry,entry,entry.sqrt(),entry,(elapsed/SIGNAL_PULSE_SECONDS).fract(),pulse,inks);
+        paint_signal_geometry(pixels,monitor,radius,entry,entry,entry.sqrt(),entry*gain,(elapsed/SIGNAL_PULSE_SECONDS).fract(),pulse,inks);
+    }
+}
+
+// Optional Privacy Fusion. All geometry is measured in physical pixels, on the
+// same 10 px inset track as the existing Radius Guide.
+const FUSION_PITCH: f32 = 10.0;
+const FUSION_SEGMENTS: usize = 12;
+const FUSION_PERIOD: f32 = 2.6;
+const FUSION_INSET: f32 = 10.0;
+const FUSION_AMBER: [f32;3] = [66.0,173.0,255.0]; // premultiplied BGRA order
+const FUSION_GREEN: [f32;3] = [138.0,217.0,66.0];
+
+#[derive(Clone, Copy)]
+struct FusionSpring { x: f32, v: f32 }
+impl FusionSpring {
+    const fn new(x: f32) -> Self { Self { x, v: 0.0 } }
+    fn step(&mut self, target: f32, dt: f32, stiffness: f32, damping: f32) {
+        self.v += (stiffness*(target-self.x)-damping*self.v)*dt;
+        self.x += self.v*dt;
+        if (target-self.x).abs() < 0.0005 && self.v.abs() < 0.002 {
+            self.x = target; self.v = 0.0;
+        }
+    }
+}
+#[derive(Clone, Copy)]
+struct FusionMotion {
+    gather: FusionSpring, spread: FusionSpring, anchor: FusionSpring,
+    color: FusionSpring, visible: FusionSpring, phase: f32, joined: bool,
+}
+impl FusionMotion {
+    const fn new() -> Self {
+        Self { gather: FusionSpring::new(0.0), spread: FusionSpring::new(0.0),
+            anchor: FusionSpring::new(0.0), color: FusionSpring::new(0.0),
+            visible: FusionSpring::new(0.0), phase: 0.0, joined: false }
+    }
+    fn step(&mut self, flags: u8, enabled: bool, reduced: bool, dt: f32) {
+        let both = enabled && flags & 3 == 3;
+        let survivor = match flags & 3 { 1 => -1.0, 2 => 1.0, _ => 0.0 };
+        if reduced {
+            *self = Self::new();
+            if both {
+                self.gather.x=1.0; self.spread.x=1.0; self.visible.x=1.0; self.joined=true;
+            }
+            return;
+        }
+        if !both { self.joined = false; }
+        let mut remaining = dt.clamp(0.0, 0.12);
+        while remaining > 0.00001 {
+            let h = remaining.min(1.0/240.0);
+            remaining -= h;
+            let returning = !both && self.spread.x > 0.018;
+            self.gather.step(if both || returning {1.0} else {0.0},h,132.0,21.0);
+            if both && self.gather.x >= 0.965 { self.joined = true; }
+            self.spread.step(if both && self.joined {1.0} else {0.0},h,112.0,20.0);
+            // On withdrawal the entire ribbon contracts into the surviving
+            // sensor's corner. If the option is turned off with both sensors
+            // active, split back to both original positions instead.
+            let anchor = if !both && (returning || self.gather.x > 0.01) { survivor } else {0.0};
+            self.anchor.step(anchor,h,105.0,20.0);
+            self.color.step(if both {0.0} else {survivor},h,105.0,20.0);
+            self.visible.step(if flags & 3 != 0 {1.0} else {0.0},h,130.0,22.0);
+        }
+        if both && self.joined { self.phase = (self.phase + dt) % FUSION_PERIOD; }
+        else { self.phase = 0.0; }
+    }
+    fn original_gain(self) -> f32 { 1.0 - smooth_glow(self.gather.x / 0.22) }
+    fn running(self, flags: u8, enabled: bool) -> bool {
+        (enabled && flags & 3 == 3) || self.gather.x > 0.001 || self.spread.x > 0.001
+            || self.gather.v.abs() > 0.002 || self.spread.v.abs() > 0.002
+    }
+}
+thread_local! {
+    static FUSION_ENABLED: Cell<bool> = const { Cell::new(false) };
+    static FUSION_REDUCED: Cell<bool> = const { Cell::new(false) };
+    static FUSION_MOTION: Cell<FusionMotion> = const { Cell::new(FusionMotion::new()) };
+    static FUSION_LAST: Cell<Option<std::time::Instant>> = const { Cell::new(None) };
+}
+unsafe fn read_fusion_motion_preference() {
+    let mut animate = 1i32;
+    if arco_theme_spi(0x1042,0,&mut animate as *mut _ as *mut c_void,0) != 0 {
+        FUSION_REDUCED.with(|v| v.set(animate == 0));
+    }
+}
+fn advance_fusion(now: std::time::Instant) {
+    let dt = FUSION_LAST.with(|v| v.replace(Some(now))).map(|t|
+        now.saturating_duration_since(t).as_secs_f32()).unwrap_or(0.016);
+    FUSION_MOTION.with(|state| {
+        let mut motion = state.get();
+        motion.step(AMBIENT.with(Cell::get), FUSION_ENABLED.with(Cell::get),
+            FUSION_REDUCED.with(Cell::get), dt);
+        state.set(motion);
+    });
+}
+fn fusion_running() -> bool {
+    FUSION_MOTION.with(Cell::get).running(AMBIENT.with(Cell::get),FUSION_ENABLED.with(Cell::get))
+}
+fn fusion_eligible() -> bool {
+    OVERLAYS.with(|overlays| overlays.borrow().iter().any(|(_,m)| {
+        let (r,ambient) = render_profile(m);
+        ambient && r >= AMBIENT_MIN_RADIUS && m.width >= 100 && m.height >= 100
+    }))
+}
+unsafe fn toggle_privacy_fusion(hwnd: HWND) {
+    FUSION_ENABLED.with(|v| v.set(!v.get()));
+    FUSION_LAST.with(|v| v.set(Some(std::time::Instant::now())));
+    // Reuse the existing ambient scheduler; no new always-running thread.
+    if fusion_running() && fusion_eligible() { SetTimer(hwnd,AMBIENT_TIMER,16,None); }
+    repaint_displays(false,true);
+    save_settings();
+    refresh_ui();
+}
+#[derive(Clone, Copy)]
+struct FusionTrack { w: f32, radius: f32, arc: f32, leg: f32, total: f32 }
+impl FusionTrack {
+    fn new(w: i32, h: i32, radius: f32) -> Self {
+        let radius = radius.min(w as f32/2.0).min(h as f32/2.0).max(FUSION_INSET+1.0);
+        let arc = (radius-FUSION_INSET)*std::f32::consts::FRAC_PI_2;
+        let leg = 20.0f32.min((h as f32/2.0-radius-4.0).max(0.0));
+        Self { w:w as f32, radius, arc, leg, total:2.0*(arc+leg)+w as f32-2.0*radius }
+    }
+    fn apex(self) -> f32 { self.leg+self.arc*0.5 }
+    fn point(self, s: f32) -> (f32,f32) {
+        let s = s.clamp(0.0,self.total);
+        let flip = s > self.total/2.0;
+        let u = if flip {self.total-s} else {s};
+        let (x,y) = if u < self.leg {
+            (FUSION_INSET,self.radius+self.leg-u)
+        } else if u < self.leg+self.arc {
+            let r=self.radius-FUSION_INSET;
+            let a=(u-self.leg)/r;
+            (self.radius-r*a.cos(),self.radius-r*a.sin())
+        } else { (self.radius+u-self.leg-self.arc,FUSION_INSET) };
+        (if flip {self.w-x} else {x},y)
+    }
+    // Closest point on the inset arc, measured in the same arc-length space.
+    fn project(self,x:f32,y:f32)->(f32,f32) {
+        let flip=x>self.w/2.0;
+        let u=if flip {self.w-x} else {x};
+        let (s,dist)=if u>=self.radius {
+            (self.leg+self.arc+u-self.radius,(y-FUSION_INSET).abs())
+        } else if y>=self.radius {
+            let yy=y.min(self.radius+self.leg);
+            (self.radius+self.leg-yy,(u-FUSION_INSET).hypot(y-yy))
+        } else {
+            let dx=self.radius-u; let dy=self.radius-y;
+            let r=self.radius-FUSION_INSET;
+            (self.leg+dy.atan2(dx)*r,(dx.hypot(dy)-r).abs())
+        };
+        (if flip {self.total-s} else {s},dist)
+    }
+}
+fn fusion_mix(a:[f32;3],b:[f32;3],t:f32)->[f32;3] {
+    let t=t.clamp(0.0,1.0);
+    std::array::from_fn(|i| a[i]+(b[i]-a[i])*t)
+}
+fn fusion_ink(track: FusionTrack, s:f32, bias:f32)->[f32;3] {
+    fusion_mix(FUSION_AMBER,FUSION_GREEN,(s/track.total)*(1.0-bias.abs())+(bias+1.0)*0.5*bias.abs())
+}
+fn fusion_wave(phase:f32, position:f32, reduced:bool)->f32 {
+    if reduced { return 0.0; }
+    let front = (phase/FUSION_PERIOD)*1.45-0.15;
+    (-((position-front)/0.145).powi(2)).exp()
+}
+fn fusion_blend(pixels:&mut [u8],w:i32,x:i32,y:i32,color:[f32;3],alpha:f32) {
+    let a=alpha.clamp(0.0,1.0);
+    if a<=0.0 {return;}
+    let index=(y as usize*w as usize+x as usize)*4;
+    for c in 0..3 { pixels[index+c]=(color[c]*a+pixels[index+c] as f32*(1.0-a)).round() as u8; }
+    pixels[index+3]=(255.0*a+pixels[index+3] as f32*(1.0-a)).round() as u8;
+}
+// Draw a single rounded capsule on the real track. Using closest-point
+// projection keeps the core and every segment perfectly aligned at the bends.
+fn paint_fusion_capsule(pixels:&mut [u8],monitor:&MonitorRect,track:FusionTrack,
+    start:f32,end:f32,half:f32,opacity:f32,phase:f32,bias:f32,reduced:bool,pulsing:bool,forced_ink:Option<[f32;3]>) {
+    if half<0.05 || opacity<0.002 {return;}
+    let start=start.clamp(0.0,track.total); let end=end.clamp(start,track.total);
+    let p0=track.point(start); let p1=track.point(end);
+    let bound=half+1.5;
+    let x0=((p0.0-bound).floor() as i32).max(0);
+    let x1=((p1.0+bound).ceil() as i32).min(monitor.width-1);
+    for x in x0..=x1 {
+        // Only visit the narrow edge strips, not the desktop interior.
+        let top=if x as f32 >= track.radius && x as f32 <= track.w-track.radius {
+            (FUSION_INSET-bound).floor() as i32
+        } else { 0 };
+        let bottom=if x as f32 >= track.radius && x as f32 <= track.w-track.radius {
+            (FUSION_INSET+bound).ceil() as i32
+        } else { (p0.1.max(p1.1).max(track.radius)+bound).ceil() as i32 };
+        for y in top.max(0)..=bottom.min(monitor.height-1) {
+            let px=x as f32+0.5; let py=y as f32+0.5;
+            let (s,dist)=track.project(px,py);
+            let dist=if s<start {(px-p0.0).hypot(py-p0.1)}
+                else if s>end {(px-p1.0).hypot(py-p1.1)} else {dist};
+            let wave=if pulsing {fusion_wave(phase,((s/track.total)-0.5).abs()*2.0,reduced)} else {0.0};
+            let alpha=opacity*(0.78+0.22*wave)*(half+0.5-dist).clamp(0.0,1.0);
+            fusion_blend(pixels,monitor.width,x,y,forced_ink.unwrap_or_else(|| fusion_ink(track,s,bias)),alpha);
+        }
+    }
+}
+fn paint_fusion(pixels:&mut [u8],monitor:&MonitorRect,radius:f32,motion:FusionMotion) {
+    if monitor.width<100 || monitor.height<100 { return; }
+    let g=motion.gather.x.clamp(0.0,1.0);
+    let spread=motion.spread.x.clamp(0.0,1.0);
+    let visible=motion.visible.x.clamp(0.0,1.0);
+    let f=smooth_glow(g/0.22);
+    if f<0.002 || visible<0.002 {return;}
+    let track=FusionTrack::new(monitor.width,monitor.height,radius);
+    let center=track.total*0.5;
+    let apex=track.apex();
+    let desired=center+motion.anchor.x.clamp(-1.0,1.0)*(center-apex);
+    // Keep the complete shrinking ribbon on the track, even during a reversal.
+    let target=desired.clamp(center*spread,track.total-center*spread);
+    let ribbon=smooth_glow(spread/0.08);
+    let reduced=FUSION_REDUCED.with(Cell::get);
+    // The two colored capsules physically travel from their original corners.
+    // Preserve the original sensor animation when the preference is off.
+    for (i, origin, ink) in [(0,apex,FUSION_AMBER),(1,track.total-apex,FUSION_GREEN)] {
+        let p=privacy_progress(PRIVACY_MOTION.with(Cell::get)[i],std::time::Instant::now());
+        let s=origin+(target-origin)*g;
+        let stretch=(motion.gather.v.abs()*1.3).min(5.0);
+        paint_fusion_capsule(pixels,monitor,track,s-stretch,s+stretch,2.5,
+            f*(1.0-ribbon)*p,motion.phase,0.0,reduced,false,Some(ink));
+    }
+    if ribbon<0.002 { return; }
+    // Reserve a physical 10 px pitch along each corner, with a sustained
+    // center core. On compact displays, reduce pitch uniformly to fit.
+    let pitch=FUSION_PITCH.min(track.total*0.30/(FUSION_SEGMENTS as f32+0.5));
+    let taper=pitch*(FUSION_SEGMENTS as f32+0.5);
+    let core=center-taper;
+    let core_wave=fusion_wave(motion.phase,0.0,reduced);
+    let core_half=1.65+0.38*core_wave;
+    let opacity=f*ribbon*visible;
+    paint_fusion_capsule(pixels,monitor,track,target-core*spread,target+core*spread,
+        core_half,opacity,motion.phase,motion.color.x,reduced,true,None);
+    let segment_visibility=smooth_glow((spread-0.12)/0.24);
+    for side in [-1.0f32,1.0] {
+        for j in 0..FUSION_SEGMENTS {
+            let u=j as f32/(FUSION_SEGMENTS-1) as f32;
+            let distance=core+pitch*(j as f32+1.0);
+            let pos=target+side*distance*spread;
+            if pos<0.0 || pos>track.total {continue;}
+            let wave=fusion_wave(motion.phase,distance/center,reduced);
+            // Decrease capsule length to zero: the last segment is a true circle.
+            let half_length=pitch*0.22*(1.0-u).powf(1.7)*spread;
+            let half=(1.75-0.90*u.powf(1.25))*(1.0+0.40*wave)*(0.65+0.35*spread);
+            let alpha=opacity*segment_visibility*(0.50+0.28*(1.0-u)+0.22*wave);
+            paint_fusion_capsule(pixels,monitor,track,pos-half_length,pos+half_length,
+                half,alpha,motion.phase,motion.color.x,reduced,false,None);
+        }
+    }
+}
+#[cfg(test)]
+mod privacy_fusion_tests {
+    use super::*;
+    #[test]
+    fn arc_length_track_is_symmetric_and_round_trips() {
+        let t=FusionTrack::new(1920,1080,32.0);
+        for i in 0..=100 {
+            let s=t.total*i as f32/100.0;
+            let (x,y)=t.point(s);
+            let (rx,ry)=t.point(t.total-s);
+            assert!((x+rx-t.w).abs()<0.01 && (y-ry).abs()<0.01);
+            let (p,d)=t.project(x,y);
+            assert!((p-s).abs()<0.01 && d<0.01);
+        }
+    }
+    #[test]
+    fn fusion_returns_to_either_sensor_and_preserves_disabled_state() {
+        let mut m=FusionMotion::new();
+        for _ in 0..240 {m.step(3,false,false,1.0/120.0);}
+        assert_eq!(m.original_gain(),1.0);
+        for survivor in [1,2,3,0] {
+            for _ in 0..240 {m.step(3,true,false,1.0/120.0);}
+            assert!(m.spread.x>0.99 && m.original_gain()<0.01);
+            for _ in 0..360 {m.step(survivor,false,false,1.0/120.0);}
+            assert!(!m.running(survivor,false));
+            assert!(m.original_gain()>0.99);
+        }
+    }
+    #[test]
+    fn reduced_motion_is_static_and_restores_original_immediately() {
+        let mut m=FusionMotion::new();
+        m.step(3,true,true,0.016);
+        assert_eq!(m.spread.x,1.0);
+        m.step(2,true,true,0.016);
+        assert_eq!(m.original_gain(),1.0);
+        assert!(!m.running(2,true));
     }
 }
 
@@ -1978,14 +2277,19 @@ unsafe fn paint_overlay(
             }
         }
     }
+    let fusion = FUSION_MOTION.with(Cell::get);
+    let privacy_gain = if monitor.width >= 100 && monitor.height >= 100 {fusion.original_gain()} else {1.0};
     if ambient && radius >= AMBIENT_MIN_RADIUS {
+        let mut levels = signal_levels();
+        levels[0] *= privacy_gain;
+        levels[1] *= privacy_gain;
         paint_corner_aura(pixels, monitor.width, monitor.height, radius);
         paint_ambient(
             pixels,
             monitor.width,
             monitor.height,
             radius,
-            signal_levels(),
+            levels,
         );
     }
     if is_active_display(monitor) {
@@ -1997,7 +2301,10 @@ unsafe fn paint_overlay(
     if is_active_display(monitor) {
         paint_radius_guide(pixels, monitor, radius);
     }
-    if ambient && radius >= AMBIENT_MIN_RADIUS { paint_privacy_signal(pixels, monitor); }
+    if ambient && radius >= AMBIENT_MIN_RADIUS {
+        paint_privacy_signal(pixels, monitor, privacy_gain);
+        paint_fusion(pixels,monitor,radius,fusion);
+    }
 
     let destination = POINT {
         x: monitor.left,
@@ -2447,6 +2754,7 @@ struct RevealTargetKey {
     pressed: i32,
     drag: bool,
     ambient: bool,
+    fusion: bool,
     tray: bool,
     caption: String,
 }
@@ -2458,7 +2766,7 @@ impl RevealTargetKey {
             guide: (guide_opacity().clamp(0.,1.)*255.).round() as u8,
             enabled: ENABLED.with(Cell::get), hover: HOVER.with(Cell::get),
             pressed: PRESSED.with(Cell::get), drag: DRAG.with(Cell::get),
-            ambient: AMBIENT_ENABLED.with(Cell::get), tray: TRAY.with(Cell::get),
+            ambient: AMBIENT_ENABLED.with(Cell::get), fusion: FUSION_ENABLED.with(Cell::get), tray: TRAY.with(Cell::get),
             caption: display_caption(),
         }
     }
@@ -2973,7 +3281,7 @@ mod design {
     pub const S24:i32=24;
     pub const S32:i32=32;
     pub const SETTINGS_WIDTH:i32=900;
-    pub const SETTINGS_HEIGHT:i32=490;
+    pub const SETTINGS_HEIGHT:i32=566;
     pub const MARGIN:i32=S24;
     pub const COLUMN_GAP:i32=S24;
     pub const CARD_GAP:i32=S12;
@@ -2991,6 +3299,8 @@ mod design {
     pub const RADIUS_DESCRIPTION:&str="Adjust the corner curvature";
     pub const AMBIENT_LABEL:&str="Ambient Awareness";
     pub const AMBIENT_DESCRIPTION:&str="Show device and connection activity";
+    pub const FUSION_LABEL:&str="Privacy Fusion";
+    pub const FUSION_DESCRIPTION:&str="Combine both active privacy signals";
     pub const PREVIEW_LABEL:&str="Live display preview";
     pub const RESET_LABEL:&str="Restore default";
     pub const GUIDE_LABELS:[&str;4]=["Microphone","Camera","Battery / power","Connectivity"];
@@ -3007,9 +3317,10 @@ mod design {
     pub const POWER_CARD:DipRect=DipRect::new(CONTROL_X,TOP,CONTROL_WIDTH,72);
     pub const RADIUS_CARD:DipRect=DipRect::new(CONTROL_X,POWER_CARD.bottom()+CARD_GAP,CONTROL_WIDTH,140);
     pub const AMBIENT_CARD:DipRect=DipRect::new(CONTROL_X,RADIUS_CARD.bottom()+CARD_GAP,CONTROL_WIDTH,64);
-    pub const RESET_CARD:DipRect=DipRect::new(CONTROL_X,AMBIENT_CARD.bottom()+CARD_GAP,CONTROL_WIDTH,52);
+    pub const FUSION_CARD:DipRect=DipRect::new(CONTROL_X,AMBIENT_CARD.bottom()+CARD_GAP,CONTROL_WIDTH,64);
+    pub const RESET_CARD:DipRect=DipRect::new(CONTROL_X,FUSION_CARD.bottom()+CARD_GAP,CONTROL_WIDTH,52);
     pub const DISPLAY_CARD:DipRect=DipRect::new(MARGIN,TOP,PREVIEW_WIDTH,RESET_CARD.bottom()-TOP);
-    pub const CARDS:[DipRect;5]=[DISPLAY_CARD,POWER_CARD,RADIUS_CARD,AMBIENT_CARD,RESET_CARD];
+    pub const CARDS:[DipRect;6]=[DISPLAY_CARD,POWER_CARD,RADIUS_CARD,AMBIENT_CARD,FUSION_CARD,RESET_CARD];
     pub const SELECTOR:DipRect=DipRect::new(DISPLAY_CARD.x+CARD_PADDING,TOP+S12,
         DISPLAY_CARD.w-2*CARD_PADDING,S32);
     pub const PANEL_X:i32=CONTROL_X+CARD_PADDING;
@@ -3101,6 +3412,7 @@ fn hit(x: i32, y: i32) -> i32 {
     if POWER_CARD.contains(x,y) { 3 }
     else if SELECTOR.contains(x,y) { 13 }
     else if AMBIENT_CARD.contains(x,y) { 12 }
+    else if FUSION_CARD.contains(x,y) { 14 }
     else if RESET_HIT.contains(x,y) { 4 }
     else if SLIDER_HIT.contains(x,y) { 6 }
     else { 0 }
@@ -3110,6 +3422,7 @@ unsafe fn activate(id: i32) {
         13 => { display_menu(SETTINGS.with(Cell::get)); private_activity(None); },
         3 => toggle_overlay(),
         4 => restore_default(),
+        14 => toggle_privacy_fusion(SETTINGS.with(Cell::get)),
         12 => {
             AMBIENT_ENABLED.with(|v| v.set(!v.get()));
             if AMBIENT_ENABLED.with(Cell::get) {
@@ -3240,6 +3553,8 @@ unsafe extern "system" fn settings_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LP
             0
         }
         WM_SETTINGCHANGE | WM_THEMECHANGED | WM_SYSCOLORCHANGE | 0x031E => {
+            read_fusion_motion_preference();
+            repaint_displays(false,true);
             update_fluent_theme(hwnd);
             DefWindowProcW(hwnd, msg, wp, lp)
         }
@@ -3402,6 +3717,10 @@ unsafe extern "system" fn settings_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LP
                 WM_RBUTTONUP => tray_menu(hwnd),
                 _ => {}
             }
+            0
+        }
+        WM_COMMAND if wp & 0xffff == 216 => {
+            toggle_privacy_fusion(hwnd);
             0
         }
         WM_COMMAND if wp & 0xffff == 215 => {
@@ -3782,7 +4101,9 @@ unsafe fn paint_preview_legacy(hwnd: HWND) {
     words(dc,SLIDER_END,TRACK_Y+19,"35 px",CAPTION_SIZE as i32,400,rgb_to_colorref(theme.secondary));
     SetTextAlign(dc, align);
     words(dc,PANEL_X,AMBIENT_CARD.y+S12,"Ambient Awareness",HEADING_SIZE as i32,500,rgb_to_colorref(theme.text));
-    for (b,active) in [(POWER_CARD,enabled),(AMBIENT_CARD,AMBIENT_ENABLED.with(Cell::get))] {
+    words(dc,PANEL_X,FUSION_CARD.y+S12,FUSION_LABEL,HEADING_SIZE as i32,500,rgb_to_colorref(theme.text));
+    words(dc,PANEL_X,FUSION_CARD.y+S12+S24,FUSION_DESCRIPTION,BODY_SIZE as i32,400,rgb_to_colorref(theme.secondary));
+    for (b,active) in [(POWER_CARD,enabled),(AMBIENT_CARD,AMBIENT_ENABLED.with(Cell::get)),(FUSION_CARD,FUSION_ENABLED.with(Cell::get))] {
         let sw=switch_box(b);
         let knob=switch_knob(sw,active);
         shape(dc,sw.x,sw.y,sw.w,sw.h,SWITCH_H,rgb_to_colorref(if active {theme.accent} else {theme.track}));
@@ -4292,7 +4613,7 @@ mod polish {
             }
             dim_v(g,f,detail,DISPLAY_CARD.y as f32,DISPLAY_CARD.bottom() as f32,
                 DISPLAY_CARD.x as f32,-15.,&DISPLAY_CARD.h.to_string());
-            for b in [POWER_CARD,RADIUS_CARD,AMBIENT_CARD,RESET_CARD] {
+            for b in [POWER_CARD,RADIUS_CARD,AMBIENT_CARD,FUSION_CARD,RESET_CARD] {
                 dim_v(g,f,detail,b.y as f32,b.bottom() as f32,b.right() as f32,4.,&b.h.to_string());
             }
             outline_box(g,ink,SELECTOR,CONTROL_RADIUS);
@@ -4388,7 +4709,9 @@ mod polish {
             drawing_label(g,f,left,track+33.,&format!("TRACK {} / THUMB DIA {},{},{:.0}",TRACK_H,THUMB_DIA,THUMB_INNER,inner_dia),9.,DRAWING_INK);
             drawing_label(g,f,left,(AMBIENT_CARD.y+S12) as f32,AMBIENT_LABEL,HEADING_SIZE,DRAWING_INK);
             drawing_label(g,f,left,(AMBIENT_CARD.y+S12+S24) as f32,AMBIENT_DESCRIPTION,BODY_SIZE,DRAWING_INK);
-            for (id,b,active) in [(3,POWER_CARD,ENABLED.with(Cell::get)),(12,AMBIENT_CARD,AMBIENT_ENABLED.with(Cell::get))] {
+            drawing_label(g,f,left,(FUSION_CARD.y+S12) as f32,FUSION_LABEL,HEADING_SIZE,DRAWING_INK);
+            drawing_label(g,f,left,(FUSION_CARD.y+S12+S24) as f32,FUSION_DESCRIPTION,BODY_SIZE,DRAWING_INK);
+            for (id,b,active) in [(3,POWER_CARD,ENABLED.with(Cell::get)),(12,AMBIENT_CARD,AMBIENT_ENABLED.with(Cell::get)),(14,FUSION_CARD,FUSION_ENABLED.with(Cell::get))] {
                 let sw=switch_box(b);
                 outline_box(g,ink,sw,SWITCH_H/2);
                 if !active { outline_box(g,detail,sw.inset(STROKE),SWITCH_H/2-STROKE); }
@@ -4534,7 +4857,9 @@ mod polish {
             text(g, f, right - 34., 263., "35 px", 12., t.secondary);
             component_heading(g,f,AMBIENT_CARD,AMBIENT_LABEL,t);
             component_body(g,f,AMBIENT_CARD,AMBIENT_DESCRIPTION,t);
-            for (id,b,active) in [(3,POWER_CARD,en),(12,AMBIENT_CARD,AMBIENT_ENABLED.with(Cell::get))] {
+            component_heading(g,f,FUSION_CARD,FUSION_LABEL,t);
+            component_body(g,f,FUSION_CARD,FUSION_DESCRIPTION,t);
+            for (id,b,active) in [(3,POWER_CARD,en),(12,AMBIENT_CARD,AMBIENT_ENABLED.with(Cell::get)),(14,FUSION_CARD,FUSION_ENABLED.with(Cell::get))] {
                 let sw=switch_box(b);
                 rect_box(g,sw,SWITCH_H/2,if active {t.accent} else {t.track});
                 if !active { rect_box(g,sw.inset(STROKE),SWITCH_H/2-STROKE,control_fill(t,id)); }
@@ -4728,6 +5053,7 @@ fn main() {
     DISPLAY_RADIUS.with(|v| v.set(target_radius()));
     SLIDER_RADIUS.with(|v| v.set(RADIUS.with(Cell::get) as f32));
     unsafe {
+        read_fusion_motion_preference();
         let instance = GetModuleHandleW(ptr::null());
         let class_name = wide(CLASS_NAME);
 
@@ -4847,7 +5173,7 @@ mod fluent_reconstruction_tests {
         assert_eq!(SETTINGS_WIDTH-POWER_CARD.right(),MARGIN);
         assert_eq!(CONTROL_X-DISPLAY_CARD.right(),COLUMN_GAP);
         assert_eq!(DISPLAY_CARD.bottom(),RESET_CARD.bottom());
-        for pair in [POWER_CARD,RADIUS_CARD,AMBIENT_CARD,RESET_CARD].windows(2) {
+        for pair in [POWER_CARD,RADIUS_CARD,AMBIENT_CARD,FUSION_CARD,RESET_CARD].windows(2) {
             assert_eq!(pair[1].y-pair[0].bottom(),CARD_GAP);
         }
         assert_eq!(PANEL_X-CONTROL_X,CARD_PADDING);
@@ -4855,6 +5181,7 @@ mod fluent_reconstruction_tests {
         assert_eq!(hit(SELECTOR.cx(),SELECTOR.y+1),13);
         assert_eq!(hit(POWER_CARD.cx(),POWER_CARD.y+1),3);
         assert_eq!(hit(AMBIENT_CARD.cx(),AMBIENT_CARD.y+1),12);
+        assert_eq!(hit(FUSION_CARD.cx(),FUSION_CARD.y+1),14);
         assert_eq!(hit(RESET_BUTTON.cx(),RESET_BUTTON.y+1),4);
         assert_eq!(hit(SLIDER_END,TRACK_Y),6);
         assert_eq!(hit(CONTROL_X-1,TRACK_Y),0);
