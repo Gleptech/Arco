@@ -126,7 +126,7 @@ impl Loopback {
         let low=vec![0.0;format.channels];
         Some(Self{client,capture,format,low,id})
     }
-    unsafe fn read(&mut self)->Option<f32>{
+    unsafe fn read(&mut self)->Option<Option<f32>>{
         let next:unsafe extern "system" fn(*mut c_void,*mut u32)->i32=mem::transmute(self.capture.slot(5));
         let get:unsafe extern "system" fn(*mut c_void,*mut *mut u8,*mut u32,*mut u32,*mut u64,*mut u64)->i32=mem::transmute(self.capture.slot(3));
         let release:unsafe extern "system" fn(*mut c_void,u32)->i32=mem::transmute(self.capture.slot(4));
@@ -156,10 +156,10 @@ impl Loopback {
             }
             if release(self.capture.0,frames)<0{return None}
         }
-        if count==0{return Some(0.0)}
+        if count==0{return Some(None)}
         let rms=(sum/count as f64).sqrt() as f32;
         let low=(bass/count as f64).sqrt() as f32;
-        Some((rms*1.5+low*2.5).clamp(0.,1.))
+        Some(Some((rms*1.5+low*2.5).clamp(0.,1.)))
     }
 }
 #[derive(Default)]
@@ -184,6 +184,7 @@ unsafe fn run(signal:&Signal,stop:&AtomicBool){
     let mut sessions=None;let mut audio:Option<Loopback>=None;let mut enumerator=None;
     let mut last_media=Instant::now()-Duration::from_secs(4);
     let mut last_endpoint=last_media; let mut last_manager=last_media;
+    let mut last_packet=last_media;
     while !stop.load(Ordering::Relaxed){
         let now=Instant::now();
         if sessions.is_none() && now.duration_since(last_manager)>=Duration::from_secs(3){
@@ -209,9 +210,17 @@ unsafe fn run(signal:&Signal,stop:&AtomicBool){
                     audio=device.as_ref().and_then(|d|Loopback::open(d));
                 }
             }
-            let val=audio.as_mut().and_then(|a|a.read());
-            if val.is_none(){audio=None;}
-            signal.level.store(val.unwrap_or(0.0).to_bits(),Ordering::Relaxed);
+            // WASAPI may report no packet on individual polls. Hold the
+            // previous sample briefly rather than invent zero-to-peak beats.
+            match audio.as_mut().and_then(|a|a.read()) {
+                Some(Some(value))=>{
+                    last_packet=Instant::now();
+                    signal.level.store(value.to_bits(),Ordering::Relaxed);
+                }
+                Some(None) if last_packet.elapsed()<Duration::from_millis(80)=>{},
+                Some(None)=>signal.level.store(0,Ordering::Relaxed),
+                None=>{audio=None;signal.level.store(0,Ordering::Relaxed);}
+            }
         }else{
             audio=None;signal.level.store(0,Ordering::Relaxed);
             last_endpoint=now-Duration::from_secs(1);

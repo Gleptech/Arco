@@ -50,6 +50,17 @@ pub fn envelope(old: f32, sample: f32, dt: f32) -> f32 {
 // outside the display. Path distance is measured from the top center.
 pub fn raster(pixels: &mut [u8], w: usize, h: usize, radius: f32, thickness: f32,
               progress: f32, phase: f32, intensity: f32, pulse: f32) {
+    let phase = phase.rem_euclid(1.0);
+    let gain = 1.0 - intensity.clamp(0.0,1.0)*0.55*(1.0-pulse.clamp(0.0,1.0));
+    raster_edge(pixels,w,h,radius,thickness,progress,|distance|{
+        (rainbow((distance*0.5+0.5-phase).rem_euclid(1.0)),gain)
+    });
+}
+
+// Both styles use the exact same inset, rounded geometry and transport clip.
+// Signed normalized distance runs from -1 at the left corner to +1 at right.
+fn raster_edge(pixels:&mut [u8],w:usize,h:usize,radius:f32,thickness:f32,progress:f32,
+               ink:impl Fn(f32)->([f32;3],f32)) {
     pixels.fill(0);
     if w == 0 || h == 0 || thickness <= 0.001 || progress <= 0.00001 { return; }
     let half = (thickness/2.0).min(w as f32/2.0);
@@ -59,8 +70,6 @@ pub fn raster(pixels: &mut [u8], w: usize, h: usize, radius: f32, thickness: f32
     let straight = (mid-outer.max(half)).max(0.0);
     let length = straight + r*std::f32::consts::FRAC_PI_2;
     let reach = length*progress.clamp(0.0,1.0);
-    let phase = phase.rem_euclid(1.0);
-    let gain = 1.0 - intensity.clamp(0.0,1.0)*0.55*(1.0-pulse.clamp(0.0,1.0));
     for y in 0..h {
         let yy = y as f32+0.5;
         // Below the horizontal stroke only the corners can contain colour.
@@ -78,11 +87,11 @@ pub fn raster(pixels: &mut [u8], w: usize, h: usize, radius: f32, thickness: f32
                 let (cx,cy) = if s <= straight || r == 0.0 { (s,half) }
                     else { let angle=(s-straight)/r; (straight+r*angle.sin(),outer-r*angle.cos()) };
                 let dist=(u-cx).hypot(yy-cy);
-                let alpha = (half+0.5-dist).clamp(0.0,1.0) * gain * (progress*20.0).min(1.0);
-                if alpha <= 0.0 { continue; }
-                // One complete spectrum per monitor; phase travels left to right.
-                let hue = ((if xx<mid {-s} else {s})/(2.0*length.max(1.0))+0.5-phase).rem_euclid(1.0);
-                let color = rainbow(hue);
+                let coverage = (half+0.5-dist).clamp(0.0,1.0) * (progress*20.0).min(1.0);
+                if coverage <= 0.0 { continue; }
+                let (color,gain)=ink((if xx<mid {-s} else {s})/length.max(1.0));
+                let alpha=coverage*gain.clamp(0.0,1.0);
+                if alpha<=0.0 {continue;}
                 let i=(y*w+x)*4;
                 for c in 0..3 { pixels[i+c]=(color[c]*alpha).round() as u8; }
                 pixels[i+3]=(255.0*alpha).round() as u8;
@@ -99,6 +108,98 @@ pub fn rainbow(hue: f32) -> [f32;3] {
     let i=(p.floor() as usize).min(5);
     let f=p-i as f32;
     std::array::from_fn(|c| STOPS[i][c]+(STOPS[i+1][c]-STOPS[i][c])*f)
+}
+
+// Silence never produces a synthetic beat. The detector follows actual
+// loopback energy using an adaptive fast/slow envelope and a refractory gate.
+#[derive(Clone, Copy)]
+struct Echo { age:f32, amplitude:f32 }
+#[derive(Default)]
+pub struct PolarEcho {
+    waves:Vec<Echo>,
+    fast:f32,
+    slow:f32,
+    since_onset:f32,
+    armed:bool,
+    signal_seen:bool,
+}
+pub const ECHO_SAMPLES:usize=513;
+pub type EchoInk=[([f32;3],f32);ECHO_SAMPLES];
+
+impl PolarEcho {
+    pub fn clear(&mut self) {*self=Self::default();}
+    pub fn step(&mut self,sample:f32,dt:f32,playing:bool,sensitivity:f32){
+        let dt=dt.clamp(0.0,0.1);
+        for wave in &mut self.waves {wave.age+=dt;}
+        self.waves.retain(|wave|wave.age<2.2);
+        self.since_onset=(self.since_onset+dt).min(10.0);
+        let sample=if playing && sample.is_finite(){sample.clamp(0.0,1.0)}else{0.0};
+        let prev=self.fast;
+        self.fast+=(sample-self.fast)*(1.0-(-dt/0.022).exp());
+        self.slow+=(sample-self.slow)*(1.0-(-dt/0.32).exp());
+        let sensitivity=sensitivity.clamp(0.,1.);
+        let threshold=(0.10-0.075*sensitivity).max(self.slow*(0.42-0.20*sensitivity));
+        let novelty=self.fast-self.slow;
+        if novelty<threshold*0.45 || self.fast<0.009 {self.armed=true;}
+        let first=!self.signal_seen && self.fast>threshold;
+        let rising=self.fast-prev>0.001;
+        if playing && sensitivity>0.0 && sample>0.009 && self.fast>0.018 &&
+            (first || (self.armed && rising && novelty>threshold && self.since_onset>=0.13)) {
+            // A stronger onset moves faster and has a brighter core.
+            let amplitude=(self.fast*1.7+novelty.max(0.0)*2.2).clamp(0.18,1.0);
+            if self.waves.len()>=16 {self.waves.remove(0);}
+            self.waves.push(Echo{age:0.0,amplitude});
+            self.armed=false;
+            self.signal_seen=true;
+            self.since_onset=0.0;
+        }
+        if !playing {
+            // Permit a new onset when playback truly resumes, but leave
+            // existing echoes alive through the transport's 450 ms retraction.
+            self.signal_seen=false;
+            self.armed=true;
+        }
+    }
+    pub fn ink(&self,softness:f32,sensitivity:f32)->EchoInk {
+        let softness=softness.clamp(0.0,1.0);
+        let sensitivity=sensitivity.clamp(0.0,1.0);
+        // Precompute the mirrored gradient once per animation frame, not
+        // once per pixel or monitor. No colour or opacity floor in this style.
+        let mut energy=[0.0f32;ECHO_SAMPLES];
+        for wave in &self.waves {
+            for k in 0..3 {
+                let age=wave.age-k as f32*0.13;
+                if !(0.0..2.2).contains(&age){continue;}
+                let pos=age*(0.88+wave.amplitude*0.24);
+                let sigma=0.025+softness*0.075+k as f32*0.012;
+                let attack=(age/ATTACK).clamp(0.0,1.0);
+                let fade=(-age*0.85).exp()*attack*wave.amplitude*0.54f32.powi(k);
+                let lo=((pos-4.0*sigma)*(ECHO_SAMPLES-1) as f32).floor().clamp(0.,(ECHO_SAMPLES-1) as f32) as usize;
+                let hi=((pos+4.0*sigma)*(ECHO_SAMPLES-1) as f32).ceil().clamp(0.,(ECHO_SAMPLES-1) as f32) as usize;
+                for (i,e) in energy.iter_mut().enumerate().take(hi+1).skip(lo) {
+                    let d=i as f32/(ECHO_SAMPLES-1) as f32;
+                    *e+=(-0.5*((d-pos)/sigma).powi(2)).exp()*fade;
+                }
+            }
+        }
+        std::array::from_fn(|i|{
+            let e=(energy[i]*sensitivity*2.7).clamp(0.0,1.0);
+            let alpha=if e<0.004 {0.0}else{e.powf(0.85)};
+            let core=e.powf(0.75);
+            ([255.0,164.0+91.0*core,100.0+155.0*core],alpha)
+        })
+    }
+}
+pub fn raster_polar(pixels:&mut [u8],w:usize,h:usize,radius:f32,thickness:f32,
+                    progress:f32,ink:&EchoInk){
+    raster_edge(pixels,w,h,radius,thickness,progress,|d|{
+        let i=d.abs().clamp(0.0,1.0)*(ECHO_SAMPLES-1) as f32;
+        let a=i.floor() as usize;
+        let b=(a+1).min(ECHO_SAMPLES-1);
+        let f=i-a as f32;
+        (std::array::from_fn(|c|ink[a].0[c]+(ink[b].0[c]-ink[a].0[c])*f),
+         ink[a].1+(ink[b].1-ink[a].1)*f)
+    });
 }
 
 #[cfg(test)]
@@ -137,4 +238,37 @@ mod tests {
         raster(&mut buf,200,40,32.,1.,0.,0.,0.,0.);
         assert!(buf.iter().all(|&p|p==0));
     }
+    #[test] fn polar_silence_and_real_onsets() {
+        let mut e=PolarEcho::default();
+        for _ in 0..200 {e.step(0.0,0.01,true,0.9);}
+        assert!(e.waves.is_empty());
+        for _ in 0..8 {e.step(0.35,0.01,true,0.9);}
+        assert_eq!(e.waves.len(),1);
+        let ink=e.ink(0.75,0.9);
+        assert!(ink.iter().any(|v|v.1>0.5));
+        for _ in 0..200 {e.step(0.35,0.01,true,0.9);}
+        assert!(e.waves.len()<=1); // a steady tone is not a repeated synthetic beat
+        for _ in 0..250 {e.step(0.,0.01,true,0.9);}
+        assert!(e.ink(0.75,0.9).iter().all(|v|v.1==0.0));
+        for _ in 0..8 {e.step(0.55,0.01,true,0.9);}
+        assert_eq!(e.waves.len(),1);
+        assert!(e.ink(0.75,0.0).iter().all(|v|v.1==0.0));
+    }
+    #[test] fn polar_is_symmetric_with_transparent_gaps() {
+        let mut e=PolarEcho::default();
+        e.waves.push(Echo{age:0.44,amplitude:1.0});
+        let ink=e.ink(0.75,1.0);
+        let mut pixels=vec![0;400*40*4];
+        raster_polar(&mut pixels,400,40,32.0,3.0,1.0,&ink);
+        assert!(pixels.chunks_exact(4).any(|p|p[3]>200));
+        assert_eq!(pixels[3],0);
+        for y in 0..40 {for x in 0..200 {
+            let a=(y*400+x)*4;let b=(y*400+399-x)*4;
+            assert_eq!(&pixels[a..a+4],&pixels[b..b+4]);
+        }}
+        assert!(pixels.chunks_exact(4).all(|p|p[..3].iter().all(|&c|c<=p[3])));
+        let hard=e.ink(0.0,1.0);
+        assert!(ink.iter().filter(|v|v.1>0.05).count()>hard.iter().filter(|v|v.1>0.05).count());
+    }
+
 }
