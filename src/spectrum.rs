@@ -2,7 +2,7 @@
 // Arco's existing corner mask, privacy dots and arrival effects stay above it.
 use super::*;
 use super::spectrum_audio::Worker;
-use super::spectrum_math::{self, Transition, PolarEcho, EchoInk};
+use super::spectrum_math::{self, Transition, PolarEcho, EchoInk, Resonance};
 use std::sync::atomic::Ordering;
 use std::time::Instant;
 
@@ -12,13 +12,17 @@ const THICKNESS:usize=230;
 const PULSE:usize=250;
 const STYLE_RAINBOW:usize=270;
 const STYLE_POLAR:usize=271;
+const STYLE_CORNER:usize=272;
 const FALLOFF:usize=280;
+const CORNER:usize=290;
+const BAND:usize=320;
+const BAND_STRIDE:usize=32;
 #[derive(Clone,Copy,PartialEq,Eq)]
-enum Style {Rainbow,Polar}
+enum Style {Rainbow,Polar,Corner}
 
 #[derive(Clone,Copy)]
-struct Options {enabled:bool, thickness:u8, pulse:u8,style:Style,falloff:u8}
-impl Default for Options {fn default()->Self{Self{enabled:false,thickness:1,pulse:100,style:Style::Polar,falloff:75}}}
+struct Options {enabled:bool, thickness:u8, pulse:u8,style:Style,falloff:u8,emphasis:u8,bands:[u8;3]}
+impl Default for Options {fn default()->Self{Self{enabled:false,thickness:1,pulse:100,style:Style::Corner,falloff:75,emphasis:80,bands:[80,65,50]}}}
 struct Layer {
     monitor:MonitorRect, hwnd:HWND, dc:HDC, bitmap:HBITMAP, old:HGDIOBJ,
     bits:*mut u8, height:i32, transition:Transition, shown:bool,
@@ -58,9 +62,14 @@ impl Layer {
         Some(Self{monitor:monitor.clone(),hwnd,dc,bitmap,old,bits:bits.cast(),height,
             transition:Transition::default(),shown:false})
     }
-    unsafe fn frame(&mut self,corner:HWND,radius:f32,opts:Options,phase:f32,level:f32,echo:Option<&EchoInk>,target:bool,dt:f32){
+    unsafe fn frame(&mut self,corner:HWND,radius:f32,opts:Options,phase:f32,level:f32,echo:Option<&EchoInk>,resonance:Option<&Resonance>,target:bool,dt:f32){
         self.transition.step(target,dt);
         let t=self.transition;
+        let thickness=opts.thickness as f32*t.width;
+        let corner_ink=resonance.map(|r|r.ink(opts.falloff as f32/100.,opts.pulse as f32/100.,
+            opts.bands.map(|v|v as f32/100.),spectrum_math::corner_span(self.monitor.width as usize,radius,thickness),
+            opts.emphasis as f32/100.));
+        let echo=corner_ink.as_ref().or(echo);
         if t.progress<=0.00001 || t.width<=0.001 || echo.is_some_and(|ink|ink.iter().all(|v|v.1==0.0)) {
             if self.shown {ShowWindow(self.hwnd,SW_HIDE);self.shown=false;}
             return
@@ -68,7 +77,6 @@ impl Layer {
         let w=self.monitor.width as usize;
         let h=self.height as usize;
         let pixels=std::slice::from_raw_parts_mut(self.bits,w*h*4);
-        let thickness=opts.thickness as f32*t.width;
         if let Some(ink)=echo {
             spectrum_math::raster_polar(pixels,w,h,radius,thickness,t.progress,ink);
         } else {
@@ -86,9 +94,9 @@ impl Layer {
     }
 }
 struct State {opts:Options, worker:Option<Worker>, layers:Vec<Layer>, playing:bool,
-    last:Instant,phase:f32,level:f32,locked:bool,echo:PolarEcho}
+    last:Instant,phase:f32,level:f32,locked:bool,echo:PolarEcho,resonance:Resonance}
 impl Default for State {
-    fn default()->Self{Self{opts:Options::default(),worker:None,layers:Vec::new(),playing:false,last:Instant::now(),phase:0.0,level:0.0,locked:false,echo:PolarEcho::default()}}
+    fn default()->Self{Self{opts:Options::default(),worker:None,layers:Vec::new(),playing:false,last:Instant::now(),phase:0.0,level:0.0,locked:false,echo:PolarEcho::default(),resonance:Resonance::default()}}
 }
 thread_local! {static STATE:RefCell<State>=RefCell::new(State::default());}
 fn path()->Option<std::path::PathBuf>{Some(config_path()?.with_file_name("spectrum-flow.txt"))}
@@ -98,16 +106,18 @@ pub fn load(){
             let mut it=text.lines();let enabled=it.next()==Some("true");
             let thickness=it.next().and_then(|s|s.parse::<u8>().ok()).unwrap_or(1).clamp(1,10);
             let pulse=it.next().and_then(|s|s.parse::<u8>().ok()).unwrap_or(100).min(100);
-            let style=if it.next()==Some("rainbow"){Style::Rainbow}else{Style::Polar};
+            let style=match it.next(){Some("rainbow")=>Style::Rainbow,Some("polar-classic")=>Style::Polar,_=>Style::Corner};
             let falloff=it.next().and_then(|s|s.parse::<u8>().ok()).unwrap_or(75).min(100);
-            STATE.with(|s|s.borrow_mut().opts=Options{enabled,thickness,pulse,style,falloff});
+            let emphasis=it.next().and_then(|v|v.parse::<u8>().ok()).unwrap_or(80).min(100);
+            let bands=[80,65,50].map(|default|it.next().and_then(|v|v.parse::<u8>().ok()).unwrap_or(default).min(100));
+            STATE.with(|s|s.borrow_mut().opts=Options{enabled,thickness,pulse,style,falloff,emphasis,bands});
         }
     }
 }
 fn save(opts:Options){
     if let Some(p)=path(){
         if let Some(parent)=p.parent(){let _=std::fs::create_dir_all(parent);}
-        if let Err(e)=std::fs::write(p,format!("{}\n{}\n{}\n{}\n{}\n",opts.enabled,opts.thickness,opts.pulse,if opts.style==Style::Polar{"polar"}else{"rainbow"},opts.falloff)){eprintln!("Spectrum Flow settings: {e}");}
+        if let Err(e)=std::fs::write(p,format!("{}\n{}\n{}\n{}\n{}\n{}\n{}\n{}\n{}\n",opts.enabled,opts.thickness,opts.pulse,match opts.style{Style::Rainbow=>"rainbow",Style::Polar=>"polar-classic",Style::Corner=>"corner"},opts.falloff,opts.emphasis,opts.bands[0],opts.bands[1],opts.bands[2])){eprintln!("Spectrum Flow settings: {e}");}
     }
 }
 pub unsafe fn menu(menu:HMENU){
@@ -117,7 +127,7 @@ pub unsafe fn menu(menu:HMENU){
     AppendMenuW(popup,MF_STRING|if opts.enabled{MF_CHECKED}else{0},TOGGLE,wide("Enable Spectrum Flow").as_ptr());
     let style=CreatePopupMenu();
     if !style.is_null(){
-        for (id,label,value) in [(STYLE_POLAR,"Polar Echo",Style::Polar),(STYLE_RAINBOW,"Rainbow",Style::Rainbow)] {
+        for (id,label,value) in [(STYLE_CORNER,"Polar Echo - Corner Resonance",Style::Corner),(STYLE_POLAR,"Polar Echo (Classic)",Style::Polar),(STYLE_RAINBOW,"Rainbow",Style::Rainbow)] {
             AppendMenuW(style,MF_STRING|if opts.style==value{MF_CHECKED}else{0},id,wide(label).as_ptr());
         }
         AppendMenuW(popup,MF_POPUP,style as usize,wide("Visual style").as_ptr());
@@ -136,7 +146,7 @@ pub unsafe fn menu(menu:HMENU){
         }
         AppendMenuW(popup,MF_POPUP,pulse as usize,wide("Pulse intensity").as_ptr());
     }
-    if opts.style==Style::Polar {
+    if opts.style!=Style::Rainbow {
         let falloff=CreatePopupMenu();
         if !falloff.is_null(){
             for i in 0..=4 {
@@ -145,20 +155,44 @@ pub unsafe fn menu(menu:HMENU){
             AppendMenuW(popup,MF_POPUP,falloff as usize,wide("Gradient falloff").as_ptr());
         }
     }
+    if opts.style==Style::Corner {
+        let corner=CreatePopupMenu();
+        if !corner.is_null(){
+            for i in 0..=10{
+                AppendMenuW(corner,MF_STRING|if opts.emphasis as usize==i*10{MF_CHECKED}else{0},CORNER+i,wide(&format!("{}%",i*10)).as_ptr());
+            }
+            AppendMenuW(popup,MF_POPUP,corner as usize,wide("Corner emphasis").as_ptr());
+        }
+        let mix=CreatePopupMenu();
+        if !mix.is_null(){
+            for (band,label) in ["Bass","Midrange","Treble"].into_iter().enumerate(){
+                let menu=CreatePopupMenu();
+                if menu.is_null(){continue}
+                for i in 0..=20{
+                    AppendMenuW(menu,MF_STRING|if opts.bands[band] as usize==i*5{MF_CHECKED}else{0},BAND+band*BAND_STRIDE+i,wide(&format!("{}%",i*5)).as_ptr());
+                }
+                AppendMenuW(mix,MF_POPUP,menu as usize,wide(label).as_ptr());
+            }
+            AppendMenuW(popup,MF_POPUP,mix as usize,wide("Audio response").as_ptr());
+        }
+    }
     AppendMenuW(menu,MF_POPUP,popup as usize,wide("Ambient Awareness / Spectrum Flow").as_ptr());
 }
-pub fn handles(id:usize)->bool{id==TOGGLE || (THICKNESS+1..=THICKNESS+10).contains(&id) || (PULSE..=PULSE+10).contains(&id)||id==STYLE_RAINBOW||id==STYLE_POLAR||(FALLOFF..=FALLOFF+4).contains(&id)}
+pub fn handles(id:usize)->bool{id==TOGGLE || (THICKNESS+1..=THICKNESS+10).contains(&id) || (PULSE..=PULSE+10).contains(&id)||id==STYLE_RAINBOW||id==STYLE_POLAR||id==STYLE_CORNER||(FALLOFF..=FALLOFF+4).contains(&id)||(CORNER..=CORNER+10).contains(&id)||band_command(id).is_some()}
+fn band_command(id:usize)->Option<(usize,u8)>{let delta=id.checked_sub(BAND)?;let band=delta/BAND_STRIDE;let step=delta%BAND_STRIDE;(band<3 && step<=20).then_some((band,(step*5) as u8))}
 pub unsafe fn command(hwnd:HWND,id:usize){
     let opts=STATE.with(|s|{
         let mut s=s.borrow_mut();
         if id==TOGGLE{s.opts.enabled=!s.opts.enabled}
         else if (THICKNESS+1..=THICKNESS+10).contains(&id){s.opts.thickness=(id-THICKNESS) as u8}
         else if (PULSE..=PULSE+10).contains(&id){s.opts.pulse=((id-PULSE)*10) as u8}
-        else if id==STYLE_RAINBOW||id==STYLE_POLAR{
-            let style=if id==STYLE_POLAR{Style::Polar}else{Style::Rainbow};
-            if s.opts.style!=style {s.opts.style=style;s.echo.clear();}
+        else if id==STYLE_RAINBOW||id==STYLE_POLAR||id==STYLE_CORNER{
+            let style=if id==STYLE_POLAR{Style::Polar}else if id==STYLE_CORNER{Style::Corner}else{Style::Rainbow};
+            if s.opts.style!=style {s.opts.style=style;s.echo.clear();s.resonance.clear();}
         }
         else if (FALLOFF..=FALLOFF+4).contains(&id){s.opts.falloff=((id-FALLOFF)*25) as u8}
+        else if (CORNER..=CORNER+10).contains(&id){s.opts.emphasis=((id-CORNER)*10) as u8}
+        else if let Some((band,value))=band_command(id){s.opts.bands[band]=value;}
         s.opts
     });
     save(opts);poll(hwnd);
@@ -191,24 +225,30 @@ pub unsafe fn tick(){
             s.echo.step(level,dt,playing,opts.pulse as f32/100.0);
             Some(s.echo.ink(opts.falloff as f32/100.0,opts.pulse as f32/100.0))
         }else{None};
+        if opts.style==Style::Corner {
+            let bands=s.worker.as_ref().map(|w|w.signal.bands()).unwrap_or([0.;3]);
+            s.resonance.step(bands,dt,playing,opts.pulse as f32/100.,opts.bands.map(|v|v as f32/100.));
+        }
         let level=s.level;
+        let state=&mut *s;
+        let resonance=(opts.style==Style::Corner).then_some(&state.resonance);
         OVERLAYS.with(|o|{
             let overlays=o.borrow();
-            s.layers.retain(|l|overlays.iter().any(|(_,m)|*m==l.monitor));
+            state.layers.retain(|l|overlays.iter().any(|(_,m)|*m==l.monitor));
             for (corner,monitor) in overlays.iter(){
                 let enabled=if is_active_display(monitor){ENABLED.with(Cell::get)}else{stored_profile(&monitor.id).enabled};
                 let target=playing && enabled;
-                let index=s.layers.iter().position(|l|l.monitor==*monitor);
+                let index=state.layers.iter().position(|l|l.monitor==*monitor);
                 let index=if let Some(i)=index{i}else if target{
-                    if let Some(layer)=Layer::new(monitor){s.layers.push(layer);s.layers.len()-1}else{continue}
+                    if let Some(layer)=Layer::new(monitor){state.layers.push(layer);state.layers.len()-1}else{continue}
                 }else{continue};
                 let (radius,_)=render_profile(monitor);
-                s.layers[index].frame(*corner,radius,opts,phase,level,echo.as_ref(),target,dt);
+                state.layers[index].frame(*corner,radius,opts,phase,level,echo.as_ref(),resonance,target,dt);
             }
         });
         if !playing {
-            s.layers.retain(|l|l.transition.progress>0.0||l.transition.target);
-            if s.layers.is_empty(){s.echo.clear();}
+            state.layers.retain(|l|l.transition.progress>0.0||l.transition.target);
+            if state.layers.is_empty(){state.echo.clear();state.resonance.clear();}
         }
     });
 }
@@ -218,10 +258,10 @@ pub unsafe fn raise(){
     });
 }
 pub unsafe fn lock(hwnd:HWND,locked:bool){
-    STATE.with(|s|{let mut s=s.borrow_mut();s.locked=locked;if locked{s.layers.clear();s.echo.clear();}});
+    STATE.with(|s|{let mut s=s.borrow_mut();s.locked=locked;if locked{s.layers.clear();s.echo.clear();s.resonance.clear();}});
     poll(hwnd);
 }
 pub unsafe fn stop(hwnd:HWND){
     KillTimer(hwnd,POLL_TIMER);
-    STATE.with(|s|{let mut s=s.borrow_mut();s.worker=None;s.layers.clear();s.playing=false;s.echo.clear();});
+    STATE.with(|s|{let mut s=s.borrow_mut();s.worker=None;s.layers.clear();s.playing=false;s.echo.clear();s.resonance.clear();});
 }

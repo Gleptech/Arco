@@ -1,6 +1,7 @@
 // Windows GSMTC transport state + render-endpoint WASAPI loopback.
 // All COM/WinRT objects are confined to the worker MTA. No audio is stored.
 use super::{AudioCom, NetworkGuid, CoCreateInstance};
+use super::spectrum_math::BandFilter;
 use std::{ffi::c_void, mem, ptr, sync::{Arc, atomic::{AtomicBool, AtomicU32, Ordering}}, thread, time::{Duration, Instant}};
 
 const fn guid(a:u32,b:u16,c:u16,d:[u8;8])->NetworkGuid { NetworkGuid {a,b,c,d} }
@@ -96,7 +97,7 @@ unsafe fn device_id(device:&AudioCom)->Option<Vec<u16>>{
     CoTaskMemFree(p.cast());
     Some(id)
 }
-struct Loopback { client:AudioCom, capture:AudioCom, format:Format, low:Vec<f32>, id:Vec<u16> }
+struct Loopback { client:AudioCom, capture:AudioCom, format:Format, filters:Vec<BandFilter>, id:Vec<u16> }
 impl Drop for Loopback {
     fn drop(&mut self){unsafe{
         let stop:unsafe extern "system" fn(*mut c_void)->i32=mem::transmute(self.client.slot(11));
@@ -123,15 +124,15 @@ impl Loopback {
         let capture=AudioCom::from_result(service(client.0,&CAPTURE,&mut p),p)?;
         let start:unsafe extern "system" fn(*mut c_void)->i32=mem::transmute(client.slot(10));
         if start(client.0)<0{return None}
-        let low=vec![0.0;format.channels];
-        Some(Self{client,capture,format,low,id})
+        let filters=vec![BandFilter::default();format.channels];
+        Some(Self{client,capture,format,filters,id})
     }
-    unsafe fn read(&mut self)->Option<Option<f32>>{
+    unsafe fn read(&mut self)->Option<Option<(f32,[f32;3])>>{
         let next:unsafe extern "system" fn(*mut c_void,*mut u32)->i32=mem::transmute(self.capture.slot(5));
         let get:unsafe extern "system" fn(*mut c_void,*mut *mut u8,*mut u32,*mut u32,*mut u64,*mut u64)->i32=mem::transmute(self.capture.slot(3));
         let release:unsafe extern "system" fn(*mut c_void,u32)->i32=mem::transmute(self.capture.slot(4));
-        let mut sum=0.0f64; let mut bass=0.0f64; let mut count=0u64;
-        let k=1.0-(-std::f32::consts::TAU*150.0/self.format.rate).exp();
+        let mut sum=0.0f64; let mut bands=[0.0f64;3]; let mut count=0u64;
+        let k=BandFilter::coefficients(self.format.rate);
         for _ in 0..64 {
             let mut packet=0;
             if next(self.capture.0,&mut packet)<0{return None}
@@ -150,20 +151,33 @@ impl Loopback {
                         }
                     };
                     let v=if v.is_finite(){v.clamp(-1.0,1.0)}else{0.0};
-                    self.low[c]+=k*(v-self.low[c]);
-                    sum+=f64::from(v*v); bass+=f64::from(self.low[c]*self.low[c]); count+=1;
+                    let band=self.filters[c].sample(v,k);
+                    for j in 0..3{bands[j]+=f64::from(band[j]*band[j]);}
+                    sum+=f64::from(v*v);count+=1;
                 }
             }
             if release(self.capture.0,frames)<0{return None}
         }
         if count==0{return Some(None)}
         let rms=(sum/count as f64).sqrt() as f32;
-        let low=(bass/count as f64).sqrt() as f32;
-        Some(Some((rms*1.5+low*2.5).clamp(0.,1.)))
+        let band_rms=bands.map(|v|(v/count as f64).sqrt() as f32);
+        let levels=std::array::from_fn(|i|(band_rms[i]*[3.5,3.0,4.0][i]).clamp(0.,1.));
+        Some(Some(((rms*1.5+band_rms[0]*2.5).clamp(0.,1.),levels)))
     }
 }
 #[derive(Default)]
-pub struct Signal {pub playing:AtomicBool,pub level:AtomicU32, pub available:AtomicBool}
+pub struct Signal {pub playing:AtomicBool,pub level:AtomicU32, pub available:AtomicBool,bands:AtomicU32}
+impl Signal {
+    pub fn bands(&self)->[f32;3]{
+        let packed=self.bands.load(Ordering::Relaxed);
+        std::array::from_fn(|i|((packed>>(i*8))&255) as f32/255.0)
+    }
+    fn publish(&self,level:f32,bands:[f32;3]){
+        self.level.store(level.to_bits(),Ordering::Relaxed);
+        let packed=bands.iter().enumerate().fold(0u32,|a,(i,v)|a|(((v.clamp(0.,1.)*255.0).round() as u32)<<(i*8)));
+        self.bands.store(packed,Ordering::Relaxed);
+    }
+}
 pub struct Worker {pub signal:Arc<Signal>,stop:Arc<AtomicBool>,thread:Option<thread::JoinHandle<()>>}
 impl Worker {
     pub fn start()->Self{
@@ -213,16 +227,16 @@ unsafe fn run(signal:&Signal,stop:&AtomicBool){
             // WASAPI may report no packet on individual polls. Hold the
             // previous sample briefly rather than invent zero-to-peak beats.
             match audio.as_mut().and_then(|a|a.read()) {
-                Some(Some(value))=>{
+                Some(Some((value,bands)))=>{
                     last_packet=Instant::now();
-                    signal.level.store(value.to_bits(),Ordering::Relaxed);
+                    signal.publish(value,bands);
                 }
                 Some(None) if last_packet.elapsed()<Duration::from_millis(80)=>{},
-                Some(None)=>signal.level.store(0,Ordering::Relaxed),
-                None=>{audio=None;signal.level.store(0,Ordering::Relaxed);}
+                Some(None)=>signal.publish(0.,[0.;3]),
+                None=>{audio=None;signal.publish(0.,[0.;3]);}
             }
         }else{
-            audio=None;signal.level.store(0,Ordering::Relaxed);
+            audio=None;signal.publish(0.,[0.;3]);
             last_endpoint=now-Duration::from_secs(1);
         }
         thread::sleep(Duration::from_millis(if signal.playing.load(Ordering::Relaxed){15}else{100}));

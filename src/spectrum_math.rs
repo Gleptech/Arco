@@ -110,6 +110,36 @@ pub fn rainbow(hue: f32) -> [f32;3] {
     std::array::from_fn(|c| STOPS[i][c]+(STOPS[i+1][c]-STOPS[i][c])*f)
 }
 
+// Lightweight three-band filter bank. Each channel has independent filter
+// history; the render worker publishes only normalized RMS energy, not PCM.
+#[derive(Clone,Copy,Default)]
+pub struct BandFilter {low:f32,upper:f32}
+impl BandFilter {
+    pub fn coefficients(rate:f32)->[f32;2] {
+        [150.0f32,2500.0].map(|hz|1.0-(-std::f32::consts::TAU*hz.min(rate*0.45)/rate).exp())
+    }
+    pub fn sample(&mut self,value:f32,k:[f32;2])->[f32;3] {
+        self.low+=k[0]*(value-self.low);
+        self.upper+=k[1]*(value-self.upper);
+        [self.low,self.upper-self.low,value-self.upper]
+    }
+}
+
+// Match raster_edge's actual inset centerline. Values describe the midpoint
+// and length of one rounded corner in normalized center-to-end distance.
+#[derive(Clone,Copy,Debug)]
+pub struct CornerSpan {pub center:f32,pub length:f32}
+pub fn corner_span(w:usize,radius:f32,thickness:f32)->Option<CornerSpan>{
+    let mid=w as f32/2.0;
+    let half=(thickness/2.0).min(mid);
+    let outer=radius.clamp(0.0,mid);
+    let r=(outer-half).max(0.0);
+    let straight=(mid-outer.max(half)).max(0.0);
+    let arc=r*std::f32::consts::FRAC_PI_2;
+    let length=straight+arc;
+    if arc<=0.001 || length<=0.0 {return None;}
+    Some(CornerSpan{center:(straight+arc*0.5)/length,length:arc/length})
+}
 // Silence never produces a synthetic beat. The detector follows actual
 // loopback energy using an adaptive fast/slow envelope and a refractory gate.
 #[derive(Clone, Copy)]
@@ -188,6 +218,72 @@ impl PolarEcho {
             let core=e.powf(0.75);
             ([255.0,164.0+91.0*core,100.0+155.0*core],alpha)
         })
+    }
+}
+// Each musical band owns a separate onset detector. Nothing is generated
+// on a metronome: the moving pulses originate only from live audio energy.
+#[derive(Default)]
+pub struct Resonance {
+    bands:[PolarEcho;3],
+}
+impl Resonance {
+    pub fn clear(&mut self){*self=Self::default();}
+    pub fn step(&mut self,levels:[f32;3],dt:f32,playing:bool,sensitivity:f32,mix:[f32;3]){
+        for i in 0..3 {
+            self.bands[i].step(levels[i],dt,playing && mix[i]>0.,sensitivity*mix[i]);
+        }
+    }
+    pub fn ink(&self,softness:f32,sensitivity:f32,mix:[f32;3],corner:Option<CornerSpan>,emphasis:f32)->EchoInk {
+        let mut energy=[0.0f32;ECHO_SAMPLES];
+        let softness=softness.clamp(0.,1.);
+        let emphasis=emphasis.clamp(0.,1.);
+        for (band,detector) in self.bands.iter().enumerate(){
+            let weight=mix[band].clamp(0.,1.)*[1.0,0.74,0.46][band];
+            if weight==0.0{continue}
+            for pulse in &detector.waves {
+                let speed=(0.88+pulse.amplitude*0.35)*[1.0,1.05,1.24][band];
+                for k in 0..[1,3,2][band] {
+                    let age=pulse.age-k as f32*[0.13,0.11,0.065][band];
+                    if !(0.0..2.2).contains(&age){continue}
+                    let pos=age*speed;
+                    let sigma=(0.025+softness*0.075)*[1.0,0.65,0.33][band]+k as f32*0.012;
+                    let attack=(age/(if band==2{0.025}else{ATTACK})).clamp(0.,1.);
+                    let gain=(-age*[1.1,1.4,2.9][band]).exp()*attack*pulse.amplitude*0.63f32.powi(k)*weight;
+                    add_gaussian(&mut energy,pos,sigma,gain);
+                }
+                if let Some(c)=corner {
+                    // Brief energy pooling exactly at the current curve,
+                    // gated by the actual pulse's arrival, not a static arc.
+                    let age=pulse.age-c.center/speed;
+                    if age>=0.0 && emphasis>0.0 {
+                        let attack=(age/0.045).clamp(0.,1.);
+                        let gain=attack*(-age*4.0).exp()*pulse.amplitude*weight*emphasis*[1.4,0.95,0.55][band];
+                        add_gaussian(&mut energy,c.center,(c.length*0.55).max(0.009),gain);
+                    }
+                }
+            }
+        }
+        std::array::from_fn(|i|{
+            let d=i as f32/(ECHO_SAMPLES-1) as f32;
+            let e=(energy[i]*sensitivity.clamp(0.,1.)*2.7).clamp(0.,1.);
+            // Dissolve down the last part of each rounded corner only.
+            let end=if let Some(c)=corner {
+                let f=((1.0-d)/(c.length*0.65).max(0.001)).clamp(0.,1.);
+                f*f*(3.0-2.0*f)
+            }else{1.0};
+            let alpha=if e<0.004{0.0}else{e.powf(0.85)*end};
+            let core=e.powf(0.75);
+            ([255.,164.+91.*core,100.+155.*core],alpha)
+        })
+    }
+}
+fn add_gaussian(energy:&mut [f32;ECHO_SAMPLES],pos:f32,sigma:f32,gain:f32){
+    let n=(ECHO_SAMPLES-1) as f32;
+    let lo=((pos-4.*sigma)*n).floor().clamp(0.,n) as usize;
+    let hi=((pos+4.*sigma)*n).ceil().clamp(0.,n) as usize;
+    for (i,e) in energy.iter_mut().enumerate().take(hi+1).skip(lo){
+        let d=i as f32/n;
+        *e+=(-0.5*((d-pos)/sigma).powi(2)).exp()*gain;
     }
 }
 pub fn raster_polar(pixels:&mut [u8],w:usize,h:usize,radius:f32,thickness:f32,
@@ -269,6 +365,39 @@ mod tests {
         assert!(pixels.chunks_exact(4).all(|p|p[..3].iter().all(|&c|c<=p[3])));
         let hard=e.ink(0.0,1.0);
         assert!(ink.iter().filter(|v|v.1>0.05).count()>hard.iter().filter(|v|v.1>0.05).count());
+    }
+
+    #[test] fn frequency_bank_separates_three_bands(){
+        let rate=48000.;
+        let k=BandFilter::coefficients(rate);
+        for (expected,hz) in [60.,800.,8000.].into_iter().enumerate(){
+            let mut f=BandFilter::default();
+            let mut energy=[0.;3];
+            for i in 0..4800 {
+                let v=(std::f32::consts::TAU*hz*i as f32/rate).sin();
+                let band=f.sample(v,k);
+                if i>=1000 {for j in 0..3 {energy[j]+=band[j]*band[j];}}
+            }
+            assert!(energy.iter().enumerate().all(|(i,e)|i==expected||energy[expected]>*e));
+        }
+    }
+    #[test] fn corner_resonance_arrival_fade_and_zero_radius(){
+        let span=corner_span(1920,32.,3.).unwrap();
+        assert!(span.center<1.0 && span.center>0.9);
+        assert!(corner_span(1920,0.,3.).is_none());
+        let mut r=Resonance::default();
+        // Inject an existing onset into the pure visual engine for geometry testing.
+        r.bands[0].waves.push(Echo{age:span.center/1.23+0.18,amplitude:1.0});
+        let silent=r.ink(0.75,1.,[0.;3],Some(span),0.8);
+        assert!(silent.iter().all(|v|v.1==0.));
+        let plain=r.ink(0.75,1.,[0.8,0.,0.],Some(span),0.);
+        let emphasized=r.ink(0.75,1.,[0.8,0.,0.],Some(span),0.8);
+        let index=(span.center*(ECHO_SAMPLES-1) as f32).round() as usize;
+        assert!(emphasized[index].1>plain[index].1);
+        assert_eq!(emphasized[ECHO_SAMPLES-1].1,0.);
+        let mut empty=Resonance::default();
+        for _ in 0..200 {empty.step([0.;3],0.01,true,1.,[0.8,0.65,0.5]);}
+        assert!(empty.ink(0.75,1.,[0.8,0.65,0.5],Some(span),0.8).iter().all(|v|v.1==0.));
     }
 
 }
