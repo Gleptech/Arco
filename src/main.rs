@@ -1,5 +1,9 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
+mod spectrum;
+mod spectrum_audio;
+mod spectrum_math;
+
 use std::{
     cell::{Cell, RefCell},
     collections::BTreeMap,
@@ -142,6 +146,7 @@ unsafe fn raise_overlay(hwnd: HWND) {
     );
 }
 unsafe fn restore_overlay_order() {
+    spectrum::raise();
     OVERLAYS.with(|overlays| {
         for (window, _) in overlays.borrow().iter() {
             if IsWindowVisible(*window) != 0 {
@@ -1242,6 +1247,7 @@ unsafe fn tray_menu(hwnd: HWND) {
     }
     AppendMenuW(menu, MF_STRING, 214, wide("Clear ambient tests").as_ptr());
     AppendMenuW(menu, MF_STRING, 215, wide("Preview Secure Arrival").as_ptr());
+    spectrum::menu(menu);
     AppendMenuW(menu, MF_SEPARATOR, 0, ptr::null());
     AppendMenuW(menu, MF_STRING, 102, wide("Exit Arco").as_ptr());
     let mut point: POINT = mem::zeroed();
@@ -3132,12 +3138,13 @@ unsafe extern "system" fn settings_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LP
     match msg {
         SESSION_CHANGE_MSG => {
             match wp {
-                SESSION_UNLOCK => begin_arrival(hwnd),
-                SESSION_LOCK => cancel_arrival(hwnd, true),
+                SESSION_UNLOCK => { spectrum::lock(hwnd, false); begin_arrival(hwnd); },
+                SESSION_LOCK => { spectrum::lock(hwnd, true); cancel_arrival(hwnd, true); },
                 _ => {}
             }
             0
         }
+        WM_TIMER if wp == spectrum::POLL_TIMER => { spectrum::poll(hwnd); 0 }
         WM_TIMER if wp == ARRIVAL_TIMER => {
             arrival_tick(hwnd);
             0
@@ -3178,7 +3185,8 @@ unsafe extern "system" fn settings_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LP
             if GLIDE_LAST.with(Cell::get).is_some() { glide_tick(hwnd); }
             if before == DISPLAY_RADIUS.with(Cell::get) { radius_guide_tick(hwnd); }
             if PRIVACY_DIRTY.with(Cell::get) { repaint_displays(false, true); PRIVACY_DIRTY.with(|v| v.set(privacy_animating())); }
-            if GLIDE_LAST.with(Cell::get).is_none() && RADIUS_GUIDE.with(Cell::get).is_none() && !privacy_animating() { stop_motion_clock(); }
+            if spectrum::active() { spectrum::tick(); }
+            if GLIDE_LAST.with(Cell::get).is_none() && RADIUS_GUIDE.with(Cell::get).is_none() && !privacy_animating() && !spectrum::active() { stop_motion_clock(); }
             else { MOTION_CLOCK.with(|c| { if let Some(clock) = c.borrow().as_ref() { clock.pending.store(false, std::sync::atomic::Ordering::Release); } }); }
             0
         }
@@ -3404,6 +3412,7 @@ unsafe extern "system" fn settings_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LP
             }
             0
         }
+        WM_COMMAND if spectrum::handles(wp & 0xffff) => { spectrum::command(hwnd, wp & 0xffff); 0 }
         WM_COMMAND if wp & 0xffff == 215 => {
             begin_arrival(hwnd);
             0
@@ -3457,6 +3466,7 @@ unsafe extern "system" fn settings_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LP
             0
         }
         WM_DESTROY => {
+            spectrum::stop(hwnd);
             cancel_arrival(hwnd, false);
             if ARRIVAL_REGISTERED.with(|r| r.replace(false)) {
                 WTSUnRegisterSessionNotification(hwnd);
@@ -4725,6 +4735,7 @@ fn main() {
         return;
     };
     load_settings();
+    spectrum::load();
     DISPLAY_RADIUS.with(|v| v.set(target_radius()));
     SLIDER_RADIUS.with(|v| v.set(RADIUS.with(Cell::get) as f32));
     unsafe {
@@ -4761,6 +4772,7 @@ fn main() {
             return;
         }
         let settings = SETTINGS.with(Cell::get);
+        spectrum::start(settings);
         let registered = WTSRegisterSessionNotification(settings, SESSION_SELF) != 0;
         ARRIVAL_REGISTERED.with(|r| r.set(registered));
         if !registered {

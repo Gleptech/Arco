@@ -1,0 +1,186 @@
+// Independent Spectrum Flow overlay. One narrow, cached layered DIB per display;
+// Arco's existing corner mask, privacy dots and arrival effects stay above it.
+use super::*;
+use super::spectrum_audio::Worker;
+use super::spectrum_math::{self, Transition};
+use std::sync::atomic::Ordering;
+use std::time::Instant;
+
+pub const POLL_TIMER:usize=55;
+const TOGGLE:usize=220;
+const THICKNESS:usize=230;
+const PULSE:usize=250;
+
+#[derive(Clone,Copy)]
+struct Options {enabled:bool, thickness:u8, pulse:u8}
+impl Default for Options {fn default()->Self{Self{enabled:false,thickness:1,pulse:100}}}
+struct Layer {
+    monitor:MonitorRect, hwnd:HWND, dc:HDC, bitmap:HBITMAP, old:HGDIOBJ,
+    bits:*mut u8, height:i32, transition:Transition, shown:bool,
+}
+impl Drop for Layer {
+    fn drop(&mut self){unsafe{
+        DestroyWindow(self.hwnd);
+        SelectObject(self.dc,self.old);
+        DeleteObject(self.bitmap);
+        DeleteDC(self.dc);
+    }}
+}
+impl Layer {
+    unsafe fn new(monitor:&MonitorRect)->Option<Self>{
+        if monitor.width<=0 || monitor.height<=0{return None}
+        // Existing radius is bounded to 35 px; enough for 10px stroke and AA.
+        let height=monitor.height.min(47);
+        let hwnd=CreateWindowExW(WS_EX_LAYERED|WS_EX_TRANSPARENT|WS_EX_TOPMOST|WS_EX_TOOLWINDOW|WS_EX_NOACTIVATE,
+            wide(CLASS_NAME).as_ptr(),wide("Arco Spectrum Flow").as_ptr(),WS_POPUP,
+            monitor.left,monitor.top,monitor.width,height,ptr::null_mut(),ptr::null_mut(),
+            GetModuleHandleW(ptr::null()),ptr::null());
+        if hwnd.is_null(){return None}
+        let dc=CreateCompatibleDC(ptr::null_mut());
+        if dc.is_null(){DestroyWindow(hwnd);return None}
+        let mut info:BITMAPINFO=mem::zeroed();
+        info.bmiHeader=BITMAPINFOHEADER{biSize:mem::size_of::<BITMAPINFOHEADER>() as u32,
+            biWidth:monitor.width,biHeight:-height,biPlanes:1,biBitCount:32,biCompression:BI_RGB,..mem::zeroed()};
+        let mut bits=ptr::null_mut();
+        let bitmap=CreateDIBSection(dc,&info,DIB_RGB_COLORS,&mut bits,ptr::null_mut(),0);
+        if bitmap.is_null() || bits.is_null(){
+            if !bitmap.is_null(){DeleteObject(bitmap);}DeleteDC(dc);DestroyWindow(hwnd);return None
+        }
+        let old=SelectObject(dc,bitmap);
+        if old.is_null() || old as isize == -1 {
+            DeleteObject(bitmap);DeleteDC(dc);DestroyWindow(hwnd);return None
+        }
+        Some(Self{monitor:monitor.clone(),hwnd,dc,bitmap,old,bits:bits.cast(),height,
+            transition:Transition::default(),shown:false})
+    }
+    unsafe fn frame(&mut self,corner:HWND,radius:f32,opts:Options,phase:f32,level:f32,target:bool,dt:f32){
+        self.transition.step(target,dt);
+        let t=self.transition;
+        if t.progress<=0.00001 || t.width<=0.001 {
+            if self.shown {ShowWindow(self.hwnd,SW_HIDE);self.shown=false;}
+            return
+        }
+        let w=self.monitor.width as usize;
+        let h=self.height as usize;
+        let pixels=std::slice::from_raw_parts_mut(self.bits,w*h*4);
+        spectrum_math::raster(pixels,w,h,radius,opts.thickness as f32*t.width,t.progress,phase,opts.pulse as f32/100.0,level);
+        let destination=POINT{x:self.monitor.left,y:self.monitor.top};
+        let source=POINT{x:0,y:0};
+        let size=SIZE{cx:self.monitor.width,cy:self.height};
+        let blend=BLENDFUNCTION{BlendOp:AC_SRC_OVER as u8,BlendFlags:0,SourceConstantAlpha:255,AlphaFormat:AC_SRC_ALPHA as u8};
+        if UpdateLayeredWindow(self.hwnd,ptr::null_mut(),&destination,&size,self.dc,&source,0,&blend,ULW_ALPHA)!=0 && !self.shown{
+            ShowWindow(self.hwnd,SW_SHOWNOACTIVATE);
+            SetWindowPos(self.hwnd,corner,0,0,0,0,SWP_NOMOVE|SWP_NOSIZE|SWP_NOACTIVATE|SWP_NOOWNERZORDER);
+            self.shown=true;
+        }
+    }
+}
+struct State {opts:Options, worker:Option<Worker>, layers:Vec<Layer>, playing:bool,
+    last:Instant,phase:f32,level:f32,locked:bool}
+impl Default for State {
+    fn default()->Self{Self{opts:Options::default(),worker:None,layers:Vec::new(),playing:false,last:Instant::now(),phase:0.0,level:0.0,locked:false}}
+}
+thread_local! {static STATE:RefCell<State>=RefCell::new(State::default());}
+fn path()->Option<std::path::PathBuf>{Some(config_path()?.with_file_name("spectrum-flow.txt"))}
+pub fn load(){
+    if let Some(p)=path(){
+        if let Ok(text)=std::fs::read_to_string(p){
+            let mut it=text.lines();let enabled=it.next()==Some("true");
+            let thickness=it.next().and_then(|s|s.parse::<u8>().ok()).unwrap_or(1).clamp(1,10);
+            let pulse=it.next().and_then(|s|s.parse::<u8>().ok()).unwrap_or(100).min(100);
+            STATE.with(|s|s.borrow_mut().opts=Options{enabled,thickness,pulse});
+        }
+    }
+}
+fn save(opts:Options){
+    if let Some(p)=path(){
+        if let Some(parent)=p.parent(){let _=std::fs::create_dir_all(parent);}
+        if let Err(e)=std::fs::write(p,format!("{}\n{}\n{}\n",opts.enabled,opts.thickness,opts.pulse)){eprintln!("Spectrum Flow settings: {e}");}
+    }
+}
+pub unsafe fn menu(menu:HMENU){
+    let popup=CreatePopupMenu();
+    if popup.is_null(){return}
+    let opts=STATE.with(|s|s.borrow().opts);
+    AppendMenuW(popup,MF_STRING|if opts.enabled{MF_CHECKED}else{0},TOGGLE,wide("Enable Spectrum Flow").as_ptr());
+    let thickness=CreatePopupMenu();
+    if !thickness.is_null(){
+        for i in 1..=10 {
+            AppendMenuW(thickness,MF_STRING|if opts.thickness as usize==i{MF_CHECKED}else{0},THICKNESS+i,wide(&format!("{i} px")).as_ptr());
+        }
+        AppendMenuW(popup,MF_POPUP,thickness as usize,wide("Thickness").as_ptr());
+    }
+    let pulse=CreatePopupMenu();
+    if !pulse.is_null(){
+        for i in 0..=10 {
+            AppendMenuW(pulse,MF_STRING|if opts.pulse as usize==i*10{MF_CHECKED}else{0},PULSE+i,wide(&format!("{}%",i*10)).as_ptr());
+        }
+        AppendMenuW(popup,MF_POPUP,pulse as usize,wide("Pulse intensity").as_ptr());
+    }
+    AppendMenuW(menu,MF_POPUP,popup as usize,wide("Ambient Awareness / Spectrum Flow").as_ptr());
+}
+pub fn handles(id:usize)->bool{id==TOGGLE || (THICKNESS+1..=THICKNESS+10).contains(&id) || (PULSE..=PULSE+10).contains(&id)}
+pub unsafe fn command(hwnd:HWND,id:usize){
+    let opts=STATE.with(|s|{
+        let mut s=s.borrow_mut();
+        if id==TOGGLE{s.opts.enabled=!s.opts.enabled}
+        else if (THICKNESS+1..=THICKNESS+10).contains(&id){s.opts.thickness=(id-THICKNESS) as u8}
+        else if (PULSE..=PULSE+10).contains(&id){s.opts.pulse=((id-PULSE)*10) as u8}
+        s.opts
+    });
+    save(opts);poll(hwnd);
+}
+pub unsafe fn start(hwnd:HWND){SetTimer(hwnd,POLL_TIMER,100,None);poll(hwnd);}
+pub unsafe fn poll(hwnd:HWND){
+    STATE.with(|s|{
+        let mut s=s.borrow_mut();
+        if s.opts.enabled && !s.locked {
+            if s.worker.is_none(){s.worker=Some(Worker::start());}
+        } else {s.worker=None;}
+        let playing=s.worker.as_ref().is_some_and(|w|w.signal.playing.load(Ordering::Relaxed));
+        if playing && !s.playing && !s.layers.iter().any(|l|l.transition.progress>0.0){s.last=Instant::now();}
+        s.playing=playing;
+    });
+    if active(){start_motion_clock(hwnd);}
+}
+pub fn active()->bool{STATE.with(|s|{let s=s.borrow();s.playing||s.layers.iter().any(|l|l.transition.progress>0.0||l.transition.target)})}
+pub unsafe fn tick(){
+    STATE.with(|s|{
+        let mut s=s.borrow_mut();
+        let now=Instant::now();
+        let dt=now.duration_since(s.last).as_secs_f32().min(0.1);
+        s.last=now;
+        s.phase=(s.phase+dt/spectrum_math::LOOP).rem_euclid(1.0);
+        let level=s.worker.as_ref().map(|w|f32::from_bits(w.signal.level.load(Ordering::Relaxed))).unwrap_or(0.0);
+        s.level=spectrum_math::envelope(s.level,level,dt);
+        let opts=s.opts;let playing=s.playing;let phase=s.phase;let level=s.level;
+        OVERLAYS.with(|o|{
+            let overlays=o.borrow();
+            s.layers.retain(|l|overlays.iter().any(|(_,m)|*m==l.monitor));
+            for (corner,monitor) in overlays.iter(){
+                let enabled=if is_active_display(monitor){ENABLED.with(Cell::get)}else{stored_profile(&monitor.id).enabled};
+                let target=playing && enabled;
+                let index=s.layers.iter().position(|l|l.monitor==*monitor);
+                let index=if let Some(i)=index{i}else if target{
+                    if let Some(layer)=Layer::new(monitor){s.layers.push(layer);s.layers.len()-1}else{continue}
+                }else{continue};
+                let (radius,_)=render_profile(monitor);
+                s.layers[index].frame(*corner,radius,opts,phase,level,target,dt);
+            }
+        });
+        if !playing {s.layers.retain(|l|l.transition.progress>0.0||l.transition.target);}
+    });
+}
+pub unsafe fn raise(){
+    STATE.with(|s|{
+        for l in &s.borrow().layers {if l.shown{raise_overlay(l.hwnd);}}
+    });
+}
+pub unsafe fn lock(hwnd:HWND,locked:bool){
+    STATE.with(|s|{let mut s=s.borrow_mut();s.locked=locked;if locked{s.layers.clear();}});
+    poll(hwnd);
+}
+pub unsafe fn stop(hwnd:HWND){
+    KillTimer(hwnd,POLL_TIMER);
+    STATE.with(|s|{let mut s=s.borrow_mut();s.worker=None;s.layers.clear();s.playing=false;});
+}
