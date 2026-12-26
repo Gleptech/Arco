@@ -1,0 +1,365 @@
+import Foundation
+import CoreAudio
+import AudioToolbox
+
+// The audio callback reduces PCM to three envelopes and a bass-onset counter.
+// Nothing writes, plays back, stores, or transmits the source audio.
+struct BandEnergy {
+    var bass = 0.0
+    var mid = 0.0
+    var treble = 0.0
+    var rms = 0.0
+}
+
+private struct Biquad {
+    let b0: Double, b1: Double, b2: Double, a1: Double, a2: Double
+    private var z1 = 0.0
+    private var z2 = 0.0
+
+    init(rate: Double, cutoff: Double, highPass: Bool) {
+        let f = min(max(cutoff, 10), rate * 0.45)
+        let w = 2 * Double.pi * f / rate
+        let c = cos(w)
+        let alpha = sin(w) / (2 * sqrt(0.5))
+        let inv = 1 / (1 + alpha)
+        let b = highPass ? (1 + c) * 0.5 : (1 - c) * 0.5
+        b0 = b * inv
+        b1 = (highPass ? -2 : 2) * b * inv
+        b2 = b * inv
+        a1 = -2 * c * inv
+        a2 = (1 - alpha) * inv
+    }
+
+    mutating func process(_ x: Double) -> Double {
+        let y = b0 * x + z1
+        z1 = b1 * x - a1 * y + z2
+        z2 = b2 * x - a2 * y
+        return y
+    }
+}
+
+private struct BandFilter {
+    private var high: Biquad
+    private var low: Biquad
+
+    init(rate: Double, lower: Double, upper: Double) {
+        high = Biquad(rate: rate, cutoff: lower, highPass: true)
+        low = Biquad(rate: rate, cutoff: upper, highPass: false)
+    }
+
+    mutating func process(_ x: Double) -> Double {
+        let highPassed = high.process(x)
+        return low.process(highPassed)
+    }
+}
+
+struct ChannelAnalysis {
+    private var bass: BandFilter
+    private var mid: BandFilter
+    private var treble: BandFilter
+
+    init(rate: Double) {
+        bass = BandFilter(rate: rate, lower: 30, upper: 180)
+        mid = BandFilter(rate: rate, lower: 180, upper: 2_500)
+        treble = BandFilter(rate: rate, lower: 2_500, upper: 12_000)
+    }
+
+    mutating func process(_ x: Double) -> BandEnergy {
+        let s = x.isFinite ? min(max(x, -4), 4) : 0
+        let b = bass.process(s), m = mid.process(s), h = treble.process(s)
+        return BandEnergy(bass: b * b, mid: m * m, treble: h * h, rms: s * s)
+    }
+}
+
+struct MeterReading {
+    var bass = 0.0
+    var mid = 0.0
+    var treble = 0.0
+    var rms = 0.0
+    var serial: UInt64 = 0
+    var impact = 0.0
+    var timestamp = -1.0
+}
+
+struct BandMeter {
+    private(set) var reading = MeterReading()
+    private var bassBaseline = 0.0
+    private var previousBass = 0.0
+    private var lastOnset = -10.0
+
+    static func normalized(_ rms: Double, floor: Double, ceiling: Double) -> Double {
+        guard rms.isFinite, rms > 0 else { return 0 }
+        let db = 20 * log10(max(rms, 0.000_000_1))
+        return min(max((db - floor) / (ceiling - floor), 0), 1)
+    }
+
+    private func envelope(_ old: Double, _ target: Double, dt: Double) -> Double {
+        let tau = target > old ? 0.040 : 0.185
+        return old + (target - old) * (1 - exp(-dt / tau))
+    }
+
+    mutating func update(_ energy: BandEnergy, duration: Double, now: Double) {
+        let dt = min(max(duration, 0.001), 0.25)
+        let gate = energy.rms > 0.0008
+        let b = gate ? Self.normalized(energy.bass, floor: -53, ceiling: -14) : 0
+        let m = gate ? Self.normalized(energy.mid, floor: -56, ceiling: -15) : 0
+        let h = gate ? Self.normalized(energy.treble, floor: -60, ceiling: -17) : 0
+
+        // Compare real bass transients with an adaptive baseline; no synthetic
+        // clocks, tempo assumptions, random pulses, or volume-only beat events.
+        let raw = gate ? energy.bass : 0
+        if raw > max(0.004, bassBaseline * 1.42, previousBass * 1.08),
+           now - lastOnset >= 0.15 {
+            reading.serial &+= 1
+            reading.impact = min(1, max(0.12, b * 1.05 + 0.10))
+            lastOnset = now
+        }
+        bassBaseline += (raw - bassBaseline) * (1 - exp(-dt / 0.60))
+        previousBass = raw
+        reading.bass = envelope(reading.bass, b, dt: dt)
+        reading.mid = envelope(reading.mid, m, dt: dt)
+        reading.treble = envelope(reading.treble, h, dt: dt)
+        reading.rms = energy.rms
+        reading.timestamp = now
+    }
+}
+
+private final class AudioAnalyzer: @unchecked Sendable {
+    private let rate: Double
+    private var left: ChannelAnalysis
+    private var right: ChannelAnalysis
+    private var meter = BandMeter()
+    private let lock = NSLock()
+    private var latest = MeterReading()
+
+    init(rate: Double) {
+        self.rate = rate
+        left = ChannelAnalysis(rate: rate)
+        right = ChannelAnalysis(rate: rate)
+    }
+
+    // Invoked only by one serial HAL callback queue. No audio allocations,
+    // dispatch to UI, blocking locks, or per-sample object creation.
+    func consume(_ input: UnsafePointer<AudioBufferList>) {
+        let buffers = UnsafeMutableAudioBufferListPointer(UnsafeMutablePointer(mutating: input))
+        guard let first = buffers.first, let data = first.mData else { return }
+        let channels = Int(first.mNumberChannels)
+        guard channels > 0 else { return }
+        let stride = MemoryLayout<Float>.stride
+        let firstCount = Int(first.mDataByteSize) / stride
+        var frames = firstCount / channels
+        guard frames > 0 else { return }
+        let a = data.assumingMemoryBound(to: Float.self)
+        var planarRight: UnsafePointer<Float>?
+        if channels == 1, buffers.count > 1, let other = buffers[1].mData,
+           buffers[1].mNumberChannels == 1 {
+            planarRight = UnsafePointer(other.assumingMemoryBound(to: Float.self))
+            frames = min(frames, Int(buffers[1].mDataByteSize) / stride)
+        }
+        guard frames > 0 else { return }
+
+        let stereo = channels > 1 || planarRight != nil
+        var total = BandEnergy()
+        for i in 0..<frames {
+            let sample = left.process(Double(a[i * channels]))
+            total.bass += sample.bass
+            total.mid += sample.mid
+            total.treble += sample.treble
+            total.rms += sample.rms
+            if stereo {
+                let r = channels > 1 ? a[i * channels + 1] : (planarRight?[i] ?? 0)
+                let sampleR = right.process(Double(r))
+                total.bass += sampleR.bass
+                total.mid += sampleR.mid
+                total.treble += sampleR.treble
+                total.rms += sampleR.rms
+            }
+        }
+        let n = Double(frames) * (stereo ? 2 : 1)
+        let energy = BandEnergy(bass: sqrt(total.bass / n), mid: sqrt(total.mid / n),
+                                treble: sqrt(total.treble / n), rms: sqrt(total.rms / n))
+        meter.update(energy, duration: Double(frames) / rate, now: ProcessInfo.processInfo.systemUptime)
+        // Skip publication for this buffer rather than blocking the audio thread.
+        if lock.try() {
+            latest = meter.reading
+            lock.unlock()
+        }
+    }
+
+    func read() -> MeterReading {
+        lock.lock()
+        defer { lock.unlock() }
+        return latest
+    }
+}
+
+protocol AudioCaptureSession: AnyObject {
+    func start() throws
+    func stop()
+    func read() -> MeterReading
+}
+
+private struct AudioTapFailure: LocalizedError {
+    let message: String
+    var errorDescription: String? { message }
+}
+
+@available(macOS 14.2, *)
+final class SystemAudioTap: AudioCaptureSession {
+    private var tap = AudioObjectID(kAudioObjectUnknown)
+    private var aggregate = AudioObjectID(kAudioObjectUnknown)
+    private var proc: AudioDeviceIOProcID?
+    private var started = false
+    private var analyzer: AudioAnalyzer?
+    private let ioQueue = DispatchQueue(label: "com.gleptech.arco.audio-meter", qos: .userInitiated)
+
+    private func verify(_ status: OSStatus, _ step: String) throws {
+        guard status == noErr else {
+            throw AudioTapFailure(message: "\(step) (Core Audio \(status)).")
+        }
+    }
+
+    func start() throws {
+        stop()
+        do {
+            let description = CATapDescription(stereoGlobalTapButExcludeProcesses: [])
+            description.name = "Arco Harmonic Ascent"
+            description.isPrivate = true
+            description.muteBehavior = .unmuted
+            description.uuid = UUID()
+            try verify(AudioHardwareCreateProcessTap(description, &tap), "Cannot create system audio tap")
+
+            var format = AudioStreamBasicDescription()
+            var size = UInt32(MemoryLayout<AudioStreamBasicDescription>.size)
+            var address = AudioObjectPropertyAddress(mSelector: kAudioTapPropertyFormat,
+                mScope: kAudioObjectPropertyScopeGlobal, mElement: kAudioObjectPropertyElementMain)
+            try verify(AudioObjectGetPropertyData(tap, &address, 0, nil, &size, &format), "Cannot read tap format")
+            guard format.mFormatID == kAudioFormatLinearPCM,
+                  format.mFormatFlags & kAudioFormatFlagIsFloat != 0,
+                  format.mBitsPerChannel == 32,
+                  format.mSampleRate.isFinite, format.mSampleRate >= 8_000,
+                  format.mSampleRate <= 384_000 else {
+                throw AudioTapFailure(message: "Unsupported system-audio format.")
+            }
+
+            // Tap-only, private device: never change the user's default output,
+            // include a physical output, route audio, or mute the playing app.
+            let dictionary: [String: Any] = [
+                kAudioAggregateDeviceNameKey: "Arco Audio Analysis",
+                kAudioAggregateDeviceUIDKey: "com.gleptech.arco.tap.\(UUID().uuidString)",
+                kAudioAggregateDeviceIsPrivateKey: true,
+                kAudioAggregateDeviceIsStackedKey: false,
+                kAudioAggregateDeviceTapAutoStartKey: true,
+                kAudioAggregateDeviceTapListKey: [[
+                    kAudioSubTapUIDKey: description.uuid.uuidString,
+                    kAudioSubTapDriftCompensationKey: true
+                ]]
+            ]
+            try verify(AudioHardwareCreateAggregateDevice(dictionary as CFDictionary, &aggregate),
+                       "Cannot create private audio device")
+            let worker = AudioAnalyzer(rate: format.mSampleRate)
+            analyzer = worker
+            try verify(AudioDeviceCreateIOProcIDWithBlock(&proc, aggregate, ioQueue) {
+                _, input, _, _, _ in
+                worker.consume(input)
+            }, "Cannot attach system-audio analysis")
+            guard let proc else { throw AudioTapFailure(message: "Missing audio callback.") }
+            try verify(AudioDeviceStart(aggregate, proc), "Cannot start system audio; check audio permission")
+            started = true
+        } catch {
+            stop()
+            throw error
+        }
+    }
+
+    func read() -> MeterReading { analyzer?.read() ?? MeterReading() }
+
+    func stop() {
+        if let proc, aggregate != kAudioObjectUnknown {
+            if started { _ = AudioDeviceStop(aggregate, proc) }
+            _ = AudioDeviceDestroyIOProcID(aggregate, proc)
+        }
+        started = false
+        proc = nil
+        if aggregate != kAudioObjectUnknown {
+            _ = AudioHardwareDestroyAggregateDevice(aggregate)
+            aggregate = kAudioObjectUnknown
+        }
+        if tap != kAudioObjectUnknown {
+            _ = AudioHardwareDestroyProcessTap(tap)
+            tap = kAudioObjectUnknown
+        }
+        analyzer = nil
+    }
+
+    deinit { stop() }
+}
+
+/// Each transient travels upward; peak determines distance, not color or width.
+/// No forward movement is fabricated while the input is silent.
+struct AscentPulse {
+    let birth: Double
+    let impact: Double
+    var reach: Double { min(1, max(0.2, 0.12 + impact * 0.94)) }
+    var duration: Double { 0.36 + reach * 0.50 }
+
+    func value(at position: Double, now: Double) -> Double {
+        let elapsed = now - birth
+        guard elapsed >= 0, elapsed < duration, position >= 0, position <= reach else { return 0 }
+        let phase = elapsed / duration
+        let front = reach * (1 - pow(1 - phase, 1.7))
+        let difference = front - position
+        let width = reach * (difference >= 0 ? 0.23 : 0.045)
+        let shape = exp(-pow(difference / max(0.008, width), 2))
+        let attack = min(1, elapsed / 0.045)
+        let release = min(1, (duration - elapsed) / 0.16)
+        return shape * impact * attack * release
+    }
+}
+
+enum HarmonicSelfTests {
+    static func run() -> Bool {
+        var failures = 0
+        func check(_ condition: @autoclosure () -> Bool, _ message: String) {
+            let ok = condition()
+            print("\(ok ? "PASS" : "FAIL"): \(message)")
+            if !ok { failures += 1 }
+        }
+
+        // Isolated analytic tones exercise filter separation, without playing audio.
+        func energy(_ frequency: Double) -> BandEnergy {
+            var channel = ChannelAnalysis(rate: 48_000)
+            var total = BandEnergy()
+            for i in 0..<24_000 {
+                let result = channel.process(0.2 * sin(2 * .pi * frequency * Double(i) / 48_000))
+                if i >= 12_000 {
+                    total.bass += result.bass
+                    total.mid += result.mid
+                    total.treble += result.treble
+                }
+            }
+            return total
+        }
+        let b = energy(80), m = energy(900), h = energy(6_500)
+        check(b.bass > 8 * max(b.mid, b.treble), "80 Hz isolated in bass")
+        check(m.mid > 8 * max(m.bass, m.treble), "900 Hz isolated in mids")
+        check(h.treble > 8 * max(h.bass, h.mid), "6.5 kHz isolated in treble")
+        var meter = BandMeter()
+        meter.update(BandEnergy(), duration: 0.05, now: 0)
+        check(meter.reading.serial == 0 && meter.reading.bass == 0, "silence emits no pulse")
+        meter.update(BandEnergy(bass: 0.20, mid: 0.001, treble: 0.001, rms: 0.20),
+                     duration: 0.05, now: 1)
+        check(meter.reading.serial == 1 && meter.reading.impact > 0.9, "actual bass onset")
+        let serial = meter.reading.serial
+        for i in 1...20 {
+            meter.update(BandEnergy(bass: 0.20, mid: 0.0, treble: 0.0, rms: 0.20),
+                         duration: 0.05, now: 1 + Double(i) * 0.05)
+        }
+        check(meter.reading.serial == serial, "steady bass does not create artificial beats")
+        let quiet = AscentPulse(birth: 0, impact: 0.2), strong = AscentPulse(birth: 0, impact: 1)
+        check(quiet.reach < strong.reach && strong.reach == 1, "stronger bass travels farther")
+        check(quiet.value(at: 0.9, now: 0.2) == 0, "quiet pulse cannot reach top")
+        check(strong.value(at: 0.5, now: 2) == 0, "expired pulse disappears")
+        return failures == 0
+    }
+}
