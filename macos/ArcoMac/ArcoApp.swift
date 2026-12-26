@@ -10,8 +10,12 @@ enum ArcoSettingsPage: String, CaseIterable, Hashable {
 @MainActor
 final class SettingsModel: ObservableObject {
     @Published var enabled: Bool { didSet { changed() } }
-    @Published var top: Double { didSet { changed() } }
-    @Published var bottom: Double { didSet { changed() } }
+    @Published var top: Double {
+        didSet { changed(); if top != oldValue { measurement(.topRadius) } }
+    }
+    @Published var bottom: Double {
+        didSet { changed(); if bottom != oldValue { measurement(.bottomRadius) } }
+    }
     @Published var externalDisplays: Bool { didSet { changed() } }
     // Audio capture is opt-in for this run only; intensity is remembered.
     @Published var harmonicEnabled = false { didSet { onHarmonicChange?() } }
@@ -31,12 +35,26 @@ final class SettingsModel: ObservableObject {
         didSet {
             defaults.set(harmonicInset, forKey: "harmonicInset")
             appearanceChanged()
+            if harmonicInset != oldValue { measurement(.inset) }
         }
     }
     @Published var harmonicBloom: Double {
         didSet {
             defaults.set(harmonicBloom, forKey: "harmonicBloom")
             appearanceChanged()
+            if harmonicBloom != oldValue { measurement(.bloom) }
+        }
+    }
+    @Published var harmonicBassTravel: HarmonicBassTravel {
+        didSet {
+            defaults.set(harmonicBassTravel.rawValue, forKey: "harmonicBassTravel")
+            appearanceChanged()
+        }
+    }
+    @Published var guidesEnabled: Bool {
+        didSet {
+            defaults.set(guidesEnabled, forKey: "measurementGuides")
+            if !guidesEnabled { onGuideDismiss?() }
         }
     }
     @Published var harmonicStatus = "Off · no system audio access in use"
@@ -47,6 +65,8 @@ final class SettingsModel: ObservableObject {
     private var updatingAppearance = false
     var onChange: ((CornerPreferences) -> Void)?
     var onHarmonicChange: (() -> Void)?
+    var onMeasurement: ((MeasurementKind, Bool?) -> Void)?
+    var onGuideDismiss: (() -> Void)?
 
     init(defaults: UserDefaults = .standard) {
         self.defaults = defaults
@@ -59,17 +79,22 @@ final class SettingsModel: ObservableObject {
             "harmonicIntensity": 0.40,
             "harmonicPosition": HarmonicPosition.bottom.rawValue,
             "harmonicInset": HarmonicStyle.defaultInset,
-            "harmonicBloom": HarmonicStyle.defaultBloom
+            "harmonicBloom": HarmonicStyle.defaultBloom,
+            "harmonicBassTravel": HarmonicBassTravel.both.rawValue,
+            "measurementGuides": true
         ])
         let savedIntensity = defaults.double(forKey: "harmonicIntensity")
         harmonicIntensity = savedIntensity.isFinite ? min(max(savedIntensity, 0), 1) : 0.40
         let savedStyle = HarmonicStyle(
             position: HarmonicPosition(rawValue: defaults.string(forKey: "harmonicPosition") ?? "") ?? .bottom,
             inset: defaults.double(forKey: "harmonicInset"),
-            bloom: defaults.double(forKey: "harmonicBloom")).normalized
+            bloom: defaults.double(forKey: "harmonicBloom"),
+            bassTravel: HarmonicBassTravel(rawValue: defaults.string(forKey: "harmonicBassTravel") ?? "") ?? .both).normalized
         harmonicPosition = savedStyle.position
         harmonicInset = savedStyle.inset
         harmonicBloom = savedStyle.bloom
+        harmonicBassTravel = savedStyle.bassTravel
+        guidesEnabled = defaults.bool(forKey: "measurementGuides")
     }
 
     var preferences: CornerPreferences {
@@ -82,7 +107,8 @@ final class SettingsModel: ObservableObject {
     }
 
     var harmonicStyle: HarmonicStyle {
-        HarmonicStyle(position: harmonicPosition, inset: harmonicInset, bloom: harmonicBloom).normalized
+        HarmonicStyle(position: harmonicPosition, inset: harmonicInset, bloom: harmonicBloom,
+                      bassTravel: harmonicBassTravel).normalized
     }
 
     func resetPlacement() {
@@ -92,6 +118,12 @@ final class SettingsModel: ObservableObject {
         harmonicBloom = HarmonicStyle.defaultBloom
         updatingAppearance = false
         appearanceChanged()
+        measurement(.bloom)
+    }
+
+    func measurement(_ kind: MeasurementKind, editing: Bool? = nil) {
+        guard guidesEnabled, !updating, !updatingAppearance else { return }
+        onMeasurement?(kind, editing)
     }
 
     private func appearanceChanged() {
@@ -105,6 +137,7 @@ final class SettingsModel: ObservableObject {
         bottom = CornerPreferences.defaultBottom
         updating = false
         changed()
+        measurement(.bottomRadius)
     }
 
     private func changed() {
@@ -145,15 +178,20 @@ struct SettingsView: View {
             .pickerStyle(.segmented)
             .labelsHidden()
 
-            if model.settingsPage == .corners {
-                cornerSettings
-            } else {
-                harmonicSettings
+            ScrollView {
+                VStack(alignment: .leading) {
+                    if model.settingsPage == .corners {
+                        cornerSettings
+                    } else {
+                        harmonicSettings
+                    }
+                }
+                .frame(maxWidth: .infinity, alignment: .leading)
             }
-            Spacer(minLength: 0)
+            .scrollIndicators(.hidden)
         }
         .padding(24)
-        .frame(width: 420, height: 510, alignment: .topLeading)
+        .frame(width: 440, height: 570, alignment: .topLeading)
     }
 
     private var cornerSettings: some View {
@@ -199,11 +237,12 @@ struct SettingsView: View {
             .frame(height: 132)
 
             VStack(spacing: 14) {
-                radiusControl("Bottom corners", value: $model.bottom)
-                radiusControl("Top corners", value: $model.top)
+                radiusControl("Bottom corners", value: $model.bottom, kind: .bottomRadius)
+                radiusControl("Top corners", value: $model.top, kind: .topRadius)
             }
             .disabled(!model.enabled)
             Toggle("Apply to external displays", isOn: $model.externalDisplays)
+            Toggle("Show size guides", isOn: $model.guidesEnabled)
 
             Divider()
             HStack {
@@ -241,12 +280,25 @@ struct SettingsView: View {
                 .accessibilityLabel("Visualizer position")
             }
 
+            HStack {
+                Text("Bass travel")
+                Spacer()
+                Picker("Bass travel", selection: $model.harmonicBassTravel) {
+                    ForEach(HarmonicBassTravel.allCases) { direction in
+                        Text(direction.rawValue).tag(direction)
+                    }
+                }
+                .pickerStyle(.segmented)
+                .labelsHidden()
+                .frame(width: 215)
+                .accessibilityLabel("Bass travel direction")
+            }
             appearanceSlider("Intensity", value: $model.harmonicIntensity,
                              range: 0...1, step: 0.05, unit: "%", scale: 100)
             appearanceSlider("Edge inset", value: $model.harmonicInset,
-                             range: 0...12, step: 1)
+                             range: 0...12, step: 1, guide: .inset)
             appearanceSlider("Bloom width", value: $model.harmonicBloom,
-                             range: 2...12, step: 1)
+                             range: 2...12, step: 1, guide: .bloom)
 
             Divider()
             HStack {
@@ -261,7 +313,7 @@ struct SettingsView: View {
 
     private func appearanceSlider(_ title: String, value: Binding<Double>,
                                   range: ClosedRange<Double>, step: Double,
-                                  unit: String = " pt", scale: Double = 1) -> some View {
+                                  unit: String = " pt", scale: Double = 1, guide: MeasurementKind? = nil) -> some View {
         VStack(alignment: .leading, spacing: 5) {
             HStack {
                 Text(title)
@@ -270,12 +322,14 @@ struct SettingsView: View {
                     .monospacedDigit()
                     .foregroundStyle(.secondary)
             }
-            Slider(value: value, in: range, step: step)
-                .accessibilityLabel(title)
+            Slider(value: value, in: range, step: step, onEditingChanged: { editing in
+                if let guide { model.measurement(guide, editing: editing) }
+            })
+            .accessibilityLabel(title)
         }
     }
 
-    private func radiusControl(_ title: String, value: Binding<Double>) -> some View {
+    private func radiusControl(_ title: String, value: Binding<Double>, kind: MeasurementKind) -> some View {
         VStack(alignment: .leading, spacing: 5) {
             HStack {
                 Text(title)
@@ -284,7 +338,9 @@ struct SettingsView: View {
                     .monospacedDigit()
                     .foregroundStyle(.secondary)
             }
-            Slider(value: value, in: 0...CornerPreferences.maxRadius, step: 1)
+            Slider(value: value, in: 0...CornerPreferences.maxRadius, step: 1, onEditingChanged: { editing in
+                model.measurement(kind, editing: editing)
+            })
                 .accessibilityLabel(title)
                 .accessibilityValue("\(Int(value.wrappedValue)) points")
         }
@@ -296,10 +352,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     private let model = SettingsModel()
     private let overlay = OverlayController()
     private let harmonic = HarmonicController()
+    private let guides = RadiusGuideController()
     private var statusItem: NSStatusItem!
     private var toggleItem: NSMenuItem!
     private var harmonicItem: NSMenuItem!
     private var settingsWindow: NSWindow?
+    private var onboardingWindow: NSWindow?
 
     func applicationDidFinishLaunching(_ notification: Notification) {
         configureMenuBar()
@@ -312,12 +370,21 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         }
         harmonic.onStatus = { [weak self] status in self?.model.harmonicStatus = status }
         model.onHarmonicChange = { [weak self] in self?.syncHarmonic() }
+        model.onMeasurement = { [weak self] kind, editing in
+            guard let self else { return }
+            if editing == false { self.guides.release(kind); return }
+            self.guides.show(kind, preferences: self.model.preferences,
+                             style: self.model.harmonicStyle, holding: editing)
+        }
+        model.onGuideDismiss = { [weak self] in self?.guides.stop() }
         overlay.apply(model.preferences)
         syncMenu(model.preferences)
         syncHarmonic()
 
         NotificationCenter.default.addObserver(self, selector: #selector(displaysChanged(_:)),
             name: NSApplication.didChangeScreenParametersNotification, object: nil)
+        NotificationCenter.default.addObserver(self, selector: #selector(windowClosed(_:)),
+            name: NSWindow.willCloseNotification, object: nil)
         let workspace = NSWorkspace.shared.notificationCenter
         workspace.addObserver(self, selector: #selector(spacesChanged(_:)),
             name: NSWorkspace.activeSpaceDidChangeNotification, object: nil)
@@ -326,9 +393,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         workspace.addObserver(self, selector: #selector(willSleep(_:)),
             name: NSWorkspace.willSleepNotification, object: nil)
 
-        if !UserDefaults.standard.bool(forKey: "hasLaunched") {
-            UserDefaults.standard.set(true, forKey: "hasLaunched")
-            showSettings()
+        if !OnboardingCompletion.isComplete() {
+            showOnboarding()
         }
     }
 
@@ -372,6 +438,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         let settings = NSMenuItem(title: "Settings…", action: #selector(showSettings), keyEquivalent: ",")
         settings.target = self
         menu.addItem(settings)
+        let setup = NSMenuItem(title: "Setup…", action: #selector(showOnboarding), keyEquivalent: "")
+        setup.target = self
+        menu.addItem(setup)
         menu.addItem(.separator())
 
         let quit = NSMenuItem(title: "Quit Arco", action: #selector(quitArco), keyEquivalent: "q")
@@ -399,7 +468,33 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         showSettings()
     }
 
+    @objc private func showOnboarding() {
+        if let window = onboardingWindow, window.isVisible {
+            NSApp.activate(ignoringOtherApps: true)
+            window.makeKeyAndOrderFront(nil)
+            return
+        }
+        settingsWindow?.orderOut(nil)
+        guides.stop()
+        let controller = NSHostingController(rootView: OnboardingView(model: model) { [weak self] in
+            OnboardingCompletion.complete()
+            self?.guides.stop()
+            self?.onboardingWindow?.close()
+            self?.onboardingWindow = nil
+        })
+        let window = NSWindow(contentViewController: controller)
+        window.title = "Set up Arco"
+        window.styleMask = [.titled, .closable, .miniaturizable]
+        window.isReleasedWhenClosed = false
+        window.center()
+        onboardingWindow = window
+        NSApp.activate(ignoringOtherApps: true)
+        window.makeKeyAndOrderFront(nil)
+    }
+
     @objc private func showSettings() {
+        onboardingWindow?.orderOut(nil)
+        guides.stop()
         if settingsWindow == nil {
             let controller = NSHostingController(rootView: SettingsView(model: model))
             let window = NSWindow(contentViewController: controller)
@@ -413,11 +508,17 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         settingsWindow?.makeKeyAndOrderFront(nil)
     }
 
+    @objc private func windowClosed(_ notification: Notification) {
+        guard let window = notification.object as? NSWindow else { return }
+        if window === settingsWindow || window === onboardingWindow { guides.stop() }
+    }
+
     @objc private func displaysChanged(_ notification: Notification) {
         DispatchQueue.main.async { [weak self] in
             guard let self else { return }
             self.overlay.apply(self.model.preferences)
             self.harmonic.reconcile()
+            self.guides.refresh()
         }
     }
 
@@ -426,11 +527,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             guard let self else { return }
             self.overlay.refreshSpaces(self.model.preferences)
             self.harmonic.refreshSpaces()
+            self.guides.refresh()
         }
     }
 
     @objc private func willSleep(_ notification: Notification) {
         harmonic.sleep()
+        guides.stop()
     }
 
     @objc private func didWake(_ notification: Notification) {
@@ -449,6 +552,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         NotificationCenter.default.removeObserver(self)
         NSWorkspace.shared.notificationCenter.removeObserver(self)
         harmonic.stop()
+        guides.stop()
         overlay.removeAll()
     }
 }
@@ -461,7 +565,9 @@ enum ArcoMain {
             let geometry = GeometrySelfTests.run()
             let audio = HarmonicSelfTests.run()
             let edges = AscentGeometryTests.run()
-            exit(geometry && audio && edges ? 0 : 1)
+            let guide = RadiusGuideTests.run()
+            let setup = OnboardingTests.run()
+            exit(geometry && audio && edges && guide && setup ? 0 : 1)
         }
 
         // LaunchServices normally prevents duplicates; this also covers direct
