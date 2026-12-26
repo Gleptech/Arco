@@ -302,34 +302,47 @@ private final class DisplayGlow {
         values.reserveCapacity(geometry.sampleCount)
         var sideMax: Float = 0, cornerMax: Float = 0, acrossMax: Float = 0
         let halfArc = Double(geometry.halfArc)
+        let acrossEnabled = geometry.style.bassTravel.horizontal
+        let sideEnabled = geometry.style.bassTravel.vertical
+        let horizontalLength = Double(geometry.horizontalLength)
+        let verticalLength = Double(geometry.verticalLength)
+        // Prepare time-dependent values once per frame, not for every pixel.
+        let acrossWaves = acrossEnabled && !reduced ? pulses.compactMap { $0.acrossWave(now: now) } : []
         for index in 0..<geometry.sampleCount {
             let s = geometry.coordinate(at: index)
             let distance = abs(s)
-            let length = s >= 0 ? Double(geometry.verticalLength) : Double(geometry.horizontalLength)
-            let p = min(1, distance / length)
-            let directionEnabled = s >= 0 ? geometry.style.bassTravel.vertical : geometry.style.bassTravel.horizontal
+            let fromCenter = (s + horizontalLength) / horizontalLength
+            let sidePosition = min(1, distance / verticalLength)
+            let directionEnabled = s >= 0 ? sideEnabled : acrossEnabled
 
-            // Actual low-frequency envelope remains visible at the origin,
-            // even on sustained bass notes that have no new beat onset.
-            let cornerBass = bass * 0.59 * exp(-pow(distance / 39, 2))
+            // Sustained low frequencies stay at the origin of the selected path.
+            let cornerBass = sideEnabled ? bass * 0.59 * exp(-pow(distance / 39, 2)) : 0
+            let centerBass = acrossEnabled ? bass * 0.22 * exp(-pow((s + horizontalLength) / 48, 2)) : 0
             let localFade = pow(max(0, 1 - distance / 88), 2)
             let midWave = reduced ? 0.55 : 0.55 + 0.45 * sin(s * 0.17 - now * 4)
             let highWave = reduced ? 0.50 : 0.50 + 0.50 * sin(s * 0.40 - now * 8.2)
             let detail = localFade * max(mid * (0.29 + 0.32 * midWave),
                                              treble * (0.10 + 0.29 * highWave))
-            var traveling = 0.0
-            if !reduced && directionEnabled {
-                for pulse in pulses {
-                    traveling = max(traveling, pulse.value(at: p, now: now))
-                }
+            // Across wraps around the rounded corner, then feather-fades in
+            // the first few points of the side. No clip at the curve midpoint.
+            let cornerExit = 1 - AcrossWave.ease((s - halfArc) / 32)
+            var across = 0.0
+            for wave in acrossWaves {
+                across = max(across, wave.value(at: fromCenter) * cornerExit)
             }
-            // Across converges at the center instead of being faded before it.
-            // Sides dissolve before the opposite (unselected) edge.
-            let farFade = s >= 0 ? min(1, max(0, (1 - p) * 14)) : 1.0
-            // A disabled direction smoothly dies within the local corner,
-            // not at the contour midpoint where the two windows meet.
-            let allow = directionEnabled ? 1.0 : max(0, 1 - distance / max(1, halfArc + 10))
-            let level = Float(min(0.88, strength * max(cornerBass * allow, detail * allow, traveling) * farFade))
+            let farFade = AcrossWave.ease((1 - sidePosition) * 14)
+            let sideEntry = 1 - AcrossWave.ease(-s / max(12, halfArc + 10))
+            var side = 0.0
+            if !reduced && sideEnabled && sideEntry > 0 {
+                for pulse in pulses {
+                    side = max(side, pulse.value(at: max(0, s) / verticalLength, now: now))
+                }
+                side *= sideEntry * farFade
+            }
+            // Local details remain softly attached to the chosen corners.
+            let allow = directionEnabled ? 1.0 : 1 - AcrossWave.ease(distance / max(1, halfArc + 10))
+            let localLevel = max(cornerBass * sideEntry, detail * allow) * (s >= 0 ? farFade : 1)
+            let level = Float(min(0.88, strength * max(localLevel, centerBass, across, side)))
             values.append(level)
             if s > halfArc { sideMax = max(sideMax, level) }
             else if s < -halfArc { acrossMax = max(acrossMax, level) }
@@ -525,10 +538,9 @@ final class HarmonicController: NSObject {
             seen = reading.serial
             if !reduced && reading.serial != 0 {
                 pulses.append(AscentPulse(birth: now, impact: reading.impact))
-                if pulses.count > 6 { pulses.removeFirst(pulses.count - 6) }
             }
         }
-        pulses.removeAll { now - $0.birth >= $0.duration }
+        pulses.removeAll { now - $0.birth >= $0.lifetime }
         if reduced { pulses.removeAll() }
         for display in displays.values {
             display.update(pulses: pulses, bass: bass, mid: mid, treble: treble, now: now,
