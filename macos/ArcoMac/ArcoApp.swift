@@ -51,6 +51,21 @@ final class SettingsModel: ObservableObject {
             appearanceChanged()
         }
     }
+    @Published var harmonicMode: HarmonicMode {
+        didSet { defaults.set(harmonicMode.rawValue, forKey: "harmonicMode"); appearanceChanged() }
+    }
+    @Published var harmonicProfile: HarmonicProfile {
+        didSet { defaults.set(harmonicProfile.rawValue, forKey: "harmonicProfile"); appearanceChanged() }
+    }
+    @Published var harmonicResponsiveness: Double {
+        didSet { defaults.set(harmonicResponsiveness, forKey: "harmonicResponsiveness"); appearanceChanged() }
+    }
+    @Published var harmonicSideReach: Double {
+        didSet { defaults.set(harmonicSideReach, forKey: "harmonicSideReach"); appearanceChanged() }
+    }
+    @Published var harmonicDiffusion: Double {
+        didSet { defaults.set(harmonicDiffusion, forKey: "harmonicDiffusion"); appearanceChanged() }
+    }
     @Published var guidesEnabled: Bool {
         didSet {
             defaults.set(guidesEnabled, forKey: "measurementGuides")
@@ -81,6 +96,11 @@ final class SettingsModel: ObservableObject {
             "harmonicInset": HarmonicStyle.defaultInset,
             "harmonicBloom": HarmonicStyle.defaultBloom,
             "harmonicBassTravel": HarmonicBassTravel.both.rawValue,
+            "harmonicMode": HarmonicMode.ascent.rawValue,
+            "harmonicProfile": HarmonicProfile.adaptive.rawValue,
+            "harmonicResponsiveness": 0.45,
+            "harmonicSideReach": 0.75,
+            "harmonicDiffusion": 0.65,
             "measurementGuides": true
         ])
         let savedIntensity = defaults.double(forKey: "harmonicIntensity")
@@ -94,6 +114,15 @@ final class SettingsModel: ObservableObject {
         harmonicInset = savedStyle.inset
         harmonicBloom = savedStyle.bloom
         harmonicBassTravel = savedStyle.bassTravel
+        harmonicMode = HarmonicMode(rawValue: defaults.string(forKey: "harmonicMode") ?? "") ?? .ascent
+        let savedTuning = IntelligenceTuning(profile: HarmonicProfile(rawValue: defaults.string(forKey: "harmonicProfile") ?? "") ?? .adaptive,
+            responsiveness: defaults.double(forKey: "harmonicResponsiveness"),
+            sideReach: defaults.double(forKey: "harmonicSideReach"),
+            diffusion: defaults.double(forKey: "harmonicDiffusion")).normalized
+        harmonicProfile = savedTuning.profile
+        harmonicResponsiveness = savedTuning.responsiveness
+        harmonicSideReach = savedTuning.sideReach
+        harmonicDiffusion = savedTuning.diffusion
         guidesEnabled = defaults.bool(forKey: "measurementGuides")
     }
 
@@ -109,6 +138,11 @@ final class SettingsModel: ObservableObject {
     var harmonicStyle: HarmonicStyle {
         HarmonicStyle(position: harmonicPosition, inset: harmonicInset, bloom: harmonicBloom,
                       bassTravel: harmonicBassTravel).normalized
+    }
+
+    var intelligenceTuning: IntelligenceTuning {
+        IntelligenceTuning(profile: harmonicProfile, responsiveness: harmonicResponsiveness,
+                           sideReach: harmonicSideReach, diffusion: harmonicDiffusion).normalized
     }
 
     func resetPlacement() {
@@ -258,7 +292,7 @@ struct SettingsView: View {
 
     private var harmonicSettings: some View {
         VStack(alignment: .leading, spacing: 15) {
-            Toggle("Harmonic Ascent", isOn: $model.harmonicEnabled)
+            Toggle("Harmonic visualizer", isOn: $model.harmonicEnabled)
                 .toggleStyle(.switch)
                 .fontWeight(.medium)
             Text(model.harmonicStatus)
@@ -281,22 +315,45 @@ struct SettingsView: View {
             }
 
             HStack {
-                Text("Bass travel")
+                Text("Motion")
                 Spacer()
-                Picker("Bass travel", selection: $model.harmonicBassTravel) {
-                    ForEach(HarmonicBassTravel.allCases) { direction in
-                        Text(direction.rawValue).tag(direction)
-                    }
+                Picker("Motion", selection: $model.harmonicMode) {
+                    ForEach(HarmonicMode.allCases) { Text($0.rawValue).tag($0) }
                 }
-                .pickerStyle(.segmented)
-                .labelsHidden()
-                .frame(width: 215)
-                .accessibilityLabel("Bass travel direction")
+                .pickerStyle(.segmented).labelsHidden().frame(width: 215)
             }
-            Text(model.harmonicBassTravel == .across ? "Center out · bass follows the selected edge" :
-                 model.harmonicBassTravel == .both ? "Center out + corner-to-side travel" : "Corners out · bass travels along the sides")
-                .font(.caption)
-                .foregroundStyle(.secondary)
+            if model.harmonicMode == .intelligence {
+                Text("Harmonic Intelligence")
+                    .font(.subheadline.weight(.medium))
+                Picker("Motion personality", selection: $model.harmonicProfile) {
+                    ForEach(HarmonicProfile.allCases) { Text($0.rawValue).tag($0) }
+                }
+                .pickerStyle(.segmented).labelsHidden()
+                appearanceSlider("Responsiveness", value: $model.harmonicResponsiveness,
+                                 range: 0...1, step: 0.05, unit: "%", scale: 100)
+                appearanceSlider("Maximum side reach", value: $model.harmonicSideReach,
+                                 range: 0...1, step: 0.05, unit: "%", scale: 100)
+                appearanceSlider("Silk diffusion", value: $model.harmonicDiffusion,
+                                 range: 0...1, step: 0.05, unit: "%", scale: 100)
+            } else {
+                HStack {
+                    Text("Bass travel")
+                    Spacer()
+                    Picker("Bass travel", selection: $model.harmonicBassTravel) {
+                        ForEach(HarmonicBassTravel.allCases) { direction in
+                            Text(direction.rawValue).tag(direction)
+                        }
+                    }
+                    .pickerStyle(.segmented)
+                    .labelsHidden()
+                    .frame(width: 215)
+                    .accessibilityLabel("Bass travel direction")
+                }
+                Text(model.harmonicBassTravel == .across ? "Center out · bass follows the selected edge" :
+                     model.harmonicBassTravel == .both ? "Center out + corner-to-side travel" : "Corners out · bass travels along the sides")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+            }
             appearanceSlider("Intensity", value: $model.harmonicIntensity,
                              range: 0...1, step: 0.05, unit: "%", scale: 100)
             appearanceSlider("Edge inset", value: $model.harmonicInset,
@@ -462,9 +519,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     @objc private func toggleHarmonic() { model.harmonicEnabled.toggle() }
 
     private func syncHarmonic() {
+        harmonicItem.title = model.harmonicMode == .intelligence ? "Harmonic Intelligence" : "Harmonic Ascent"
         harmonicItem.state = model.harmonicEnabled ? .on : .off
         harmonic.configure(enabled: model.harmonicEnabled, intensity: model.harmonicIntensity,
-                           style: model.harmonicStyle, preferences: model.preferences)
+                           style: model.harmonicStyle, preferences: model.preferences,
+                           mode: model.harmonicMode, tuning: model.intelligenceTuning)
     }
 
     @objc private func showHarmonicSettings() {
