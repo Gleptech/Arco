@@ -220,11 +220,23 @@ struct OnboardingView: View {
                 }.pickerStyle(.segmented).labelsHidden().frame(width: 160)
             }
             HStack {
-                Text("Bass travel")
+                Text("Motion")
                 Spacer()
-                Picker("Bass travel", selection: $model.harmonicBassTravel) {
-                    ForEach(HarmonicBassTravel.allCases) { Text($0.rawValue).tag($0) }
+                Picker("Motion", selection: $model.harmonicMode) {
+                    ForEach(HarmonicMode.allCases) { Text($0.rawValue).tag($0) }
                 }.pickerStyle(.segmented).labelsHidden().frame(width: 210)
+            }
+            if model.harmonicMode == .ascent {
+                HStack {
+                    Text("Bass travel")
+                    Spacer()
+                    Picker("Bass travel", selection: $model.harmonicBassTravel) {
+                        ForEach(HarmonicBassTravel.allCases) { Text($0.rawValue).tag($0) }
+                    }.pickerStyle(.segmented).labelsHidden().frame(width: 210)
+                }
+            } else {
+                Text("Adaptive center-out motion follows bass energy and carries it around the corners.")
+                    .font(.caption).foregroundStyle(.secondary)
             }
             sizeSlider("Intensity", value: $model.harmonicIntensity, range: 0...1, kind: nil, scale: 100, suffix: "%")
             sizeSlider("Bloom width", value: $model.harmonicBloom, range: 2...12, kind: .bloom)
