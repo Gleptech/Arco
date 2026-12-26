@@ -293,6 +293,10 @@ struct SettingsView: View {
                 .frame(width: 215)
                 .accessibilityLabel("Bass travel direction")
             }
+            Text(model.harmonicBassTravel == .across ? "Center out · bass follows the selected edge" :
+                 model.harmonicBassTravel == .both ? "Center out + corner-to-side travel" : "Corners out · bass travels along the sides")
+                .font(.caption)
+                .foregroundStyle(.secondary)
             appearanceSlider("Intensity", value: $model.harmonicIntensity,
                              range: 0...1, step: 0.05, unit: "%", scale: 100)
             appearanceSlider("Edge inset", value: $model.harmonicInset,
