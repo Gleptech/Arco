@@ -10,6 +10,8 @@
         A00000000000000000000003 /* OverlayController.swift in Sources */ = {isa = PBXBuildFile; fileRef = B00000000000000000000003 /* OverlayController.swift */; };
         A00000000000000000000004 /* HarmonicAudio.swift in Sources */ = {isa = PBXBuildFile; fileRef = B00000000000000000000006 /* HarmonicAudio.swift */; };
         A00000000000000000000005 /* HarmonicAscent.swift in Sources */ = {isa = PBXBuildFile; fileRef = B00000000000000000000007 /* HarmonicAscent.swift */; };
+        A00000000000000000000006 /* RadiusGuide.swift in Sources */ = {isa = PBXBuildFile; fileRef = B00000000000000000000008 /* RadiusGuide.swift */; };
+        A00000000000000000000007 /* Onboarding.swift in Sources */ = {isa = PBXBuildFile; fileRef = B00000000000000000000009 /* Onboarding.swift */; };
 /* End PBXBuildFile section */
 
 /* Begin PBXFileReference section */
@@ -20,6 +22,8 @@
         B00000000000000000000005 /* Arco.app */ = {isa = PBXFileReference; explicitFileType = wrapper.application; includeInIndex = 0; path = Arco.app; sourceTree = BUILT_PRODUCTS_DIR; };
         B00000000000000000000006 /* HarmonicAudio.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = HarmonicAudio.swift; sourceTree = "<group>"; };
         B00000000000000000000007 /* HarmonicAscent.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = HarmonicAscent.swift; sourceTree = "<group>"; };
+        B00000000000000000000008 /* RadiusGuide.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = RadiusGuide.swift; sourceTree = "<group>"; };
+        B00000000000000000000009 /* Onboarding.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = Onboarding.swift; sourceTree = "<group>"; };
 /* End PBXFileReference section */
 
 /* Begin PBXFrameworksBuildPhase section */
@@ -28,7 +32,7 @@
 
 /* Begin PBXGroup section */
         D00000000000000000000001 = {isa = PBXGroup; children = (D00000000000000000000002 /* ArcoMac */, D00000000000000000000003 /* Products */); sourceTree = "<group>"; };
-        D00000000000000000000002 /* ArcoMac */ = {isa = PBXGroup; children = (B00000000000000000000001, B00000000000000000000002, B00000000000000000000003, B00000000000000000000006, B00000000000000000000007, B00000000000000000000004); path = ArcoMac; sourceTree = "<group>"; };
+        D00000000000000000000002 /* ArcoMac */ = {isa = PBXGroup; children = (B00000000000000000000001, B00000000000000000000002, B00000000000000000000003, B00000000000000000000006, B00000000000000000000007, B00000000000000000000008, B00000000000000000000009, B00000000000000000000004); path = ArcoMac; sourceTree = "<group>"; };
         D00000000000000000000003 /* Products */ = {isa = PBXGroup; children = (B00000000000000000000005); name = Products; sourceTree = "<group>"; };
 /* End PBXGroup section */
 
@@ -71,7 +75,7 @@
         C00000000000000000000002 /* Sources */ = {
             isa = PBXSourcesBuildPhase;
             buildActionMask = 2147483647;
-            files = (A00000000000000000000001, A00000000000000000000002, A00000000000000000000003, A00000000000000000000004, A00000000000000000000005);
+            files = (A00000000000000000000001, A00000000000000000000002, A00000000000000000000003, A00000000000000000000004, A00000000000000000000005, A00000000000000000000006, A00000000000000000000007);
             runOnlyForDeploymentPostprocessing = 0;
         };
 /* End PBXSourcesBuildPhase section */
