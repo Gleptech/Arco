@@ -2,34 +2,68 @@ import AppKit
 import CoreGraphics
 import CoreAudio
 
-struct AscentGeometry: Equatable {
-    static let edgeWidth: CGFloat = 3
-    let screen: CGRect
-    let radius: CGFloat
-    let topClearance: CGFloat
+enum HarmonicPosition: String, CaseIterable, Identifiable, Hashable {
+    case bottom = "Bottom"
+    case top = "Top"
+    var id: Self { self }
+    var isTop: Bool { self == .top }
+}
 
-    init(screen: CGRect, preferences: CornerPreferences) {
+struct HarmonicStyle: Equatable {
+    static let defaultBloom = 7.0
+    static let defaultInset = 2.0
+    var position: HarmonicPosition = .bottom
+    var inset: Double = HarmonicStyle.defaultInset
+    var bloom: Double = HarmonicStyle.defaultBloom
+
+    var normalized: HarmonicStyle {
+        var value = self
+        value.inset = inset.isFinite ? min(12, max(0, inset)) : Self.defaultInset
+        value.bloom = bloom.isFinite ? min(12, max(2, bloom)) : Self.defaultBloom
+        return value
+    }
+}
+
+struct AscentGeometry: Equatable {
+    let screen: CGRect
+    let style: HarmonicStyle
+    let radius: CGFloat
+    let farClearance: CGFloat
+
+    init(screen: CGRect, preferences: CornerPreferences,
+         style requested: HarmonicStyle = HarmonicStyle(), builtIn: Bool = true) {
         self.screen = screen
-        radius = preferences.enabled
-            ? DisplayCorner.bottomLeft.frame(in: screen, radius: preferences.radius(for: .bottomLeft)).width
-            : 0
-        // Leave the factory top corners/menu-bar edge untouched, even at top=0.
-        topClearance = min(screen.height / 3, max(28, preferences.enabled ? CGFloat(preferences.top) + 5 : 28))
+        style = requested.normalized
+        let bottom = preferences.enabled ? CGFloat(preferences.bottom) : 0
+        let configuredTop = preferences.enabled ? CGFloat(preferences.top) : 0
+        // Native top corners on built-in screens already have curvature; use
+        // the calibrated lower radius when the software top mask is disabled.
+        let top = configuredTop > 0 ? configuredTop : (builtIn ? CGFloat(preferences.bottom) : 0)
+        let anchorRadius = style.position.isTop ? top : bottom
+        let minimum = CGFloat(style.inset + style.bloom + 1)
+        radius = min(screen.width / 2, screen.height / 2, max(anchorRadius, minimum))
+        let opposingRadius = style.position.isTop ? bottom : top
+        let clearance: CGFloat = style.position.isTop ? 18 : 28
+        farClearance = min(screen.height / 3, max(clearance, opposingRadius + 5))
     }
 
-    var lowerBoundary: CGFloat { max(radius, Self.edgeWidth) }
+    var isTop: Bool { style.position.isTop }
+    var width: CGFloat { CGFloat(style.bloom) }
+    var inset: CGFloat { CGFloat(style.inset) }
+    var centerOffset: CGFloat { inset + width / 2 }
 
     func sideFrame(right: Bool) -> CGRect {
-        CGRect(x: right ? screen.maxX - Self.edgeWidth : screen.minX,
-               y: screen.minY + lowerBoundary,
-               width: Self.edgeWidth,
-               height: max(0, screen.height - lowerBoundary - topClearance))
+        let x = right ? screen.maxX - inset - width : screen.minX + inset
+        let y = isTop ? screen.minY + farClearance : screen.minY + radius
+        return CGRect(x: x, y: y, width: width,
+                      height: max(0, screen.height - radius - farClearance))
     }
 
     func cornerFrame(right: Bool) -> CGRect {
-        let width = min(radius + 18, screen.width / 2)
-        return CGRect(x: right ? screen.maxX - width : screen.minX, y: screen.minY,
-                      width: width, height: lowerBoundary)
+        let w = min(radius + 18 + width / 2, screen.width / 2)
+        return CGRect(x: right ? screen.maxX - w : screen.minX,
+                      y: isTop ? screen.maxY - radius : screen.minY,
+                      width: w, height: radius)
     }
 }
 
@@ -66,15 +100,25 @@ private final class GlowPanel: NSPanel {
 @MainActor
 private final class SideGlowView: NSView {
     let right: Bool
+    private var topOrigin: Bool
+    private var inset: CGFloat
     private var values: [CGFloat] = []
     override var isOpaque: Bool { false }
 
-    init(frame: CGRect, right: Bool) {
+    init(frame: CGRect, right: Bool, geometry: AscentGeometry) {
         self.right = right
+        topOrigin = geometry.isTop
+        inset = geometry.inset
         super.init(frame: CGRect(origin: .zero, size: frame.size))
         autoresizingMask = [.width, .height]
     }
     required init?(coder: NSCoder) { return nil }
+
+    func configure(_ geometry: AscentGeometry) {
+        topOrigin = geometry.isTop
+        inset = geometry.inset
+        needsDisplay = true
+    }
 
     func update(_ samples: [CGFloat]) {
         values = samples
@@ -89,32 +133,39 @@ private final class SideGlowView: NSView {
         components.reserveCapacity(values.count * 2)
         for opacity in values {
             components.append(1) // grayscale white only
-            components.append(min(max(opacity, 0), 0.72))
+            components.append(min(max(opacity, 0), 0.85))
         }
         let space = CGColorSpaceCreateDeviceGray()
         guard let gradient = CGGradient(colorSpace: space, colorComponents: components,
                                         locations: nil, count: values.count) else { return }
-        // Six half-point strips make a soft cross-edge falloff, with no light
-        // outside the physical 3-point window. No additive blending or bloom.
-        let profile: [CGFloat] = [1.0, 0.77, 0.49, 0.25, 0.09, 0.015]
-        let w = bounds.width / CGFloat(profile.count)
-        let start = CGPoint(x: bounds.midX, y: bounds.minY)
-        let end = CGPoint(x: bounds.midX, y: bounds.maxY)
-        for i in 0..<profile.count {
-            let x = right ? bounds.maxX - w * CGFloat(i + 1) : bounds.minX + w * CGFloat(i)
-            ctx.saveGState()
-            ctx.clip(to: CGRect(x: x, y: bounds.minY, width: w, height: bounds.height))
-            ctx.setAlpha(profile[i])
-            ctx.drawLinearGradient(gradient, start: start, end: end, options: [])
-            ctx.restoreGState()
-        }
+
+        // Multiply the lengthwise audio envelope by a continuous widthwise
+        // alpha gradient. A transparent border on either side of an inset
+        // strip avoids a visible hard seam. The panel bounds cap the bloom.
+        let profile: [CGFloat] = inset > 0
+            ? [1, 0, 1, 0.55, 1, 1, 1, 0.36, 1, 0]
+            : [1, 0.90, 1, 1, 1, 0.68, 1, 0.24, 1, 0]
+        guard let cross = CGGradient(colorSpace: space, colorComponents: profile,
+                                     locations: [0, 0.23, 0.48, 0.76, 1], count: 5) else { return }
+        let start = CGPoint(x: bounds.midX, y: topOrigin ? bounds.maxY : bounds.minY)
+        let end = CGPoint(x: bounds.midX, y: topOrigin ? bounds.minY : bounds.maxY)
+        let outer = CGPoint(x: right ? bounds.maxX : bounds.minX, y: bounds.midY)
+        let inner = CGPoint(x: right ? bounds.minX : bounds.maxX, y: bounds.midY)
+        ctx.saveGState()
+        ctx.beginTransparencyLayer(auxiliaryInfo: nil)
+        ctx.drawLinearGradient(gradient, start: start, end: end, options: [])
+        ctx.setBlendMode(.destinationIn)
+        ctx.drawLinearGradient(cross, start: outer, end: inner, options: [])
+        ctx.setBlendMode(.normal)
+        ctx.endTransparencyLayer()
+        ctx.restoreGState()
     }
 }
 
 @MainActor
 private final class CornerGlowView: NSView {
     let right: Bool
-    let radius: CGFloat
+    private var geometry: AscentGeometry
     private var bass = 0.0
     private var mid = 0.0
     private var treble = 0.0
@@ -123,13 +174,18 @@ private final class CornerGlowView: NSView {
     private var reduced = false
     override var isOpaque: Bool { false }
 
-    init(frame: CGRect, radius: CGFloat, right: Bool) {
-        self.radius = radius
+    init(frame: CGRect, geometry: AscentGeometry, right: Bool) {
+        self.geometry = geometry
         self.right = right
         super.init(frame: CGRect(origin: .zero, size: frame.size))
         autoresizingMask = [.width, .height]
     }
     required init?(coder: NSCoder) { return nil }
+
+    func configure(_ geometry: AscentGeometry) {
+        self.geometry = geometry
+        needsDisplay = true
+    }
 
     func update(bass: Double, mid: Double, treble: Double, time: Double, strength: Double, reduced: Bool) {
         self.bass = bass
@@ -142,8 +198,8 @@ private final class CornerGlowView: NSView {
     }
 
     private func point(_ p: CGFloat) -> CGPoint {
-        let r = max(0, radius)
-        let inside: CGFloat = 0.7
+        let r = max(0, geometry.radius)
+        let inside = geometry.centerOffset
         let curve = max(0, r - inside)
         let arc = curve * .pi / 2
         let distance = p * (arc + 14)
@@ -157,7 +213,7 @@ private final class CornerGlowView: NSView {
     override func draw(_ dirtyRect: NSRect) {
         guard let ctx = NSGraphicsContext.current?.cgContext else { return }
         ctx.clear(bounds)
-        let power = min(0.65, strength * max(bass * 0.48, mid * 0.72, treble * 0.43))
+        let power = min(0.78, strength * max(bass * 0.65, mid * 0.94, treble * 0.58))
         guard power > 0.002 else { return }
 
         ctx.saveGState()
@@ -166,18 +222,24 @@ private final class CornerGlowView: NSView {
             ctx.translateBy(x: bounds.width, y: 0)
             ctx.scaleBy(x: -1, y: 1)
         }
+        if geometry.isTop {
+            ctx.translateBy(x: 0, y: bounds.height)
+            ctx.scaleBy(x: 1, y: -1)
+        }
         let contour = CGMutablePath()
         contour.move(to: point(0))
         for i in 1...48 { contour.addLine(to: point(CGFloat(i) / 48)) }
 
         // The curve is a narrow stroke plus an opacity gradient along its
-        // short bottom-edge tail. All highlights are clipped to that stroke.
+        // short horizontal tail. All highlights are clipped to that stroke.
         let space = CGColorSpaceCreateDeviceGray()
         let colors: [CGFloat] = [1, CGFloat(power), 1, CGFloat(power * 0.82), 1, 0]
         if let gradient = CGGradient(colorSpace: space, colorComponents: colors,
                                      locations: [0, 0.65, 1], count: 3) {
-            let widths: [CGFloat] = [2.6, 1.6, 0.7]
-            let alphas: [CGFloat] = [0.20, 0.34, 0.48]
+            // Closely-spaced opacity layers soften the cross-curve falloff;
+            // the outermost layer is faint, and the center stays diffuse.
+            let widths: [CGFloat] = [1, 0.84, 0.67, 0.50, 0.33, 0.17].map { $0 * geometry.width }
+            let alphas: [CGFloat] = [0.06, 0.10, 0.16, 0.23, 0.29, 0.36]
             for i in 0..<widths.count {
                 ctx.saveGState()
                 ctx.addPath(contour)
@@ -188,7 +250,7 @@ private final class CornerGlowView: NSView {
                 ctx.clip()
                 ctx.setAlpha(alphas[i])
                 ctx.drawLinearGradient(gradient, start: CGPoint(x: 0, y: 0),
-                    end: CGPoint(x: bounds.maxX - 2, y: 0), options: [.drawsBeforeStartLocation])
+                    end: CGPoint(x: min(bounds.maxX, max(geometry.centerOffset, geometry.radius) + 14), y: 0), options: [.drawsBeforeStartLocation])
                 ctx.restoreGState()
             }
         }
@@ -198,7 +260,7 @@ private final class CornerGlowView: NSView {
         if !reduced {
             ctx.saveGState()
             ctx.addPath(contour)
-            ctx.setLineWidth(2.6)
+            ctx.setLineWidth(geometry.width)
             ctx.setLineCap(.round)
             ctx.setLineJoin(.round)
             ctx.replacePathWithStrokedPath()
@@ -206,7 +268,7 @@ private final class CornerGlowView: NSView {
             for (level, speed, spread) in [(mid, 2.1, 8.0), (treble, 5.1, 4.0)] {
                 let phase = 0.22 + 0.22 * sin(time * speed + (right ? 0.4 : 0))
                 let center = point(CGFloat(phase))
-                let opacity = CGFloat(min(0.35, level * strength * 0.25))
+                let opacity = CGFloat(min(0.38, level * strength * 0.32))
                 let samples: [CGFloat] = [1, opacity, 1, 0]
                 if let highlight = CGGradient(colorSpace: space, colorComponents: samples,
                                               locations: nil, count: 2) {
@@ -221,7 +283,7 @@ private final class CornerGlowView: NSView {
 
 @MainActor
 private final class DisplayGlow {
-    let geometry: AscentGeometry
+    private(set) var geometry: AscentGeometry
     private var leftSide: GlowPanel?
     private var rightSide: GlowPanel?
     private var leftCorner: GlowPanel?
@@ -229,25 +291,44 @@ private final class DisplayGlow {
 
     init(geometry: AscentGeometry) {
         self.geometry = geometry
+        configure(geometry)
+    }
+
+    func configure(_ geometry: AscentGeometry) {
+        self.geometry = geometry
         for right in [false, true] {
-            let frame = geometry.sideFrame(right: right)
-            if !frame.isEmpty {
-                let panel = GlowPanel(frame: frame, view: SideGlowView(frame: frame, right: right))
-                if right { rightSide = panel } else { leftSide = panel }
+            let sideFrame = geometry.sideFrame(right: right)
+            var side = right ? rightSide : leftSide
+            if sideFrame.isEmpty {
+                side?.close()
+                side = nil
+            } else if let panel = side {
+                (panel.contentView as? SideGlowView)?.configure(geometry)
+                if panel.frame != sideFrame { panel.setFrame(sideFrame, display: true) }
+            } else {
+                side = GlowPanel(frame: sideFrame, view: SideGlowView(frame: sideFrame, right: right, geometry: geometry))
             }
-            let corner = geometry.cornerFrame(right: right)
-            if !corner.isEmpty {
-                let panel = GlowPanel(frame: corner,
-                    view: CornerGlowView(frame: corner, radius: geometry.radius, right: right))
-                if right { rightCorner = panel } else { leftCorner = panel }
+            if right { rightSide = side } else { leftSide = side }
+
+            let cornerFrame = geometry.cornerFrame(right: right)
+            var corner = right ? rightCorner : leftCorner
+            if cornerFrame.isEmpty {
+                corner?.close()
+                corner = nil
+            } else if let panel = corner {
+                (panel.contentView as? CornerGlowView)?.configure(geometry)
+                if panel.frame != cornerFrame { panel.setFrame(cornerFrame, display: true) }
+            } else {
+                corner = GlowPanel(frame: cornerFrame, view: CornerGlowView(frame: cornerFrame, geometry: geometry, right: right))
             }
+            if right { rightCorner = corner } else { leftCorner = corner }
         }
     }
 
     func update(pulses: [AscentPulse], bass: Double, mid: Double, treble: Double,
                 now: Double, intensity: Double, reduced: Bool) {
         let height = Double(geometry.sideFrame(right: false).height)
-        let strength = intensity * 0.72
+        let strength = min(0.85, intensity * 1.35)
         // Do not rasterize anything during silence or a zero-intensity session.
         if strength == 0 || (pulses.isEmpty && max(bass, mid, treble) < 0.003) {
             for panel in [leftSide, rightSide, leftCorner, rightCorner].compactMap({ $0 }) {
@@ -263,11 +344,11 @@ private final class DisplayGlow {
             for i in 0..<n {
                 let p = Double(i) / Double(n - 1)
                 let y = p * height
-                let fade = pow(max(0, 1 - y / 70), 2)
-                let bassOrigin = bass * 0.20 * pow(max(0, 1 - y / 20), 2)
+                let fade = pow(max(0, 1 - y / 85), 2)
+                let bassOrigin = bass * 0.30 * pow(max(0, 1 - y / 26), 2)
                 let midMovement = reduced ? 0.5 : 0.5 + 0.5 * sin(y * 0.19 - now * 4.0)
                 let highMovement = reduced ? 0.5 : 0.5 + 0.5 * sin(y * 0.43 - now * 8.5)
-                let detail = fade * (mid * (0.24 + 0.20 * midMovement) + treble * (0.07 + 0.16 * highMovement))
+                let detail = fade * (mid * (0.32 + 0.22 * midMovement) + treble * (0.12 + 0.21 * highMovement))
                 var traveling = 0.0
                 if !reduced {
                     // Maximum, never additive, so successive hits cannot turn
@@ -276,8 +357,8 @@ private final class DisplayGlow {
                         traveling = max(traveling, pulse.value(at: p, now: now))
                     }
                 }
-                let fadeAtTop = min(1, max(0, (1 - p) * 14))
-                values.append(CGFloat(min(0.72, strength * max(bassOrigin, detail, traveling) * fadeAtTop)))
+                let fadeAtEnd = min(1, max(0, (1 - p) * 14))
+                values.append(CGFloat(min(0.85, strength * max(bassOrigin, detail, traveling) * fadeAtEnd)))
             }
             let visible = (values.max() ?? 0) > 0.003
             for panel in sidePanels {
@@ -318,16 +399,21 @@ final class HarmonicController: NSObject {
     private var bass = 0.0, mid = 0.0, treble = 0.0
     private var lastTick = 0.0
     private var enabled = false
-    private var intensity = 0.25
+    private var intensity = 0.40
+    private var style = HarmonicStyle()
     private var preferences = CornerPreferences()
     private var lastStatus = ""
     private var sleeping = false
     private var routeListener: AudioObjectPropertyListenerBlock?
 
-    func configure(enabled requested: Bool, intensity value: Double, preferences: CornerPreferences) {
+    func configure(enabled requested: Bool, intensity value: Double, style requestedStyle: HarmonicStyle,
+                   preferences: CornerPreferences) {
         let changed = requested != enabled
         enabled = requested
-        intensity = value.isFinite ? min(max(value, 0), 1) : 0.25
+        intensity = value.isFinite ? min(max(value, 0), 1) : 0.40
+        let newStyle = requestedStyle.normalized
+        if style.position != newStyle.position { pulses.removeAll() }
+        style = newStyle
         self.preferences = preferences
         if !enabled {
             if changed { endCapture() }
@@ -404,14 +490,18 @@ final class HarmonicController: NSObject {
             guard let number = screen.deviceDescription[NSDeviceDescriptionKey("NSScreenNumber")] as? NSNumber else { continue }
             let id = CGDirectDisplayID(number.uint32Value)
             if !preferences.externalDisplays && CGDisplayIsBuiltin(id) == 0 { continue }
-            desired[id] = AscentGeometry(screen: screen.frame, preferences: preferences)
+            desired[id] = AscentGeometry(screen: screen.frame, preferences: preferences, style: style,
+                                          builtIn: CGDisplayIsBuiltin(id) != 0)
         }
         for id in Array(displays.keys) where desired[id] == nil {
             displays.removeValue(forKey: id)?.close()
         }
         for (id, geometry) in desired where displays[id]?.geometry != geometry {
-            displays.removeValue(forKey: id)?.close()
-            displays[id] = DisplayGlow(geometry: geometry)
+            if let existing = displays[id] {
+                existing.configure(geometry)
+            } else {
+                displays[id] = DisplayGlow(geometry: geometry)
+            }
         }
     }
 
@@ -486,14 +576,26 @@ final class HarmonicController: NSObject {
 enum AscentGeometryTests {
     static func run() -> Bool {
         let screen = CGRect(x: -1440, y: -120, width: 1440, height: 900)
-        let g = AscentGeometry(screen: screen, preferences: CornerPreferences())
+        let preferences = CornerPreferences()
+        let g = AscentGeometry(screen: screen, preferences: preferences)
         let left = g.sideFrame(right: false), right = g.sideFrame(right: true)
+        let old = AscentGeometry(screen: screen, preferences: preferences,
+                                 style: HarmonicStyle(position: .bottom, inset: 0, bloom: 3))
+        let top = AscentGeometry(screen: screen, preferences: preferences,
+                                 style: HarmonicStyle(position: .top, inset: 4, bloom: 10))
+        let clamped = HarmonicStyle(position: .bottom, inset: 100, bloom: 50).normalized
         let checks: [(Bool, String)] = [
-            (left.width == 3 && right.width == 3, "side glow never wider than 3 pt"),
-            (left.minX == screen.minX && right.maxX == screen.maxX, "strips at physical edges"),
-            (left.maxY <= screen.maxY - 28, "top edge remains untouched"),
-            (left.minY == screen.minY + 17, "ascent follows calibrated radius"),
-            (g.cornerFrame(right: false).width < 40, "short bottom corner region only")
+            (left.width == 7 && right.width == 7, "adjustable default bloom is 7 pt"),
+            (left.minX == screen.minX + 2 && right.maxX == screen.maxX - 2, "symmetric edge offsets"),
+            (left.maxY <= screen.maxY - 28, "opposite top edge remains untouched"),
+            (left.minY == screen.minY + 17, "bottom ascent follows calibrated radius"),
+            (g.cornerFrame(right: false).width < 42, "short corner tail only"),
+            (old.sideFrame(right: false).minX == screen.minX && old.width == 3, "original edge placement selectable"),
+            (top.cornerFrame(right: false).maxY == screen.maxY, "top origin anchored to display"),
+            (top.sideFrame(right: false).maxY == screen.maxY - top.radius, "top-origin side begins at curve"),
+            (top.sideFrame(right: false).minY >= screen.minY + 18, "top origin stops before opposite corner"),
+            (clamped.inset == 12 && clamped.bloom == 12, "bounded inset and bloom"),
+            (top.sideFrame(right: true).maxX == screen.maxX - 4, "mirrored top right offset")
         ]
         var ok = true
         for (result, name) in checks {
