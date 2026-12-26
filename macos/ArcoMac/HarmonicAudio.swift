@@ -297,13 +297,54 @@ final class SystemAudioTap: AudioCaptureSession {
     deinit { stop() }
 }
 
-/// Each transient travels upward; peak determines distance, not color or width.
-/// No forward movement is fabricated while the input is silent.
+/// A continuous center-out field evaluated along the same rounded edge contour.
+struct AcrossWave {
+    let front: Double
+    let width: Double
+    let opacity: Double
+
+    static func ease(_ value: Double) -> Double {
+        let t = min(1, max(0, value))
+        return t * t * (3 - 2 * t)
+    }
+
+    private func lobe(_ distance: Double) -> Double {
+        let u = distance / width
+        let x = max(0, 1 - u * u)
+        return x * x * x
+    }
+
+    func value(at position: Double) -> Double {
+        // A single even field, not two animations joined at x = 0.
+        // Smooth union prevents doubling as the initial lobes overlap.
+        let a = lobe(position - front)
+        let b = lobe(position + front)
+        return opacity * (a + b - a * b)
+    }
+}
+
+/// Each real bass transient can drive a side ascent and/or a center-out wave.
 struct AscentPulse {
     let birth: Double
     let impact: Double
     var reach: Double { min(1, max(0.2, 0.12 + impact * 0.94)) }
     var duration: Double { 0.36 + reach * 0.50 }
+    var acrossTravel: Double { 0.40 + reach * 0.36 }
+    var acrossDuration: Double { acrossTravel + 0.29 }
+    var lifetime: Double { max(duration, acrossDuration) }
+
+    func acrossWave(now: Double) -> AcrossWave? {
+        let elapsed = now - birth
+        guard elapsed >= 0, elapsed < acrossDuration else { return nil }
+        // Light gathers in the center first. Travel continues into release,
+        // easing gently as the leading edge clears the corner.
+        let progress = AcrossWave.ease((elapsed - 0.035) / (acrossTravel + 0.075))
+        let front = reach * (1 + 0.08 * reach) * progress
+        let attack = AcrossWave.ease(elapsed / 0.065)
+        let release = AcrossWave.ease((acrossDuration - elapsed) / 0.29)
+        let width = 0.065 + (0.04 + 0.05 * reach) * progress
+        return AcrossWave(front: front, width: width, opacity: impact * attack * release)
+    }
 
     func value(at position: Double, now: Double) -> Double {
         let elapsed = now - birth
@@ -362,7 +403,31 @@ enum HarmonicSelfTests {
         check(quiet.reach < strong.reach && strong.reach == 1, "stronger bass travels farther")
         check(quiet.value(at: 0.9, now: 0.2) == 0, "quiet pulse cannot reach top")
         check(strong.value(at: 0.5, now: 2) == 0, "expired pulse disappears")
-        check(strong.value(at: 1, now: strong.duration * 0.80) > 0.5, "strong bass reaches and illuminates the center")
+        check(strong.value(at: 1, now: strong.duration * 0.80) > 0.5, "strong bass side pulse reaches its far endpoint")
+        // Across is a single center-origin field with bounded, smooth edges.
+        let seed = strong.acrossWave(now: 0.035)!
+        check(seed.front == 0 && seed.value(at: 0) > 0.5 && seed.value(at: 0.1) == 0,
+              "across starts as one soft center seed")
+        let opening = strong.acrossWave(now: 0.10)!
+        let traveling = strong.acrossWave(now: 0.36)!
+        check(opening.front < traveling.front && traveling.value(at: traveling.front) > 0.9,
+              "center pulse expands continuously")
+        check(traveling.value(at: 0) == 0, "travel leaves no persistent center seam")
+        let overlap = strong.acrossWave(now: 0.12)!
+        check(abs(overlap.value(at: -0.0001) - overlap.value(at: 0.0001)) < 0.000001,
+              "center field is continuous across the origin")
+        let arrival = strong.acrossWave(now: strong.acrossTravel)!
+        check(arrival.value(at: 1) > 0.6 && arrival.value(at: 1.02) > 0.6,
+              "strong across pulse reaches and passes the corner midpoint")
+        let quietPeak = quiet.acrossWave(now: quiet.acrossTravel)!
+        check(quietPeak.value(at: 1) == 0 && quietPeak.front < arrival.front,
+              "quiet across pulse remains near the center")
+        check(strong.acrossWave(now: 0)!.opacity == 0, "across begins without a flash")
+        let tail = strong.acrossWave(now: strong.acrossDuration - 0.001)!
+        check(tail.opacity < 0.0001 && strong.acrossWave(now: strong.acrossDuration) == nil,
+              "across fades continuously to zero before removal")
+        check(strong.lifetime >= strong.acrossDuration && strong.lifetime >= strong.duration,
+              "overlapping paths expire only after completing both releases")
         return failures == 0
     }
 }
