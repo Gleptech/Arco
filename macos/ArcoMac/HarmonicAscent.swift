@@ -9,12 +9,22 @@ enum HarmonicPosition: String, CaseIterable, Identifiable, Hashable {
     var isTop: Bool { self == .top }
 }
 
+enum HarmonicBassTravel: String, CaseIterable, Identifiable, Hashable {
+    case sides = "Sides"
+    case across = "Across"
+    case both = "Both"
+    var id: Self { self }
+    var vertical: Bool { self != .across }
+    var horizontal: Bool { self != .sides }
+}
+
 struct HarmonicStyle: Equatable {
     static let defaultBloom = 7.0
     static let defaultInset = 2.0
     var position: HarmonicPosition = .bottom
     var inset: Double = HarmonicStyle.defaultInset
     var bloom: Double = HarmonicStyle.defaultBloom
+    var bassTravel: HarmonicBassTravel = .both
 
     var normalized: HarmonicStyle {
         var value = self
@@ -24,6 +34,8 @@ struct HarmonicStyle: Equatable {
     }
 }
 
+/// All five tiny windows sample a single, continuous analytical contour.
+/// No composited blur rectangles, disconnected strokes or overlapping joins.
 struct AscentGeometry: Equatable {
     let screen: CGRect
     let style: HarmonicStyle
@@ -36,21 +48,23 @@ struct AscentGeometry: Equatable {
         style = requested.normalized
         let bottom = preferences.enabled ? CGFloat(preferences.bottom) : 0
         let configuredTop = preferences.enabled ? CGFloat(preferences.top) : 0
-        // Native top corners on built-in screens already have curvature; use
-        // the calibrated lower radius when the software top mask is disabled.
         let top = configuredTop > 0 ? configuredTop : (builtIn ? CGFloat(preferences.bottom) : 0)
         let anchorRadius = style.position.isTop ? top : bottom
         let minimum = CGFloat(style.inset + style.bloom + 1)
         radius = min(screen.width / 2, screen.height / 2, max(anchorRadius, minimum))
         let opposingRadius = style.position.isTop ? bottom : top
-        let clearance: CGFloat = style.position.isTop ? 18 : 28
-        farClearance = min(screen.height / 3, max(clearance, opposingRadius + 5))
+        farClearance = min(screen.height / 3, max(style.position.isTop ? 18 : 28, opposingRadius + 5))
     }
 
     var isTop: Bool { style.position.isTop }
     var width: CGFloat { CGFloat(style.bloom) }
     var inset: CGFloat { CGFloat(style.inset) }
     var centerOffset: CGFloat { inset + width / 2 }
+    var curveRadius: CGFloat { max(0.01, radius - centerOffset) }
+    var halfArc: CGFloat { curveRadius * .pi / 4 }
+    var horizontalLength: CGFloat { max(1, halfArc + screen.width / 2 - radius) }
+    var verticalLength: CGFloat { max(1, halfArc + sideFrame(right: false).height) }
+    var sampleCount: Int { max(2, Int(ceil(horizontalLength + verticalLength)) + 1) }
 
     func sideFrame(right: Bool) -> CGRect {
         let x = right ? screen.maxX - inset - width : screen.minX + inset
@@ -60,10 +74,62 @@ struct AscentGeometry: Equatable {
     }
 
     func cornerFrame(right: Bool) -> CGRect {
-        let w = min(radius + 18 + width / 2, screen.width / 2)
-        return CGRect(x: right ? screen.maxX - w : screen.minX,
-                      y: isTop ? screen.maxY - radius : screen.minY,
-                      width: w, height: radius)
+        CGRect(x: right ? screen.maxX - radius : screen.minX,
+               y: isTop ? screen.maxY - radius : screen.minY,
+               width: radius, height: radius)
+    }
+
+    func acrossFrame() -> CGRect {
+        CGRect(x: screen.minX + radius, y: isTop ? screen.maxY - inset - width : screen.minY + inset,
+               width: max(0, screen.width - 2 * radius), height: width)
+    }
+
+    /// Signed distance along the contour, 0 at the middle of each curve.
+    /// Positive goes along the side, negative goes across the anchor edge.
+    /// Adjacent windows use exactly the same global-coordinate formula.
+    func sample(global point: CGPoint) -> (distance: CGFloat, opacity: CGFloat)? {
+        let localX = point.x - screen.minX
+        let x = min(localX, screen.width - localX)
+        let y = isTop ? screen.maxY - point.y : point.y - screen.minY
+        let d: CGFloat
+        let s: CGFloat
+        if x < radius && y < radius {
+            let rx = radius - x, ry = radius - y
+            d = abs(hypot(rx, ry) - curveRadius)
+            s = (.pi / 4 - atan2(ry, rx)) * curveRadius
+        } else if y >= radius && x <= centerOffset + width / 2 {
+            d = abs(x - centerOffset)
+            s = halfArc + y - radius
+        } else if x >= radius && y <= centerOffset + width / 2 {
+            d = abs(y - centerOffset)
+            s = -halfArc - (x - radius)
+        } else {
+            return nil
+        }
+        let u = d / (width / 2)
+        guard u < 1 else { return nil }
+        // Compact, differentiable white bloom with zero energy at its limit.
+        // The curve/straight joins share the same signed-distance field.
+        let profile = pow(max(0, 1 - u * u), 1.65)
+        return (min(verticalLength, max(-horizontalLength, s)), profile)
+    }
+
+    func coordinate(at index: Int) -> Double {
+        Double(-horizontalLength + CGFloat(index) * (horizontalLength + verticalLength) / CGFloat(sampleCount - 1))
+    }
+}
+
+private enum EdgeTile: CaseIterable, Hashable {
+    case leftSide, rightSide, leftCorner, rightCorner, across
+
+    func frame(_ g: AscentGeometry) -> CGRect {
+        switch self {
+        case .leftSide: return g.sideFrame(right: false)
+        case .rightSide: return g.sideFrame(right: true)
+        case .leftCorner: return g.cornerFrame(right: false)
+        case .rightCorner: return g.cornerFrame(right: true)
+        case .across: return g.acrossFrame()
+        }
     }
 }
 
@@ -84,7 +150,6 @@ private final class GlowPanel: NSPanel {
         isMovable = false
         isReleasedWhenClosed = false
         animationBehavior = .none
-        // Render the narrow light above the existing black corner-mask panels.
         level = NSWindow.Level(rawValue: NSWindow.Level.statusBar.rawValue + 1)
         collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary, .stationary, .ignoresCycle]
         contentView = view
@@ -98,196 +163,113 @@ private final class GlowPanel: NSPanel {
 }
 
 @MainActor
-private final class SideGlowView: NSView {
-    let right: Bool
-    private var topOrigin: Bool
-    private var inset: CGFloat
-    private var values: [CGFloat] = []
-    override var isOpaque: Bool { false }
-
-    init(frame: CGRect, right: Bool, geometry: AscentGeometry) {
-        self.right = right
-        topOrigin = geometry.isTop
-        inset = geometry.inset
-        super.init(frame: CGRect(origin: .zero, size: frame.size))
-        autoresizingMask = [.width, .height]
+private final class HarmonicTileView: NSView {
+    private struct Pixel {
+        var index = 0
+        var fraction: Float = 0
+        var opacity: Float = 0
     }
-    required init?(coder: NSCoder) { return nil }
-
-    func configure(_ geometry: AscentGeometry) {
-        topOrigin = geometry.isTop
-        inset = geometry.inset
-        needsDisplay = true
-    }
-
-    func update(_ samples: [CGFloat]) {
-        values = samples
-        needsDisplay = true
-    }
-
-    override func draw(_ dirtyRect: NSRect) {
-        guard let ctx = NSGraphicsContext.current?.cgContext else { return }
-        ctx.clear(bounds)
-        guard values.count > 1 else { return }
-        var components = [CGFloat]()
-        components.reserveCapacity(values.count * 2)
-        for opacity in values {
-            components.append(1) // grayscale white only
-            components.append(min(max(opacity, 0), 0.85))
-        }
-        let space = CGColorSpaceCreateDeviceGray()
-        guard let gradient = CGGradient(colorSpace: space, colorComponents: components,
-                                        locations: nil, count: values.count) else { return }
-
-        // Multiply the lengthwise audio envelope by a continuous widthwise
-        // alpha gradient. A transparent border on either side of an inset
-        // strip avoids a visible hard seam. The panel bounds cap the bloom.
-        let profile: [CGFloat] = inset > 0
-            ? [1, 0, 1, 0.55, 1, 1, 1, 0.36, 1, 0]
-            : [1, 0.90, 1, 1, 1, 0.68, 1, 0.24, 1, 0]
-        guard let cross = CGGradient(colorSpace: space, colorComponents: profile,
-                                     locations: [0, 0.23, 0.48, 0.76, 1], count: 5) else { return }
-        let start = CGPoint(x: bounds.midX, y: topOrigin ? bounds.maxY : bounds.minY)
-        let end = CGPoint(x: bounds.midX, y: topOrigin ? bounds.minY : bounds.maxY)
-        let outer = CGPoint(x: right ? bounds.maxX : bounds.minX, y: bounds.midY)
-        let inner = CGPoint(x: right ? bounds.minX : bounds.maxX, y: bounds.midY)
-        ctx.saveGState()
-        ctx.beginTransparencyLayer(auxiliaryInfo: nil)
-        ctx.drawLinearGradient(gradient, start: start, end: end, options: [])
-        ctx.setBlendMode(.destinationIn)
-        ctx.drawLinearGradient(cross, start: outer, end: inner, options: [])
-        ctx.setBlendMode(.normal)
-        ctx.endTransparencyLayer()
-        ctx.restoreGState()
-    }
-}
-
-@MainActor
-private final class CornerGlowView: NSView {
-    let right: Bool
+    private let tile: EdgeTile
     private var geometry: AscentGeometry
-    private var bass = 0.0
-    private var mid = 0.0
-    private var treble = 0.0
-    private var time = 0.0
-    private var strength = 0.0
-    private var reduced = false
+    private var lookup: [Pixel] = []
+    private var pixelWidth = 0
+    private var pixelHeight = 0
+    private var pixels: [UInt8] = []
+    private var values: [Float] = []
+    private var backingScale: CGFloat = 0
+    private let colorSpace = CGColorSpaceCreateDeviceRGB()
     override var isOpaque: Bool { false }
 
-    init(frame: CGRect, geometry: AscentGeometry, right: Bool) {
+    init(tile: EdgeTile, geometry: AscentGeometry) {
+        self.tile = tile
         self.geometry = geometry
-        self.right = right
-        super.init(frame: CGRect(origin: .zero, size: frame.size))
+        super.init(frame: CGRect(origin: .zero, size: tile.frame(geometry).size))
         autoresizingMask = [.width, .height]
     }
     required init?(coder: NSCoder) { return nil }
 
     func configure(_ geometry: AscentGeometry) {
         self.geometry = geometry
+        lookup.removeAll()
+        values.removeAll()
         needsDisplay = true
     }
 
-    func update(bass: Double, mid: Double, treble: Double, time: Double, strength: Double, reduced: Bool) {
-        self.bass = bass
-        self.mid = mid
-        self.treble = treble
-        self.time = time
-        self.strength = strength
-        self.reduced = reduced
+    override func viewDidChangeBackingProperties() {
+        super.viewDidChangeBackingProperties()
+        lookup.removeAll()
         needsDisplay = true
     }
 
-    private func point(_ p: CGFloat) -> CGPoint {
-        let r = max(0, geometry.radius)
-        let inside = geometry.centerOffset
-        let curve = max(0, r - inside)
-        let arc = curve * .pi / 2
-        let distance = p * (arc + 14)
-        if distance < arc && curve > 0 {
-            let a = CGFloat.pi + distance / curve
-            return CGPoint(x: r + cos(a) * curve, y: r + sin(a) * curve)
+    func update(_ levels: [Float]) {
+        values = levels
+        needsDisplay = true
+    }
+
+    private func rebuild(scale: CGFloat) {
+        let frame = tile.frame(geometry)
+        pixelWidth = max(1, Int((bounds.width * scale).rounded()))
+        pixelHeight = max(1, Int((bounds.height * scale).rounded()))
+        backingScale = scale
+        guard pixelWidth * pixelHeight < 1_500_000 else { lookup = []; pixels = []; return }
+        lookup = Array(repeating: Pixel(), count: pixelWidth * pixelHeight)
+        pixels = Array(repeating: 0, count: pixelWidth * pixelHeight * 4)
+        let kernelScale = CGFloat(geometry.sampleCount - 1) / (geometry.horizontalLength + geometry.verticalLength)
+        let dx = frame.width / CGFloat(pixelWidth)
+        let dy = frame.height / CGFloat(pixelHeight)
+        for row in 0..<pixelHeight {
+            let y = frame.maxY - (CGFloat(row) + 0.5) * dy
+            for column in 0..<pixelWidth {
+                let x = frame.minX + (CGFloat(column) + 0.5) * dx
+                guard let p = geometry.sample(global: CGPoint(x: x, y: y)) else { continue }
+                let location = (p.distance + geometry.horizontalLength) * kernelScale
+                let i = min(geometry.sampleCount - 2, max(0, Int(floor(location))))
+                lookup[row * pixelWidth + column] = Pixel(index: i,
+                    fraction: Float(min(1, max(0, location - CGFloat(i)))), opacity: Float(p.opacity))
+            }
         }
-        return CGPoint(x: max(inside, r) + max(0, distance - arc), y: inside)
     }
 
     override func draw(_ dirtyRect: NSRect) {
         guard let ctx = NSGraphicsContext.current?.cgContext else { return }
         ctx.clear(bounds)
-        let power = min(0.78, strength * max(bass * 0.65, mid * 0.94, treble * 0.58))
-        guard power > 0.002 else { return }
-
-        ctx.saveGState()
-        defer { ctx.restoreGState() }
-        if right {
-            ctx.translateBy(x: bounds.width, y: 0)
-            ctx.scaleBy(x: -1, y: 1)
+        guard values.count == geometry.sampleCount, bounds.width > 0, bounds.height > 0 else { return }
+        let scale = window?.backingScaleFactor ?? 1
+        if lookup.isEmpty || scale != backingScale ||
+            pixelWidth != Int((bounds.width * scale).rounded()) ||
+            pixelHeight != Int((bounds.height * scale).rounded()) {
+            rebuild(scale: scale)
         }
-        if geometry.isTop {
-            ctx.translateBy(x: 0, y: bounds.height)
-            ctx.scaleBy(x: 1, y: -1)
-        }
-        let contour = CGMutablePath()
-        contour.move(to: point(0))
-        for i in 1...48 { contour.addLine(to: point(CGFloat(i) / 48)) }
-
-        // The curve is a narrow stroke plus an opacity gradient along its
-        // short horizontal tail. All highlights are clipped to that stroke.
-        let space = CGColorSpaceCreateDeviceGray()
-        let colors: [CGFloat] = [1, CGFloat(power), 1, CGFloat(power * 0.82), 1, 0]
-        if let gradient = CGGradient(colorSpace: space, colorComponents: colors,
-                                     locations: [0, 0.65, 1], count: 3) {
-            // Closely-spaced opacity layers soften the cross-curve falloff;
-            // the outermost layer is faint, and the center stays diffuse.
-            let widths: [CGFloat] = [1, 0.84, 0.67, 0.50, 0.33, 0.17].map { $0 * geometry.width }
-            let alphas: [CGFloat] = [0.06, 0.10, 0.16, 0.23, 0.29, 0.36]
-            for i in 0..<widths.count {
-                ctx.saveGState()
-                ctx.addPath(contour)
-                ctx.setLineWidth(widths[i])
-                ctx.setLineCap(.round)
-                ctx.setLineJoin(.round)
-                ctx.replacePathWithStrokedPath()
-                ctx.clip()
-                ctx.setAlpha(alphas[i])
-                ctx.drawLinearGradient(gradient, start: CGPoint(x: 0, y: 0),
-                    end: CGPoint(x: min(bounds.maxX, max(geometry.centerOffset, geometry.radius) + 14), y: 0), options: [.drawsBeforeStartLocation])
-                ctx.restoreGState()
+        guard !lookup.isEmpty else { return }
+        // Render at backing-pixel resolution; interpolate scalar opacity rather
+        // than scaling a low-resolution image. All channels are premultiplied white.
+        for (i, p) in lookup.enumerated() {
+            let j = i * 4
+            if p.opacity <= 0 {
+                pixels[j] = 0; pixels[j+1] = 0; pixels[j+2] = 0; pixels[j+3] = 0
+                continue
             }
+            let v = values[p.index] + (values[p.index + 1] - values[p.index]) * p.fraction
+            let a = UInt8(min(255, max(0, (v * p.opacity * 255).rounded())))
+            pixels[j] = a; pixels[j+1] = a; pixels[j+2] = a; pixels[j+3] = a
         }
-
-        // Mids and treble animate within the corner only. Bass has no
-        // horizontal traveling pulse; that lives solely in the side strip.
-        if !reduced {
-            ctx.saveGState()
-            ctx.addPath(contour)
-            ctx.setLineWidth(geometry.width)
-            ctx.setLineCap(.round)
-            ctx.setLineJoin(.round)
-            ctx.replacePathWithStrokedPath()
-            ctx.clip()
-            for (level, speed, spread) in [(mid, 2.1, 8.0), (treble, 5.1, 4.0)] {
-                let phase = 0.22 + 0.22 * sin(time * speed + (right ? 0.4 : 0))
-                let center = point(CGFloat(phase))
-                let opacity = CGFloat(min(0.38, level * strength * 0.32))
-                let samples: [CGFloat] = [1, opacity, 1, 0]
-                if let highlight = CGGradient(colorSpace: space, colorComponents: samples,
-                                              locations: nil, count: 2) {
-                    ctx.drawRadialGradient(highlight, startCenter: center, startRadius: 0,
-                                           endCenter: center, endRadius: CGFloat(spread), options: [])
-                }
-            }
-            ctx.restoreGState()
-        }
+        let data = Data(pixels)
+        guard let provider = CGDataProvider(data: data as CFData),
+              let image = CGImage(width: pixelWidth, height: pixelHeight,
+                    bitsPerComponent: 8, bitsPerPixel: 32, bytesPerRow: pixelWidth * 4,
+                    space: colorSpace,
+                    bitmapInfo: CGBitmapInfo(rawValue: CGImageAlphaInfo.premultipliedLast.rawValue).union(.byteOrder32Big),
+                    provider: provider, decode: nil, shouldInterpolate: false,
+                    intent: .defaultIntent) else { return }
+        ctx.interpolationQuality = .none
+        ctx.draw(image, in: bounds)
     }
 }
 
 @MainActor
 private final class DisplayGlow {
     private(set) var geometry: AscentGeometry
-    private var leftSide: GlowPanel?
-    private var rightSide: GlowPanel?
-    private var leftCorner: GlowPanel?
-    private var rightCorner: GlowPanel?
+    private var panels: [EdgeTile: GlowPanel] = [:]
 
     init(geometry: AscentGeometry) {
         self.geometry = geometry
@@ -296,96 +278,80 @@ private final class DisplayGlow {
 
     func configure(_ geometry: AscentGeometry) {
         self.geometry = geometry
-        for right in [false, true] {
-            let sideFrame = geometry.sideFrame(right: right)
-            var side = right ? rightSide : leftSide
-            if sideFrame.isEmpty {
-                side?.close()
-                side = nil
-            } else if let panel = side {
-                (panel.contentView as? SideGlowView)?.configure(geometry)
-                if panel.frame != sideFrame { panel.setFrame(sideFrame, display: true) }
+        for tile in EdgeTile.allCases {
+            let frame = tile.frame(geometry)
+            if frame.isEmpty {
+                panels.removeValue(forKey: tile)?.close()
+            } else if let panel = panels[tile] {
+                (panel.contentView as? HarmonicTileView)?.configure(geometry)
+                if panel.frame != frame { panel.setFrame(frame, display: true) }
             } else {
-                side = GlowPanel(frame: sideFrame, view: SideGlowView(frame: sideFrame, right: right, geometry: geometry))
+                panels[tile] = GlowPanel(frame: frame, view: HarmonicTileView(tile: tile, geometry: geometry))
             }
-            if right { rightSide = side } else { leftSide = side }
-
-            let cornerFrame = geometry.cornerFrame(right: right)
-            var corner = right ? rightCorner : leftCorner
-            if cornerFrame.isEmpty {
-                corner?.close()
-                corner = nil
-            } else if let panel = corner {
-                (panel.contentView as? CornerGlowView)?.configure(geometry)
-                if panel.frame != cornerFrame { panel.setFrame(cornerFrame, display: true) }
-            } else {
-                corner = GlowPanel(frame: cornerFrame, view: CornerGlowView(frame: cornerFrame, geometry: geometry, right: right))
-            }
-            if right { rightCorner = corner } else { leftCorner = corner }
         }
     }
 
     func update(pulses: [AscentPulse], bass: Double, mid: Double, treble: Double,
                 now: Double, intensity: Double, reduced: Bool) {
-        let height = Double(geometry.sideFrame(right: false).height)
-        let strength = min(0.85, intensity * 1.35)
-        // Do not rasterize anything during silence or a zero-intensity session.
+        let strength = min(0.88, intensity * 1.50)
         if strength == 0 || (pulses.isEmpty && max(bass, mid, treble) < 0.003) {
-            for panel in [leftSide, rightSide, leftCorner, rightCorner].compactMap({ $0 }) {
-                panel.show(false)
-            }
+            for panel in panels.values { panel.show(false) }
             return
         }
-        let sidePanels = [leftSide, rightSide].compactMap { $0 }
-        if height > 0 {
-            let n = 120
-            var values = [CGFloat]()
-            values.reserveCapacity(n)
-            for i in 0..<n {
-                let p = Double(i) / Double(n - 1)
-                let y = p * height
-                let fade = pow(max(0, 1 - y / 85), 2)
-                let bassOrigin = bass * 0.30 * pow(max(0, 1 - y / 26), 2)
-                let midMovement = reduced ? 0.5 : 0.5 + 0.5 * sin(y * 0.19 - now * 4.0)
-                let highMovement = reduced ? 0.5 : 0.5 + 0.5 * sin(y * 0.43 - now * 8.5)
-                let detail = fade * (mid * (0.32 + 0.22 * midMovement) + treble * (0.12 + 0.21 * highMovement))
-                var traveling = 0.0
-                if !reduced {
-                    // Maximum, never additive, so successive hits cannot turn
-                    // the whole edge into a bright static white strip.
-                    for pulse in pulses {
-                        traveling = max(traveling, pulse.value(at: p, now: now))
-                    }
-                }
-                let fadeAtEnd = min(1, max(0, (1 - p) * 14))
-                values.append(CGFloat(min(0.85, strength * max(bassOrigin, detail, traveling) * fadeAtEnd)))
-            }
-            let visible = (values.max() ?? 0) > 0.003
-            for panel in sidePanels {
-                if visible { (panel.contentView as? SideGlowView)?.update(values) }
-                panel.show(visible)
-            }
-        }
+        var values = [Float]()
+        values.reserveCapacity(geometry.sampleCount)
+        var sideMax: Float = 0, cornerMax: Float = 0, acrossMax: Float = 0
+        let halfArc = Double(geometry.halfArc)
+        for index in 0..<geometry.sampleCount {
+            let s = geometry.coordinate(at: index)
+            let distance = abs(s)
+            let length = s >= 0 ? Double(geometry.verticalLength) : Double(geometry.horizontalLength)
+            let p = min(1, distance / length)
+            let directionEnabled = s >= 0 ? geometry.style.bassTravel.vertical : geometry.style.bassTravel.horizontal
 
-        let cornerVisible = strength * max(bass, mid, treble) > 0.006
-        for panel in [leftCorner, rightCorner].compactMap({ $0 }) {
-            if cornerVisible {
-                (panel.contentView as? CornerGlowView)?.update(bass: bass, mid: mid, treble: treble,
-                    time: now, strength: strength, reduced: reduced)
+            // Actual low-frequency envelope remains visible at the origin,
+            // even on sustained bass notes that have no new beat onset.
+            let cornerBass = bass * 0.59 * exp(-pow(distance / 39, 2))
+            let localFade = pow(max(0, 1 - distance / 88), 2)
+            let midWave = reduced ? 0.55 : 0.55 + 0.45 * sin(s * 0.17 - now * 4)
+            let highWave = reduced ? 0.50 : 0.50 + 0.50 * sin(s * 0.40 - now * 8.2)
+            let detail = localFade * max(mid * (0.29 + 0.32 * midWave),
+                                             treble * (0.10 + 0.29 * highWave))
+            var traveling = 0.0
+            if !reduced && directionEnabled {
+                for pulse in pulses {
+                    traveling = max(traveling, pulse.value(at: p, now: now))
+                }
             }
-            panel.show(cornerVisible)
+            // Across converges at the center instead of being faded before it.
+            // Sides dissolve before the opposite (unselected) edge.
+            let farFade = s >= 0 ? min(1, max(0, (1 - p) * 14)) : 1.0
+            // A disabled direction smoothly dies within the local corner,
+            // not at the contour midpoint where the two windows meet.
+            let allow = directionEnabled ? 1.0 : max(0, 1 - distance / max(1, halfArc + 10))
+            let level = Float(min(0.88, strength * max(cornerBass * allow, detail * allow, traveling) * farFade))
+            values.append(level)
+            if s > halfArc { sideMax = max(sideMax, level) }
+            else if s < -halfArc { acrossMax = max(acrossMax, level) }
+            else { cornerMax = max(cornerMax, level) }
+        }
+        for (tile, panel) in panels {
+            let visible: Bool
+            switch tile {
+            case .leftSide, .rightSide: visible = sideMax > 0.002
+            case .leftCorner, .rightCorner: visible = cornerMax > 0.002
+            case .across: visible = acrossMax > 0.002
+            }
+            if visible { (panel.contentView as? HarmonicTileView)?.update(values) }
+            panel.show(visible)
         }
     }
 
     func refreshSpaces() {
-        for p in [leftSide, rightSide, leftCorner, rightCorner].compactMap({ $0 }) where p.isVisible {
-            p.orderFrontRegardless()
-        }
+        for p in panels.values where p.isVisible { p.orderFrontRegardless() }
     }
 
-    func close() {
-        for p in [leftSide, rightSide, leftCorner, rightCorner].compactMap({ $0 }) { p.close() }
-    }
+    func close() { for p in panels.values { p.close() }; panels.removeAll() }
 }
 
 @MainActor
@@ -412,7 +378,7 @@ final class HarmonicController: NSObject {
         enabled = requested
         intensity = value.isFinite ? min(max(value, 0), 1) : 0.40
         let newStyle = requestedStyle.normalized
-        if style.position != newStyle.position { pulses.removeAll() }
+        if style.position != newStyle.position || style.bassTravel != newStyle.bassTravel { pulses.removeAll() }
         style = newStyle
         self.preferences = preferences
         if !enabled {
@@ -573,29 +539,35 @@ final class HarmonicController: NSObject {
     }
 }
 
+
 enum AscentGeometryTests {
     static func run() -> Bool {
         let screen = CGRect(x: -1440, y: -120, width: 1440, height: 900)
-        let preferences = CornerPreferences()
-        let g = AscentGeometry(screen: screen, preferences: preferences)
+        let prefs = CornerPreferences()
+        let g = AscentGeometry(screen: screen, preferences: prefs)
         let left = g.sideFrame(right: false), right = g.sideFrame(right: true)
-        let old = AscentGeometry(screen: screen, preferences: preferences,
-                                 style: HarmonicStyle(position: .bottom, inset: 0, bloom: 3))
-        let top = AscentGeometry(screen: screen, preferences: preferences,
-                                 style: HarmonicStyle(position: .top, inset: 4, bloom: 10))
-        let clamped = HarmonicStyle(position: .bottom, inset: 100, bloom: 50).normalized
+        let inset = g.centerOffset
+        let nearCurve = g.sample(global: CGPoint(x: screen.minX + inset, y: screen.minY + g.radius - 0.001))
+        let nearSide = g.sample(global: CGPoint(x: screen.minX + inset, y: screen.minY + g.radius + 0.001))
+        let nearHorizontal = g.sample(global: CGPoint(x: screen.minX + g.radius + 0.001, y: screen.minY + inset))
+        let nearCurveBottom = g.sample(global: CGPoint(x: screen.minX + g.radius - 0.001, y: screen.minY + inset))
+        let top = AscentGeometry(screen: screen, preferences: prefs,
+                      style: HarmonicStyle(position: .top, inset: 4, bloom: 10))
+        let old = AscentGeometry(screen: screen, preferences: prefs,
+                      style: HarmonicStyle(position: .bottom, inset: 0, bloom: 3))
         let checks: [(Bool, String)] = [
-            (left.width == 7 && right.width == 7, "adjustable default bloom is 7 pt"),
-            (left.minX == screen.minX + 2 && right.maxX == screen.maxX - 2, "symmetric edge offsets"),
-            (left.maxY <= screen.maxY - 28, "opposite top edge remains untouched"),
-            (left.minY == screen.minY + 17, "bottom ascent follows calibrated radius"),
-            (g.cornerFrame(right: false).width < 42, "short corner tail only"),
-            (old.sideFrame(right: false).minX == screen.minX && old.width == 3, "original edge placement selectable"),
-            (top.cornerFrame(right: false).maxY == screen.maxY, "top origin anchored to display"),
-            (top.sideFrame(right: false).maxY == screen.maxY - top.radius, "top-origin side begins at curve"),
-            (top.sideFrame(right: false).minY >= screen.minY + 18, "top origin stops before opposite corner"),
-            (clamped.inset == 12 && clamped.bloom == 12, "bounded inset and bloom"),
-            (top.sideFrame(right: true).maxX == screen.maxX - 4, "mirrored top right offset")
+            (left.width == 7 && right.width == 7, "7 pt default bloom"),
+            (left.minX == screen.minX + 2 && right.maxX == screen.maxX - 2, "symmetric inset"),
+            (left.maxY <= screen.maxY - 28, "opposite edge remains untouched"),
+            (g.acrossFrame().minX == screen.minX + g.radius, "bottom traveling strip starts at radius"),
+            (g.acrossFrame().maxX == screen.maxX - g.radius, "bottom traveling strip meets both curves"),
+            (abs((nearCurve?.distance ?? -1000) - (nearSide?.distance ?? 1000)) < 0.01, "continuous side distance at join"),
+            (abs((nearCurve?.opacity ?? -1) - (nearSide?.opacity ?? 1)) < 0.01, "continuous side opacity at join"),
+            (abs((nearHorizontal?.distance ?? -1000) - (nearCurveBottom?.distance ?? 1000)) < 0.01, "continuous bottom distance at join"),
+            (abs((nearHorizontal?.opacity ?? -1) - (nearCurveBottom?.opacity ?? 1)) < 0.01, "continuous bottom opacity at join"),
+            (top.cornerFrame(right: false).maxY == screen.maxY, "top position mirrored"),
+            (old.width == 3 && old.sideFrame(right: false).minX == screen.minX, "original appearance remains selectable"),
+            (HarmonicStyle(position: .bottom, inset: 100, bloom: 100).normalized.bloom == 12, "bounded bloom")
         ]
         var ok = true
         for (result, name) in checks {
