@@ -1,4 +1,4 @@
-# Arco for macOS · 0.3.1 experimental
+# Arco for macOS · 0.4.0 experimental
 
 A native Swift/AppKit port of Arco's adjustable display rounding with opt-in Harmonic Ascent system-audio lighting. This lab is separate from the Windows Rust utility; no Windows sources, releases or settings have been changed.
 
@@ -65,6 +65,17 @@ If Xcode is installed but `xcodebuild` reports that only command-line tools are 
 - Uses a private, unmuted Core Audio process tap of the system mix, including nonmusic sounds. No microphone input, files, retained PCM, display capture or network transfer. The analyzer retains only scalar envelopes and filter state. The real playback device is not reassigned or muted.
 - Enablement is session-only for privacy; intensity, position, inset, bloom, bass travel and measurement-guide preferences persist. Turning off or quitting releases the private device and tap. Sleep releases the tap; wake restarts it if explicitly enabled for the current run.
 - If audio permissions or protected playback prevent access, the animation stays dark. Check System Settings > Privacy & Security > Screen & System Audio Recording (or System Audio Recording), and toggle Harmonic Ascent off/on. If necessary, quit and reopen after granting permission. Verify protected Apple Music tracks and headphone/output changes on the actual Mac; system audio can vary by source and OS.
+
+## Harmonic Intelligence (experimental)
+
+In Harmonic Settings, enable the visualizer and select **Intelligence** under Motion. Ascent remains separately selectable and keeps its saved Bass travel settings. Existing installations default to Ascent; Intelligence defaults to the Adaptive personality, 45% responsiveness, 75% maximum side reach and 65% silk diffusion. Both modes use the same opt-in capture session and stored intensity, inset, bloom and position. Transition between modes is eased without restarting audio.
+
+- A second, adaptive bass detector compares real low-frequency energy with a slowly decaying track-relative reference and local onset baseline. Quiet transients can trigger it below the legacy detector threshold. Constant sound does not fabricate beat events.
+- A center-origin momentum field responds to actual bass onsets. Acceleration, resistance, cadence and sustained energy determine distance; forceful impacts flow around the rounded corners and farther up the sides. Shorter real impulses remain near the center. Repeated hits contribute momentum without resetting existing packets. Diffusion broadens them along the contour, not across the edge band; overlapping opacity stays bounded.
+- Subtle / Adaptive / Expressive change motion gain and brightness. Responsiveness changes impulse strength, Maximum side reach defines a feathered travel ceiling along the sides (0% ends at the curve), and Silk diffusion controls longitudinal spreading. Mid/treble envelopes contribute quiet localized texture; this is signal processing, not vocal identification, genre classification, Apple Intelligence or cloud AI.
+- Reduced motion disables traveling packets and uses stationary fades. Silence creates no new packets; residual momentum dissolves completely. Mode and tuning persist, audio access still requires session opt-in.
+
+Hardware test: compare weak and strong bass, dense percussion, sustained notes and a pause in Apple Music. Try the three personalities, move Maximum side reach to 0 and 100%, and verify continuity at the curve and during live switching. Enable macOS Reduce Motion and confirm that travel stops. Check CPU on the Mac; both modes share a single audio capture and one render timer.
 
 ## Rendering
 
