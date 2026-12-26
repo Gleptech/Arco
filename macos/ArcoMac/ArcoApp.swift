@@ -8,10 +8,20 @@ final class SettingsModel: ObservableObject {
     @Published var top: Double { didSet { changed() } }
     @Published var bottom: Double { didSet { changed() } }
     @Published var externalDisplays: Bool { didSet { changed() } }
+    // Audio capture is opt-in for this run only; intensity is remembered.
+    @Published var harmonicEnabled = false { didSet { onHarmonicChange?() } }
+    @Published var harmonicIntensity: Double {
+        didSet {
+            defaults.set(harmonicIntensity, forKey: "harmonicIntensity")
+            onHarmonicChange?()
+        }
+    }
+    @Published var harmonicStatus = "Off · no system audio access in use"
 
     private let defaults: UserDefaults
     private var updating = false
     var onChange: ((CornerPreferences) -> Void)?
+    var onHarmonicChange: (() -> Void)?
 
     init(defaults: UserDefaults = .standard) {
         self.defaults = defaults
@@ -20,6 +30,9 @@ final class SettingsModel: ObservableObject {
         top = p.top
         bottom = p.bottom
         externalDisplays = p.externalDisplays
+        defaults.register(defaults: ["harmonicIntensity": 0.25])
+        let savedIntensity = defaults.double(forKey: "harmonicIntensity")
+        harmonicIntensity = savedIntensity.isFinite ? min(max(savedIntensity, 0), 1) : 0.25
     }
 
     var preferences: CornerPreferences {
@@ -110,9 +123,9 @@ struct SettingsView: View {
             VStack(spacing: 14) {
                 radiusControl("Bottom corners", value: $model.bottom)
                 radiusControl("Top corners", value: $model.top)
-                Toggle("Apply to external displays", isOn: $model.externalDisplays)
             }
             .disabled(!model.enabled)
+            Toggle("Apply to external displays", isOn: $model.externalDisplays)
 
             Divider()
             HStack {
@@ -121,6 +134,26 @@ struct SettingsView: View {
                     .foregroundStyle(.secondary)
                 Spacer()
                 Button("Reset radii") { model.resetRadii() }
+            }
+
+            Divider()
+            VStack(alignment: .leading, spacing: 9) {
+                Toggle("Harmonic Ascent", isOn: $model.harmonicEnabled)
+                    .toggleStyle(.switch)
+                    .fontWeight(.medium)
+                HStack {
+                    Text("Intensity")
+                    Spacer()
+                    Text("\(Int((model.harmonicIntensity * 100).rounded()))%")
+                        .foregroundStyle(.secondary)
+                        .monospacedDigit()
+                }
+                Slider(value: $model.harmonicIntensity, in: 0...1, step: 0.05)
+                    .accessibilityLabel("Harmonic Ascent intensity")
+                Text(model.harmonicStatus)
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+                    .fixedSize(horizontal: false, vertical: true)
             }
         }
         .padding(24)
@@ -147,27 +180,36 @@ struct SettingsView: View {
 final class AppDelegate: NSObject, NSApplicationDelegate {
     private let model = SettingsModel()
     private let overlay = OverlayController()
+    private let harmonic = HarmonicController()
     private var statusItem: NSStatusItem!
     private var toggleItem: NSMenuItem!
+    private var harmonicItem: NSMenuItem!
     private var settingsWindow: NSWindow?
 
     func applicationDidFinishLaunching(_ notification: Notification) {
         configureMenuBar()
 
         model.onChange = { [weak self] preferences in
-            self?.overlay.apply(preferences)
-            self?.syncMenu(preferences)
+            guard let self else { return }
+            self.overlay.apply(preferences)
+            self.syncMenu(preferences)
+            self.syncHarmonic()
         }
+        harmonic.onStatus = { [weak self] status in self?.model.harmonicStatus = status }
+        model.onHarmonicChange = { [weak self] in self?.syncHarmonic() }
         overlay.apply(model.preferences)
         syncMenu(model.preferences)
+        syncHarmonic()
 
         NotificationCenter.default.addObserver(self, selector: #selector(displaysChanged(_:)),
             name: NSApplication.didChangeScreenParametersNotification, object: nil)
         let workspace = NSWorkspace.shared.notificationCenter
         workspace.addObserver(self, selector: #selector(spacesChanged(_:)),
             name: NSWorkspace.activeSpaceDidChangeNotification, object: nil)
-        workspace.addObserver(self, selector: #selector(spacesChanged(_:)),
+        workspace.addObserver(self, selector: #selector(didWake(_:)),
             name: NSWorkspace.didWakeNotification, object: nil)
+        workspace.addObserver(self, selector: #selector(willSleep(_:)),
+            name: NSWorkspace.willSleepNotification, object: nil)
 
         if !UserDefaults.standard.bool(forKey: "hasLaunched") {
             UserDefaults.standard.set(true, forKey: "hasLaunched")
@@ -205,6 +247,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         toggleItem = NSMenuItem(title: "Enable rounding", action: #selector(toggleRounding), keyEquivalent: "")
         toggleItem.target = self
         menu.addItem(toggleItem)
+        harmonicItem = NSMenuItem(title: "Harmonic Ascent", action: #selector(toggleHarmonic), keyEquivalent: "")
+        harmonicItem.target = self
+        menu.addItem(harmonicItem)
 
         let settings = NSMenuItem(title: "Settings…", action: #selector(showSettings), keyEquivalent: ",")
         settings.target = self
@@ -223,6 +268,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     }
 
     @objc private func toggleRounding() { model.enabled.toggle() }
+    @objc private func toggleHarmonic() { model.harmonicEnabled.toggle() }
+
+    private func syncHarmonic() {
+        harmonicItem.state = model.harmonicEnabled ? .on : .off
+        harmonic.configure(enabled: model.harmonicEnabled, intensity: model.harmonicIntensity,
+                           preferences: model.preferences)
+    }
 
     @objc private func showSettings() {
         if settingsWindow == nil {
@@ -242,6 +294,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         DispatchQueue.main.async { [weak self] in
             guard let self else { return }
             self.overlay.apply(self.model.preferences)
+            self.harmonic.reconcile()
         }
     }
 
@@ -249,6 +302,19 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         DispatchQueue.main.async { [weak self] in
             guard let self else { return }
             self.overlay.refreshSpaces(self.model.preferences)
+            self.harmonic.refreshSpaces()
+        }
+    }
+
+    @objc private func willSleep(_ notification: Notification) {
+        harmonic.sleep()
+    }
+
+    @objc private func didWake(_ notification: Notification) {
+        DispatchQueue.main.async { [weak self] in
+            guard let self else { return }
+            self.overlay.refreshSpaces(self.model.preferences)
+            self.harmonic.wake()
         }
     }
 
@@ -259,6 +325,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     func applicationWillTerminate(_ notification: Notification) {
         NotificationCenter.default.removeObserver(self)
         NSWorkspace.shared.notificationCenter.removeObserver(self)
+        harmonic.stop()
         overlay.removeAll()
     }
 }
@@ -268,7 +335,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 enum ArcoMain {
     static func main() {
         if CommandLine.arguments.contains("--self-test") {
-            exit(GeometrySelfTests.run() ? 0 : 1)
+            let geometry = GeometrySelfTests.run()
+            let audio = HarmonicSelfTests.run()
+            let edges = AscentGeometryTests.run()
+            exit(geometry && audio && edges ? 0 : 1)
         }
 
         // LaunchServices normally prevents duplicates; this also covers direct
