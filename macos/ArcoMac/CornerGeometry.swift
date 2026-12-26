@@ -17,6 +17,7 @@ enum DisplayCorner: CaseIterable, Hashable {
 
     /// The opaque part outside a quarter circle. Local coordinates are flipped
     /// (y increases downward); mirrors avoid having four different curves.
+    @MainActor
     func mask(in size: CGSize) -> NSBezierPath {
         let w = size.width, h = size.height
         let k: CGFloat = 0.5522847498307936 // quarter-circle cubic approximation
@@ -38,7 +39,7 @@ struct CornerPreferences: Equatable {
     static let defaultBottom: Double = 17
     var enabled = true
     var top: Double = 0
-    var bottom: Double = defaultBottom
+    var bottom: Double = CornerPreferences.defaultBottom
     var externalDisplays = true
 
     static func normalizedRadius(_ value: Double) -> Double {
