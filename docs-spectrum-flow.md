@@ -1,99 +1,112 @@
-# Spectrum Flow (experimental)
+# Spectrum Flow / Ambient Breath (experimental)
 
-Right-click the Arco tray icon and open **Ambient Awareness / Spectrum Flow**.
-Enable the feature, choose 1–10 physical pixels, and choose pulse intensity
-from 0–100% in 10% increments. Select **Visual style > Polar Echo - Corner Resonance** (default),
-**Polar Echo (Classic)**, or **Rainbow** (the original 4-second gradient). Both Polar styles expose a
-**Gradient falloff** submenu (0–100% in 25% steps; default 75%).
-The default is off, 1 px, 100%. Existing thickness and intensity are preserved
-when upgrading; legacy Polar settings select Corner Resonance (saved Rainbow stays Rainbow). These settings
-are separate from existing display profiles and persist in spectrum-flow.txt
-beside settings.txt. The feature is independent of the existing camera/mic
-Ambient Awareness switch, but follows each display's current radius and
-Rounded corners enable state (including radius 0 while enabled).
+Open Arco's main settings and choose **Spectrum Flow** in the Appearance
+section. The tray also has a single **Open Spectrum Flow settings** shortcut.
+The panel changes the live effect immediately, supports slider dragging and
+keyboard adjustments, and persists changes when the adjustment is completed.
+
+## Simple controls
+
+- **Music response** enables render-endpoint audio capture and the selected
+  reactive visual style. The default Polar Echo has six adaptive frequency bands
+  underneath one responsiveness control. Classic Polar and Rainbow remain available.
+- **Ambient Breath** enables a slow, soft field of illumination without music.
+- **Writing glow** optionally enables or strengthens the ambient field during
+  recent keyboard activity. It is deliberately independent of the idle toggle.
+- **Audio responsiveness** controls the audio drive, independently of optical
+  brightness. **Brightness** is capped below a fully opaque overlay.
+- **Wave softness** changes both gradients and pulse width. **Corner emphasis**
+  controls the strength of the pools of light at the turns.
+- **Side extension** (0–100%) controls how far the current top-edge path continues
+  down each side, with a soft terminal fade before the bottom corners.
+- **Glow size** scales the inward gradient depth; **Breathing speed** changes the
+  slow ambient cycle from about 12 seconds to 4 seconds.
+- **Restore visual defaults** preserves the music/idle/writing enable switches,
+  restoring the balanced visual controls (75% response, 62% brightness,
+  65% softness, 75% corner emphasis, 35% side extension, glow size 3/10,
+  40% breathing speed). Optional individual bands remain in the tray's
+  Advanced audio response submenu.
+
+All switches and controls are separate from the existing privacy indicator
+and rounded corner configuration. Geometry uses the current physical radius
+and enabled state of each display; a radius of zero remains valid.
+
+## Soft dissolve and music response
+
+One continuous normalized path starts at the top center and follows each
+straight edge, quarter-circle and adjustable side extension. Narrow cached
+DIB tiles share this path and never overlap. Coverage is a smooth inward
+gradient clipped to the display's actual rounded shape; there is no hard
+opaque stroke. The side tiles are created only when the extension reaches
+below the top tile, and removed when unnecessary. Music and ambient modes use
+the same geometry.
+
+Polar Echo analyzes actual WASAPI RMS in six sixth-order frequency ranges:
+20–60 Hz, 60–250 Hz, 250–500 Hz, 500 Hz–2 kHz, 2–4 kHz and 4–20 kHz.
+Independent adaptive references preserve quiet musical detail. The
+dominant wave wins with only a small amount of secondary-band blending,
+reducing saturation. The palette keeps blue chroma even at high energy.
+Narrower wave shapes and faster, audio-driven presence ripples preserve
+dark gaps while retaining the bass pulse. The responsiveness and brightness
+controls are independent. Sustained sound drives motion using delayed actual
+energy; no fixed beat clock or stored recording is used.
+
+Ambient Breath softly modulates the existing palette across the entire
+top edge, curves and sides. The writing glow changes only its intensity,
+not the configured radius or extension. Audio takes over smoothly when
+music is audible, and quiet passages fade back to ambient if enabled.
+The original 600 ms activation and 450 ms retraction remain.
+Ambient-only raster updates are limited to about 30 Hz; normal music uses
+the existing refresh-aware motion clock.
+
+## Capture, privacy and compatibility
 
 Windows Global System Media Transport Controls (Windows 10 1809+) reports
-whether any registered session is playing. The loopback thread captures only
-the default multimedia render endpoint while a supported session is playing.
-It uses RMS and a six-band filter bank, not a microphone or stored recordings.
-No arbitrary sound starts the effect by itself. Unsupported players may
-not register a media session; when the API is unavailable the feature stays
-hidden. Audio routed to non-default endpoints may not pulse. If loopback
-fails, Rainbow keeps moving with reduced intensity; Polar Echo emits no new
-echoes until audio energy returns.
+playback state; audio analysis captures only the default multimedia render
+endpoint while a supported session plays. Unsupported players may not register
+a media session; non-default endpoints may not pulse. Ambient Breath does not
+require any audio worker when Music response is off. No microphone or audio
+recording is used.
 
-## Polar Echo
-- Real render-endpoint audio onsets drive the lights; there is no fixed BPM
-  or synthetic beat timer. A fast/slow adaptive energy detector rejects
-  steady tones and brief gaps in packet delivery.
-- Three overlapping, mirrored echo layers travel from the top center to
-  the configured curved corners. Stronger onsets produce brighter,
-  faster lights. Each light has a white core, icy-blue shoulders and
-  a transparent falloff on both ends, with no permanent baseline.
-- Thickness remains fixed at the chosen setting except during the existing
-  transport entry/retraction. The falloff changes the echo length, not
-  screen curvature or stroke thickness.
-- At pulse intensity 0%, Polar Echo is intentionally invisible; quiet passages
-  can become fully transparent. Rainbow is still available for continuous motion.
-- Playback-state and capture-device limitations are the same as Rainbow.
-  The detector is energy-based, not a guaranteed musical beat tracker.
+Writing glow is opt-in and is off by default, as is Ambient Breath.
+Windows raw input reports keyboard activity to Arco only while writing glow
+is enabled and the session is unlocked. Arco reads only the raw-input header
+(device type), not virtual keys, scan codes, typed characters, text, application
+contents or input sequences. It retains the latest activity timestamp in memory
+only; it is not saved or transmitted. The effect fades after activity stops
+(about 1.35 seconds plus smoothing). This is keyboard activity, not a text-entry
+or application-context detector. Locking shuts down capture/registration and
+clears light; disabling writing removes registration.
 
-## Polar Echo - Corner Resonance / Audio Engine 2
-
-- Six independent sixth-order frequency-selective filters analyze the actual
-  render-endpoint signal. Sub-bass (20–60 Hz) and bass (60–250 Hz) preserve
-  broad primary pulses. Low mids (250–500 Hz) produce rolling secondary
-  waves; mids (500 Hz–2 kHz) follow voice and instruments; presence (2–4 kHz)
-  and treble (4–20 kHz) add smaller, quicker highlights.
-- Per-band adaptive RMS normalization and a quiet-signal gate prevent the
-  loudest bass from controlling all the other response. The audio gains are
-  applied once at rendering, with independent control over each band.
-- Transient echoes still travel from the center into the corners. Sustained
-  sound drives a second layer with time-delayed audio envelopes and smooth,
-  band-specific wave motion. It fades to transparency during silence and
-  does not manufacture repeating beat events without audio onsets.
-- A separate soft-knee mix reserves contrast for vocal and treble details
-  when the bass pulses are strong, retaining the original icy Polar palette.
-- **Audio response** now offers six 0–100% controls in 5% increments, plus
-  **Reset to balanced response** (80/80/85/90/80/75 percent, low to high).
-  Legacy custom bass/midrange/treble values are copied into the corresponding
-  frequency pairs; unchanged legacy defaults migrate to the balanced preset.
-  The legacy three setting lines remain readable by earlier builds.
-- **Corner emphasis** (default 80%, adjustable in 10% steps) briefly pools
-  real arriving energy at the rounded corner midpoint. No permanent outline
-  is visible, and no corner boost is applied if the radius is zero.
-- Gradient falloff, the existing 1–10 px thickness, transport timings,
-  multi-monitor behavior and Classic Polar/Rainbow styles are unchanged.
-- During silence the energy history fades out. Pausing still starts the
-  original 450 ms overlay retraction.
-
-The gradient repeats every 4 seconds; entry is 600 ms and exit 450 ms,
-including the last 120 ms of thickness collapse. Rainbow retains its 50/220 ms envelope; the revised Corner mode uses
-frequency-specific attacks of 14–45 ms and releases of 110–240 ms, in
-addition to the transient echo timing. The per-display narrow overlay is placed behind existing
-privacy/corner overlays and shares Arco's refresh-aware motion clock.
-The capture worker shuts down when disabled or the screen locks. There is a
-brief polling delay (typically under 250 ms) in transport-state detection.
+The settings file remains spectrum-flow.txt beside settings.txt. The earlier
+three-band and six-band lines are preserved for backwards compatibility.
+V2 custom values (including individual band settings and style) survive
+upgrade; the new visual properties take their defaults. Old thickness values
+become glow size, and pulse intensity becomes audio responsiveness. Idle and
+writing modes remain disabled until explicitly enabled.
 
 ## Windows manual verification
 
-- Exit an existing Arco instance, then build and launch this branch.
-- Enable Spectrum Flow; start Spotify or a browser media session, pause,
-  resume midway through the retraction, and stop. Verify no abrupt jumps.
-- Change thickness 1 through 10 px, intensity 0 through 100%, radius 0
-  through the maximum and per-display radius. Check geometry and colour seam.
-- Verify privacy dots, Secure Arrival, tray behaviour, display hotplug,
-  device switching, lock/unlock and shutdown. Confirm no microphone capture
-  and no Spectrum Flow motion/capture when disabled.
-- Use music with a quiet vocal or cymbal over a strong bass line; switch each
-  Audio response band between 0% and 100% and verify a visible independent
-  change. Try acoustic music and sustained instruments, and verify silence
-  and pause/restart. Reset to balanced response for the recommended starting mix.
-- Check CPU/GPU usage and refresh rate on real monitors.
+- Exit existing Arco, build and launch the experimental branch.
+- Open the Spectrum Flow button in the main Arco settings; enable Music response.
+  Adjust responsiveness and brightness while music plays. Confirm the blue
+  detail remains separated under strong bass; try quiet vocals and percussion.
+- Enable Ambient Breath with music off. Adjust softness, side extension from
+  0–100%, breathing speed, corner emphasis and glow size. Verify gradients are
+  seamless across each corner and top/side tile boundary.
+- Test with different radii, radius zero, differing per-display profiles,
+  scaled desktops and multi-monitor placement. Verify no glow appears outside
+  rounded masks, below the side fade, or on a disabled display.
+- With Music response and Ambient Breath enabled, play/pause/resume; verify
+  crossfades, including quiet music and complete silence.
+- Enable Writing glow, type in another application, then stop; verify the glow
+  settles and disabling the option stops keyboard activity registration.
+- Test the settings panel with mouse and keyboard (Tab, arrows, Home/End),
+  close/reopen, restore defaults, and restart Arco to verify persistence.
+- Verify privacy dots, Secure Arrival, tray behavior, display hotplug,
+  endpoint switching, lock/unlock and shutdown. Inspect CPU/GPU usage.
 
-Unit tests cover the pure timing, envelope, colour seam and pixel geometry,
-plus Polar Echo silence, onset gating, symmetric fades and premultiplied alpha.
-Six-band tests check tone discrimination at common sample rates, quiet detail
-in mixed energy, gain controls, sustained movement, silence and companded signal precision.
-The CI job builds and runs tests on Windows; audio/visual interaction still
-requires a real Windows desktop and media session.
+CI builds and tests Windows code, including signal discrimination, settings
+migration, gradient geometry, tile continuity, highlight color protection and
+silence behavior. Real desktop visual quality, actual input behavior, and
+performance remain manual Windows checks.

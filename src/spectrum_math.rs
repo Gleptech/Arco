@@ -115,7 +115,7 @@ pub fn rainbow(hue: f32) -> [f32;3] {
 // filters stable even on high sample-rate endpoints. No FFT allocations or PCM
 // history: each channel owns only its filter state.
 pub const BAND_COUNT:usize=6;
-pub const BAND_DEFAULTS:[u8;BAND_COUNT]=[80,80,85,90,80,75];
+pub const BAND_DEFAULTS:[u8;BAND_COUNT]=[70,80,45,70,45,50];
 pub const BAND_EDGES:[f64;BAND_COUNT+1]=[20.,60.,250.,500.,2000.,4000.,20000.];
 
 #[derive(Clone,Copy,Default)]
@@ -281,8 +281,8 @@ impl PolarEcho {
 const HISTORY:usize=120;
 const HISTORY_STEP:f32=1./60.;
 const REFERENCE:[f32;BAND_COUNT]=[0.23,0.20,0.085,0.060,0.035,0.022];
-const SPEED:[f32;BAND_COUNT]=[0.85,1.0,1.13,1.38,1.62,1.85];
-const WIDTH:[f32;BAND_COUNT]=[1.12,1.0,0.79,0.57,0.37,0.22];
+const SPEED:[f32;BAND_COUNT]=[0.85,1.0,1.22,1.52,1.88,2.12];
+const WIDTH:[f32;BAND_COUNT]=[1.05,1.0,0.72,0.51,0.30,0.19];
 const DECAY_RATE:[f32;BAND_COUNT]=[1.1,1.1,1.15,1.22,1.4,1.6];
 const STRENGTH:[f32;BAND_COUNT]=[0.92,1.0,1.0,1.05,1.05,1.1];
 
@@ -302,7 +302,7 @@ impl Default for BandMotion {
     }
 }
 impl BandMotion {
-    fn step(&mut self,raw:f32,dt:f32,playing:bool,band:usize){
+    fn step(&mut self,raw:f32,dt:f32,playing:bool,band:usize,response:f32){
         let dt=dt.clamp(0.,0.1);
         // Independent, slow gain adaptation preserves the dynamics of each
         // band even when the kick is much louder than the vocal or cymbal.
@@ -311,6 +311,7 @@ impl BandMotion {
         self.reference+=(raw-self.reference)*(1.-(-dt/ref_tau).exp());
         let normalized=((raw-0.0007).max(0.)/
             REFERENCE[band].max(self.reference*1.35)).clamp(0.,1.).powf(0.62);
+        let normalized=(normalized*response.clamp(0.,1.)*1.35).min(1.);
         let tau=if normalized>self.presence{[0.045,0.04,0.03,0.025,0.018,0.014][band]}
             else{[0.24,0.23,0.19,0.16,0.13,0.11][band]};
         self.presence+=(normalized-self.presence)*(1.-(-dt/tau).exp());
@@ -326,7 +327,7 @@ impl BandMotion {
         }
         // This is a smooth carrier for sustained energy, not a beat clock.
         // It cannot draw any light without a nonzero envelope.
-        self.phase=(self.phase+dt*self.presence*(0.85+band as f32*0.32)).rem_euclid(1.);
+        self.phase=(self.phase+dt*self.presence*(1.05+band as f32*0.43)).rem_euclid(1.);
     }
     fn delayed(&self,seconds:f32)->f32{
         let t=(seconds/HISTORY_STEP).clamp(0.,(HISTORY-2) as f32);
@@ -343,8 +344,11 @@ pub struct Resonance {
 impl Resonance {
     pub fn clear(&mut self){*self=Self::default();}
     pub fn step(&mut self,levels:[f32;BAND_COUNT],dt:f32,playing:bool){
+        self.step_with_response(levels,dt,playing,1./1.35);
+    }
+    pub fn step_with_response(&mut self,levels:[f32;BAND_COUNT],dt:f32,playing:bool,response:f32){
         for (i,band) in self.bands.iter_mut().enumerate(){
-            band.step(levels[i],dt,playing,i);
+            band.step(levels[i],dt,playing,i,response);
         }
     }
     pub fn ink(&self,softness:f32,sensitivity:f32,mix:[f32;BAND_COUNT],corner:Option<CornerSpan>,emphasis:f32)->EchoInk {
@@ -357,15 +361,16 @@ impl Resonance {
             // is a true mute; a 100% treble setting is not secretly reduced.
             let weight=mix[band].clamp(0.,1.)*STRENGTH[band];
             if weight==0.0{continue}
-            let energy=if band<2{&mut bass}else{&mut detail};
+            let mut band_energy=[0.0f32;ECHO_SAMPLES];
+            let energy=&mut band_energy;
             for pulse in &motion.detector.waves {
                 let speed=(0.88+pulse.amplitude*0.35)*SPEED[band];
-                let layers=[1,1,2,3,2,2][band];
+                let layers=[1,1,2,2,2,2][band];
                 for k in 0..layers {
                     let age=pulse.age-k as f32*[0.13,0.13,0.11,0.085,0.065,0.048][band];
                     if !(0.0..2.2).contains(&age){continue}
                     let pos=age*speed;
-                    let sigma=(0.025+softness*0.075)*WIDTH[band]+k as f32*0.007;
+                    let sigma=(0.018+softness*0.042)*WIDTH[band]+k as f32*0.004;
                     let attack=(age/[0.050,0.050,0.038,0.03,0.022,0.018][band]).clamp(0.,1.);
                     let gain=(-age*DECAY_RATE[band]).exp()*attack*pulse.amplitude*0.63f32.powi(k)*weight;
                     add_gaussian(energy,pos,sigma,gain);
@@ -388,30 +393,35 @@ impl Resonance {
                 // bands and narrow high-frequency ripples. Energy history
                 // determines how much of each wave actually exists.
                 let cycles=[0.90,1.15,1.65,2.25,3.25,4.6][band];
-                let carrier=(0.5+0.5*(std::f32::consts::TAU*(d*cycles-motion.phase)).cos()).powi(2);
+                let carrier=(0.5+0.5*(std::f32::consts::TAU*(d*cycles-motion.phase)).cos()).powi(3);
                 let corner_gain=corner.map(|c|{
                     let sigma=(c.length*0.65).max(0.009);
                     1.+0.55*emphasis*(-0.5*((d-c.center)/sigma).powi(2)).exp()
                 }).unwrap_or(1.);
-                let amount=[0.16,0.18,0.31,0.38,0.36,0.34][band];
+                let amount=[0.15,0.18,0.26,0.32,0.28,0.27][band];
                 *e+=live*weight*amount*carrier*corner_gain;
             }
+            // Dominant wave wins; overlapping bands add only a small amount
+            // of light instead of stacking into a solid white strip.
+            let dest=if band<2{&mut bass}else{&mut detail};
+            for (a,b) in dest.iter_mut().zip(band_energy){*a=(*a).max(b)+0.22*(*a).min(b);}
         }
         let sensitivity=sensitivity.clamp(0.,1.);
         std::array::from_fn(|i|{
             let d=i as f32/(ECHO_SAMPLES-1) as f32;
             // Separate soft-knee layers keep the bass powerful without
             // letting a saturated bass pulse hide all vocal/treble detail.
-            let low=0.88*(1.-(-bass[i]*2.9*sensitivity).exp());
-            let high=1.-(-detail[i]*3.1*sensitivity).exp();
-            let e=low+(1.-low)*high;
+            let low=0.86*(1.-(-bass[i]*2.9*sensitivity).exp());
+            let high=0.78*(1.-(-detail[i]*3.1*sensitivity).exp());
+            let e=(low.max(high)+0.30*low.min(high)).min(0.87);
             let end=if let Some(c)=corner {
                 let f=((1.0-d)/(c.length*0.65).max(0.001)).clamp(0.,1.);
                 f*f*(3.0-2.0*f)
             }else{1.0};
             let alpha=if e<0.004{0.0}else{e.powf(0.85)*end};
             let core=(e.powf(0.75)+high*0.12).min(1.);
-            ([255.,164.+91.*core,100.+155.*core],alpha)
+            // Always retain blue chroma, including dense full-volume passages.
+            ([244.,148.+43.*core,72.+55.*core],alpha)
         })
     }
 }
@@ -424,6 +434,123 @@ fn add_gaussian(energy:&mut [f32;ECHO_SAMPLES],pos:f32,sigma:f32,gain:f32){
         *e+=(-0.5*((d-pos)/sigma).powi(2)).exp()*gain;
     }
 }
+// One continuous physical-pixel path: center, straight, quarter-circle,
+// extended side. Each small DIB samples the same geometry; tile seams cannot
+// change color, opacity, phase or path distance.
+pub const TOP_TILE:i32=64;
+pub const SIDE_TILE:i32=24;
+#[derive(Clone,Copy,Debug)]
+pub struct DissolveGeometry {
+    w:f32,h:f32,r:f32,straight:f32,arc:f32,side:f32,total:f32,spread:f32,
+}
+fn smooth(x:f32)->f32 {let x=x.clamp(0.,1.);x*x*(3.-2.*x)}
+impl DissolveGeometry {
+    pub fn new(w:usize,h:usize,radius:f32,extension:f32,softness:f32,thickness:f32)->Self{
+        let w=w as f32;let h=h as f32;
+        let r=radius.clamp(0.,w.min(h)*0.5);
+        let straight=w*0.5-r;
+        let arc=r*std::f32::consts::FRAC_PI_2;
+        let side=(h-2.*r).max(0.)*extension.clamp(0.,1.);
+        Self{w,h,r,straight,arc,side,total:(straight+arc+side).max(1.),
+             spread:3.+thickness.clamp(0.,10.)*0.75+softness.clamp(0.,1.)*11.}
+    }
+    pub fn corner(&self)->Option<CornerSpan>{
+        if self.arc<=0.001{return None}
+        Some(CornerSpan{center:(self.straight+self.arc*0.5)/self.total,length:self.arc/self.total})
+    }
+    pub fn side_end(&self)->f32{self.r+self.side}
+    // Return signed normalized distance around the perimeter and inward
+    // distance to the true visible rounded edge. Outside pixels stay clear.
+    fn project(&self,x:f32,y:f32)->Option<(f32,f32)>{
+        if x<0.||x>=self.w||y<0.||y>=self.h{return None}
+        let mid=self.w*0.5;
+        let u=(x-mid).abs();let edge=mid-u;
+        let (along,depth)=if edge<self.r && y<self.r{
+            let ax=self.r-edge;let ay=self.r-y;
+            let depth=self.r-ax.hypot(ay);
+            (self.straight+self.r*ax.atan2(ay),depth)
+        }else if (edge<self.r && y>=self.r) || (y>=self.r && edge<y){
+            (self.straight+self.arc+(y-self.r).max(0.),edge)
+        }else{(u,y)};
+        if depth<0.||depth>=self.spread||along>self.total{return None}
+        Some(((if x<mid{-along}else{along})/self.total,depth))
+    }
+    pub fn raster(&self,pixels:&mut [u8],w:usize,h:usize,ox:usize,oy:usize,
+                  progress:f32,transition_width:f32,brightness:f32,
+                  ink:impl Fn(f32)->([f32;3],f32))->bool{
+        pixels.fill(0);
+        let progress=progress.clamp(0.,1.);
+        let brightness=brightness.clamp(0.,1.);
+        if progress<=0.00001||transition_width<=0.001||brightness<=0.||w==0||h==0{return false}
+        let reach=progress*self.total;
+        let spread=self.spread*transition_width.clamp(0.,1.);
+        let cap=0.86*brightness;
+        let front=(12.+self.spread*1.6).min(self.total*0.25).max(1.);
+        let end=(self.side*0.24).clamp(12.,95.).min(self.total*0.3).max(1.);
+        let mut visible=false;
+        for y in 0..h {
+            let gy=(oy+y) as f32+0.5;
+            if gy>self.side_end().max(self.r)+self.spread {break;}
+            // Below the top glow only the two narrow side strips can draw.
+            let edge_limit=(self.r+self.spread+1.).ceil() as usize;
+            let ranges=if gy<self.spread {
+                [(0,w),(0,0)]
+            }else{
+                let left=edge_limit.saturating_sub(ox).min(w);
+                let right=(self.w as usize).saturating_sub(edge_limit).saturating_sub(ox).min(w).max(left);
+                [(0,left),(right,w)]
+            };
+            for (lo,hi) in ranges {
+                for x in lo..hi {
+                    let gx=(ox+x) as f32+0.5;
+                    let Some((d,depth))=self.project(gx,gy)else{continue};
+                    if depth>=spread{continue}
+                    let along=d.abs()*self.total;
+                    let travel=smooth((reach-along)/front);
+                    let terminal=smooth((self.total-along)/end);
+                    // A broad, strictly soft inward dissolve: no opaque stroke.
+                    let gradient=smooth(1.-depth/spread).powi(2);
+                    let (color,gain)=ink(d);
+                    let alpha=cap*gradient*travel*terminal*gain.clamp(0.,1.);
+                    let a=(255.*alpha).round() as u8;
+                    if a==0{continue}
+                    let i=(y*w+x)*4;
+                    for k in 0..3{pixels[i+k]=(color[k].clamp(0.,255.)*alpha).round() as u8;}
+                    pixels[i+3]=a;
+                    visible=true;
+                }
+            }
+        }
+        visible
+    }
+}
+pub fn sample_ink(ink:&EchoInk,d:f32)->([f32;3],f32){
+    let p=d.abs().clamp(0.,1.)*(ECHO_SAMPLES-1) as f32;
+    let a=p.floor() as usize;let b=(a+1).min(ECHO_SAMPLES-1);let f=p-a as f32;
+    (std::array::from_fn(|c|ink[a].0[c]+(ink[b].0[c]-ink[a].0[c])*f),
+     ink[a].1+(ink[b].1-ink[a].1)*f)
+}
+pub fn approach(value:f32,target:f32,dt:f32,tau:f32)->f32{
+    let v=value+(target-value)*(1.-(-dt.max(0.)/tau.max(0.01)).exp());
+    if (target-v).abs()<0.001{target}else{v}
+}
+pub fn ambient_ink(d:f32,phase:f32,corner:Option<CornerSpan>,emphasis:f32,writing:f32)
+    ->([f32;3],f32){
+    let u=d.abs();
+    let breath=0.5+0.5*(std::f32::consts::TAU*phase).sin();
+    let corner=corner.map(|c|(-0.5*((u-c.center)/(0.10+c.length)).powi(2)).exp()).unwrap_or(0.);
+    let distribution=0.46+0.38*corner*emphasis.clamp(0.,1.);
+    let swell=0.24+0.60*smooth(breath);
+    let gain=(distribution*swell+0.22*writing.clamp(0.,1.)).min(0.78);
+    ([231.,160.,92.],gain)
+}
+pub fn blend_ink(a:([f32;3],f32),b:([f32;3],f32),music:f32,ambient:f32)->([f32;3],f32){
+    let x=a.1*music.clamp(0.,1.);let y=b.1*ambient.clamp(0.,1.);
+    let total=x+y;
+    if total<=0.0001{return ([0.;3],0.)}
+    (std::array::from_fn(|i|(a.0[i]*x+b.0[i]*y)/total),total.min(1.))
+}
+
 pub fn raster_polar(pixels:&mut [u8],w:usize,h:usize,radius:f32,thickness:f32,
                     progress:f32,ink:&EchoInk){
     raster_edge(pixels,w,h,radius,thickness,progress,|d|{
@@ -597,6 +724,41 @@ mod tests {
         let mut empty=Resonance::default();
         for _ in 0..200 {empty.step([0.;BAND_COUNT],0.01,true);}
         assert!(empty.ink(0.75,1.,mix,Some(span),0.8).iter().all(|v|v.1==0.));
+    }
+
+    #[test] fn dissolve_follows_curves_and_extended_sides_without_tile_seams(){
+        let w=320usize;let h=220usize;
+        let a=DissolveGeometry::new(w,h,30.,0.65,0.8,4.);
+        let b=DissolveGeometry::new(w,h,30.,0.,0.8,4.);
+        assert!(a.side_end()>b.side_end()+80.);
+        assert!(a.corner().unwrap().center<b.corner().unwrap().center);
+        assert!(a.project(0.5,0.5).is_none());
+        let ink=|_:f32|([244.,160.,92.],1.);
+        let mut whole=vec![0;w*h*4];
+        assert!(a.raster(&mut whole,w,h,0,0,1.,1.,0.75,ink));
+        let mut side=vec![0;24*(h-64)*4];
+        a.raster(&mut side,24,h-64,0,64,1.,1.,0.75,ink);
+        for y in 64..h {for x in 0..24 {
+            assert_eq!(&whole[(y*w+x)*4..(y*w+x)*4+4],&side[((y-64)*24+x)*4..((y-64)*24+x)*4+4]);
+        }}
+        assert!(whole[(80*w)*4+3]>0);
+        assert_eq!(whole[(200*w)*4+3],0);
+        assert!(whole[(w/2)*4+3]>whole[(5*w+w/2)*4+3]);
+        assert!(whole.chunks_exact(4).all(|p|p[0]<=p[3]&&p[1]<=p[3]&&p[2]<=p[3]));
+        let mut none=vec![0;w*h*4];b.raster(&mut none,w,h,0,0,1.,1.,0.75,ink);
+        assert_eq!(none[(80*w)*4+3],0);
+    }
+    #[test] fn ambient_is_soft_and_highlight_chroma_is_protected(){
+        let g=DissolveGeometry::new(300,200,32.,0.5,0.75,3.);
+        let a=ambient_ink(0.,0.,g.corner(),0.8,0.);
+        let b=ambient_ink(0.,0.25,g.corner(),0.8,0.);
+        assert!(b.1>a.1&&b.1<0.78);
+        assert!(b.0[0]>b.0[1]&&b.0[1]>b.0[2]);
+        let mut r=Resonance::default();
+        for _ in 0..60{r.step([0.4;BAND_COUNT],1./60.,true);}
+        let ink=r.ink(0.75,1.,[1.;BAND_COUNT],g.corner(),0.8);
+        assert!(ink.iter().all(|v|v.0[0]-v.0[2]>100.&&v.1<=1.));
+        assert_eq!(blend_ink(a,b,0.,0.).1,0.);
     }
 
 }

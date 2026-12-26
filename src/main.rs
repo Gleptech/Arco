@@ -3037,6 +3037,7 @@ mod design {
     pub const SWITCH_INSET:i32=(SWITCH_H-SWITCH_KNOB)/2;
     pub const VALUE_FIELD:DipRect=DipRect::new(SLIDER_END-62,RADIUS_CARD.y+S12,62,28);
     pub const RESET_BUTTON:DipRect=DipRect::new(PANEL_X,RESET_CARD.y+(RESET_CARD.h-S32)/2,156,S32);
+    pub const SPECTRUM_BUTTON:DipRect=DipRect::new(RESET_BUTTON.right()+S12,RESET_BUTTON.y,SLIDER_END-RESET_BUTTON.right()-S12,S32);
     pub const RESET_ICON_X:i32=11;
     pub const RESET_ICON_Y:i32=8;
     pub const RESET_ICON_DIA:f32=13.;
@@ -3108,6 +3109,7 @@ fn hit(x: i32, y: i32) -> i32 {
     else if SELECTOR.contains(x,y) { 13 }
     else if AMBIENT_CARD.contains(x,y) { 12 }
     else if RESET_HIT.contains(x,y) { 4 }
+    else if SPECTRUM_BUTTON.contains(x,y) { 14 }
     else if SLIDER_HIT.contains(x,y) { 6 }
     else { 0 }
 }
@@ -3116,6 +3118,7 @@ unsafe fn activate(id: i32) {
         13 => { display_menu(SETTINGS.with(Cell::get)); private_activity(None); },
         3 => toggle_overlay(),
         4 => restore_default(),
+        14 => spectrum::open_panel(SETTINGS.with(Cell::get)),
         12 => {
             AMBIENT_ENABLED.with(|v| v.set(!v.get()));
             if AMBIENT_ENABLED.with(Cell::get) {
@@ -3144,6 +3147,7 @@ unsafe extern "system" fn settings_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LP
             }
             0
         }
+        spectrum::KEYBOARD_ACTIVITY_MESSAGE => { spectrum::keyboard_input(hwnd,lp); DefWindowProcW(hwnd,msg,wp,lp) }
         WM_TIMER if wp == spectrum::POLL_TIMER => { spectrum::poll(hwnd); 0 }
         WM_TIMER if wp == ARRIVAL_TIMER => {
             arrival_tick(hwnd);
@@ -3249,6 +3253,7 @@ unsafe extern "system" fn settings_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LP
         }
         WM_SETTINGCHANGE | WM_THEMECHANGED | WM_SYSCOLORCHANGE | 0x031E => {
             update_fluent_theme(hwnd);
+            spectrum::invalidate_panel();
             DefWindowProcW(hwnd, msg, wp, lp)
         }
         WM_DPICHANGED => {
@@ -3457,6 +3462,7 @@ unsafe extern "system" fn settings_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LP
             0
         }
         WM_CLOSE => {
+            spectrum::close_panel();
             reset_private_view(hwnd);
             if TRAY.with(Cell::get) {
                 ShowWindow(hwnd, SW_HIDE);
@@ -3801,6 +3807,8 @@ unsafe fn paint_preview_legacy(hwnd: HWND) {
     shape(dc,RESET_BUTTON.x,RESET_BUTTON.y,RESET_BUTTON.w,RESET_BUTTON.h,2*CONTROL_RADIUS,rgb_to_colorref(theme.control));
     words(dc,RESET_BUTTON.x+S12,RESET_BUTTON.y+7,"Restore default",BODY_SIZE as i32,400,
         rgb_to_colorref(if HOVER.with(Cell::get)==4 {theme.text} else {theme.accent}));
+    shape(dc,SPECTRUM_BUTTON.x,SPECTRUM_BUTTON.y,SPECTRUM_BUTTON.w,SPECTRUM_BUTTON.h,2*CONTROL_RADIUS,rgb_to_colorref(theme.control));
+    words(dc,SPECTRUM_BUTTON.x+S12,SPECTRUM_BUTTON.y+7,"Spectrum Flow",BODY_SIZE as i32,500,rgb_to_colorref(theme.text));
     words(dc,MARGIN,FOOTER_TEXT_Y,APP_VERSION,CAPTION_SIZE as i32,400,rgb_to_colorref(theme.secondary));
     let align = SetTextAlign(dc, 2);
     words(
@@ -4560,6 +4568,8 @@ mod polish {
             }
             for (x,y,a,b) in reset_arrow_lines() { line(g,t.secondary,x,y,a,b); }
             text(g,f,(RESET_BUTTON.x+RESET_TEXT_X) as f32,(RESET_BUTTON.y+RESET_TEXT_Y) as f32,RESET_LABEL,BODY_SIZE,t.text);
+            control_box(g,t,14,SPECTRUM_BUTTON);
+            text(g,f,(SPECTRUM_BUTTON.x+S12) as f32,(SPECTRUM_BUTTON.y+7) as f32,"Spectrum Flow",BODY_SIZE,t.text);
             rect(g,MARGIN as f32,FOOTER_Y as f32,(SETTINGS_WIDTH-2*MARGIN) as f32,STROKE as f32,0.,t.stroke);
             text(g,f,MARGIN as f32,FOOTER_TEXT_Y as f32,APP_VERSION,CAPTION_SIZE,t.secondary);
             rect(g,190.,(FOOTER_TEXT_Y+6) as f32,7.,7.,3.5,if en {t.accent} else {t.track});
@@ -4868,6 +4878,8 @@ mod fluent_reconstruction_tests {
         assert_eq!(hit(POWER_CARD.cx(),POWER_CARD.y+1),3);
         assert_eq!(hit(AMBIENT_CARD.cx(),AMBIENT_CARD.y+1),12);
         assert_eq!(hit(RESET_BUTTON.cx(),RESET_BUTTON.y+1),4);
+        assert_eq!(hit(SPECTRUM_BUTTON.cx(),SPECTRUM_BUTTON.y+1),14);
+        assert!(SPECTRUM_BUTTON.right()<=RESET_CARD.right()-CARD_PADDING);
         assert_eq!(hit(SLIDER_END,TRACK_Y),6);
         assert_eq!(hit(CONTROL_X-1,TRACK_Y),0);
         assert_eq!(slider_position(0.),PANEL_X as f32);
