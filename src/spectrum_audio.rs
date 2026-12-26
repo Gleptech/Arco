@@ -1,8 +1,8 @@
 // Windows GSMTC transport state + render-endpoint WASAPI loopback.
 // All COM/WinRT objects are confined to the worker MTA. No audio is stored.
 use super::{AudioCom, NetworkGuid, CoCreateInstance};
-use super::spectrum_math::BandFilter;
-use std::{ffi::c_void, mem, ptr, sync::{Arc, atomic::{AtomicBool, AtomicU32, Ordering}}, thread, time::{Duration, Instant}};
+use super::spectrum_math::{BandFilter, BandCoefficients, BAND_COUNT};
+use std::{ffi::c_void, mem, ptr, sync::{Arc, atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering}}, thread, time::{Duration, Instant}};
 
 const fn guid(a:u32,b:u16,c:u16,d:[u8;8])->NetworkGuid { NetworkGuid {a,b,c,d} }
 const STATICS:NetworkGuid=guid(0x2050c4ee,0x11a0,0x57de,[0xae,0xd7,0xc9,0x7c,0x70,0x33,0x82,0x45]);
@@ -97,7 +97,7 @@ unsafe fn device_id(device:&AudioCom)->Option<Vec<u16>>{
     CoTaskMemFree(p.cast());
     Some(id)
 }
-struct Loopback { client:AudioCom, capture:AudioCom, format:Format, filters:Vec<BandFilter>, id:Vec<u16> }
+struct Loopback { client:AudioCom, capture:AudioCom, format:Format, filters:Vec<BandFilter>, coefficients:BandCoefficients, id:Vec<u16> }
 impl Drop for Loopback {
     fn drop(&mut self){unsafe{
         let stop:unsafe extern "system" fn(*mut c_void)->i32=mem::transmute(self.client.slot(11));
@@ -125,14 +125,14 @@ impl Loopback {
         let start:unsafe extern "system" fn(*mut c_void)->i32=mem::transmute(client.slot(10));
         if start(client.0)<0{return None}
         let filters=vec![BandFilter::default();format.channels];
-        Some(Self{client,capture,format,filters,id})
+        let coefficients=BandFilter::coefficients(format.rate);
+        Some(Self{client,capture,format,filters,coefficients,id})
     }
-    unsafe fn read(&mut self)->Option<Option<(f32,[f32;3])>>{
+    unsafe fn read(&mut self)->Option<Option<(f32,[f32;BAND_COUNT])>>{
         let next:unsafe extern "system" fn(*mut c_void,*mut u32)->i32=mem::transmute(self.capture.slot(5));
         let get:unsafe extern "system" fn(*mut c_void,*mut *mut u8,*mut u32,*mut u32,*mut u64,*mut u64)->i32=mem::transmute(self.capture.slot(3));
         let release:unsafe extern "system" fn(*mut c_void,u32)->i32=mem::transmute(self.capture.slot(4));
-        let mut sum=0.0f64; let mut bands=[0.0f64;3]; let mut count=0u64;
-        let k=BandFilter::coefficients(self.format.rate);
+        let mut sum=0.0f64; let mut classic_bass=0.0f64; let mut bands=[0.0f64;BAND_COUNT]; let mut count=0u64;
         for _ in 0..64 {
             let mut packet=0;
             if next(self.capture.0,&mut packet)<0{return None}
@@ -151,8 +151,10 @@ impl Loopback {
                         }
                     };
                     let v=if v.is_finite(){v.clamp(-1.0,1.0)}else{0.0};
-                    let band=self.filters[c].sample(v,k);
-                    for j in 0..3{bands[j]+=f64::from(band[j]*band[j]);}
+                    let band=self.filters[c].sample(v,&self.coefficients);
+                    for j in 0..BAND_COUNT{bands[j]+=f64::from(band[j]*band[j]);}
+                    let low=self.filters[c].classic_low();
+                    classic_bass+=f64::from(low*low);
                     sum+=f64::from(v*v);count+=1;
                 }
             }
@@ -161,20 +163,24 @@ impl Loopback {
         if count==0{return Some(None)}
         let rms=(sum/count as f64).sqrt() as f32;
         let band_rms=bands.map(|v|(v/count as f64).sqrt() as f32);
-        let levels=std::array::from_fn(|i|(band_rms[i]*[3.5,3.0,4.0][i]).clamp(0.,1.));
-        Some(Some(((rms*1.5+band_rms[0]*2.5).clamp(0.,1.),levels)))
+        let low=(classic_bass/count as f64).sqrt() as f32;
+        // The render engine normalizes each raw RMS band independently.
+        Some(Some(((rms*1.5+low*2.5).clamp(0.,1.),band_rms)))
     }
 }
 #[derive(Default)]
-pub struct Signal {pub playing:AtomicBool,pub level:AtomicU32, pub available:AtomicBool,bands:AtomicU32}
+pub struct Signal {pub playing:AtomicBool,pub level:AtomicU32, pub available:AtomicBool,bands:AtomicU64}
 impl Signal {
-    pub fn bands(&self)->[f32;3]{
+    pub fn bands(&self)->[f32;BAND_COUNT]{
         let packed=self.bands.load(Ordering::Relaxed);
-        std::array::from_fn(|i|((packed>>(i*8))&255) as f32/255.0)
+        // 10-bit square-root companding preserves quiet detail and allows
+        // all six bands to be read together in one atomic snapshot.
+        std::array::from_fn(|i|(((packed>>(i*10))&1023) as f32/1023.).powi(2))
     }
-    fn publish(&self,level:f32,bands:[f32;3]){
+    fn publish(&self,level:f32,bands:[f32;BAND_COUNT]){
         self.level.store(level.to_bits(),Ordering::Relaxed);
-        let packed=bands.iter().enumerate().fold(0u32,|a,(i,v)|a|(((v.clamp(0.,1.)*255.0).round() as u32)<<(i*8)));
+        let packed=bands.iter().enumerate().fold(0u64,|a,(i,v)|
+            a|(((v.clamp(0.,1.).sqrt()*1023.).round() as u64)<<(i*10)));
         self.bands.store(packed,Ordering::Relaxed);
     }
 }
@@ -232,13 +238,29 @@ unsafe fn run(signal:&Signal,stop:&AtomicBool){
                     signal.publish(value,bands);
                 }
                 Some(None) if last_packet.elapsed()<Duration::from_millis(80)=>{},
-                Some(None)=>signal.publish(0.,[0.;3]),
-                None=>{audio=None;signal.publish(0.,[0.;3]);}
+                Some(None)=>signal.publish(0.,[0.;BAND_COUNT]),
+                None=>{audio=None;signal.publish(0.,[0.;BAND_COUNT]);}
             }
         }else{
-            audio=None;signal.publish(0.,[0.;3]);
+            audio=None;signal.publish(0.,[0.;BAND_COUNT]);
             last_endpoint=now-Duration::from_secs(1);
         }
         thread::sleep(Duration::from_millis(if signal.playing.load(Ordering::Relaxed){15}else{100}));
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test] fn companded_six_band_signal_keeps_quiet_detail(){
+        let signal=Signal::default();
+        let bands=[0.25,0.12,0.012,0.005,0.001,0.0005];
+        signal.publish(0.5,bands);
+        for (i,actual) in signal.bands().iter().enumerate(){
+            assert!((actual-bands[i]).abs()<0.0006);
+            assert!(*actual>0.);
+        }
+        signal.publish(0.,[0.;BAND_COUNT]);
+        assert_eq!(signal.bands(),[0.;BAND_COUNT]);
     }
 }

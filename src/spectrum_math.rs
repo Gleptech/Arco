@@ -110,19 +110,74 @@ pub fn rainbow(hue: f32) -> [f32;3] {
     std::array::from_fn(|c| STOPS[i][c]+(STOPS[i+1][c]-STOPS[i][c])*f)
 }
 
-// Lightweight three-band filter bank. Each channel has independent filter
-// history; the render worker publishes only normalized RMS energy, not PCM.
+// Six actual frequency bands. Sixth-order high/low rolloffs reduce bass
+// leakage into the vocal/presence bands. Double precision keeps the sub-bass
+// filters stable even on high sample-rate endpoints. No FFT allocations or PCM
+// history: each channel owns only its filter state.
+pub const BAND_COUNT:usize=6;
+pub const BAND_DEFAULTS:[u8;BAND_COUNT]=[80,80,85,90,80,75];
+pub const BAND_EDGES:[f64;BAND_COUNT+1]=[20.,60.,250.,500.,2000.,4000.,20000.];
+
 #[derive(Clone,Copy,Default)]
-pub struct BandFilter {low:f32,upper:f32}
+struct Biquad {z1:f64,z2:f64}
+#[derive(Clone,Copy)]
+struct Coeff {b0:f64,b1:f64,b2:f64,a1:f64,a2:f64}
+impl Coeff {
+    fn butterworth(hz:f64,rate:f64,high:bool,q:f64)->Self {
+        let w=std::f64::consts::TAU*hz.min(rate*0.45)/rate;
+        let (sin,cos)=w.sin_cos();
+        let alpha=sin/(2.*q);
+        let norm=1./(1.+alpha);
+        let b0=if high{(1.+cos)*0.5}else{(1.-cos)*0.5};
+        Self{b0:b0*norm,b1:(if high{-2.}else{2.})*b0*norm,b2:b0*norm,
+             a1:-2.*cos*norm,a2:(1.-alpha)*norm}
+    }
+}
+impl Biquad {
+    #[inline]
+    fn sample(&mut self,x:f64,c:Coeff)->f64 {
+        let y=c.b0*x+self.z1;
+        self.z1=c.b1*x-c.a1*y+self.z2;
+        self.z2=c.b2*x-c.a2*y;
+        // Avoid denormal slowdowns in long silent passages.
+        if self.z1.abs()<1e-24{self.z1=0.;}
+        if self.z2.abs()<1e-24{self.z2=0.;}
+        y
+    }
+}
+#[derive(Clone,Copy)]
+struct BandPass {high:[Coeff;3],low:[Coeff;3],enabled:bool}
+pub struct BandCoefficients {bands:[BandPass;BAND_COUNT],classic:f32}
+#[derive(Clone,Copy,Default)]
+pub struct BandFilter {states:[[Biquad;6];BAND_COUNT],classic_low:f32}
 impl BandFilter {
-    pub fn coefficients(rate:f32)->[f32;2] {
-        [150.0f32,2500.0].map(|hz|1.0-(-std::f32::consts::TAU*hz.min(rate*0.45)/rate).exp())
+    pub fn coefficients(rate:f32)->BandCoefficients {
+        let rate=f64::from(rate.max(1000.));
+        // Correct Q factors for a sixth-order Butterworth cascade.
+        let q=[0.5176380902,0.7071067812,1.9318516526];
+        BandCoefficients {
+            bands:std::array::from_fn(|i|BandPass{
+                high:q.map(|q|Coeff::butterworth(BAND_EDGES[i],rate,true,q)),
+                low:q.map(|q|Coeff::butterworth(BAND_EDGES[i+1],rate,false,q)),
+                enabled:BAND_EDGES[i]<rate*0.45,
+            }),
+            classic:(1.-(-std::f64::consts::TAU*150./rate).exp()) as f32,
+        }
     }
-    pub fn sample(&mut self,value:f32,k:[f32;2])->[f32;3] {
-        self.low+=k[0]*(value-self.low);
-        self.upper+=k[1]*(value-self.upper);
-        [self.low,self.upper-self.low,value-self.upper]
+    pub fn sample(&mut self,value:f32,k:&BandCoefficients)->[f32;BAND_COUNT] {
+        self.classic_low+=k.classic*(value-self.classic_low);
+        std::array::from_fn(|i|{
+            let c=&k.bands[i];
+            if !c.enabled{return 0.;}
+            let s=&mut self.states[i];
+            let mut x=f64::from(value);
+            for j in 0..3 {x=s[j].sample(x,c.high[j]);}
+            for j in 0..3 {x=s[j+3].sample(x,c.low[j]);}
+            x as f32
+        })
     }
+    // Preserve the original Rainbow and Classic Polar audio drive.
+    pub fn classic_low(&self)->f32 {self.classic_low}
 }
 
 // Match raster_edge's actual inset centerline. Values describe the midpoint
@@ -220,59 +275,142 @@ impl PolarEcho {
         })
     }
 }
-// Each musical band owns a separate onset detector. Nothing is generated
-// on a metronome: the moving pulses originate only from live audio energy.
+// Each band owns an adaptive level reference, onset detector and a short
+// history of *actual* audio energy. A moving envelope complements the existing
+// transient echoes, so sustained instruments remain visible without fake beats.
+const HISTORY:usize=120;
+const HISTORY_STEP:f32=1./60.;
+const REFERENCE:[f32;BAND_COUNT]=[0.23,0.20,0.085,0.060,0.035,0.022];
+const SPEED:[f32;BAND_COUNT]=[0.85,1.0,1.13,1.38,1.62,1.85];
+const WIDTH:[f32;BAND_COUNT]=[1.12,1.0,0.79,0.57,0.37,0.22];
+const DECAY_RATE:[f32;BAND_COUNT]=[1.1,1.1,1.15,1.22,1.4,1.6];
+const STRENGTH:[f32;BAND_COUNT]=[0.92,1.0,1.0,1.05,1.05,1.1];
+
+struct BandMotion {
+    detector:PolarEcho,
+    reference:f32,
+    presence:f32,
+    history:[f32;HISTORY],
+    head:usize,
+    elapsed:f32,
+    phase:f32,
+}
+impl Default for BandMotion {
+    fn default()->Self {
+        Self{detector:PolarEcho::default(),reference:0.,presence:0.,history:[0.;HISTORY],
+             head:0,elapsed:0.,phase:0.}
+    }
+}
+impl BandMotion {
+    fn step(&mut self,raw:f32,dt:f32,playing:bool,band:usize){
+        let dt=dt.clamp(0.,0.1);
+        // Independent, slow gain adaptation preserves the dynamics of each
+        // band even when the kick is much louder than the vocal or cymbal.
+        let raw=if playing && raw.is_finite(){raw.clamp(0.,1.)}else{0.};
+        let ref_tau=if raw>self.reference{0.45}else{3.5};
+        self.reference+=(raw-self.reference)*(1.-(-dt/ref_tau).exp());
+        let normalized=((raw-0.0007).max(0.)/
+            REFERENCE[band].max(self.reference*1.35)).clamp(0.,1.).powf(0.62);
+        let tau=if normalized>self.presence{[0.045,0.04,0.03,0.025,0.018,0.014][band]}
+            else{[0.24,0.23,0.19,0.16,0.13,0.11][band]};
+        self.presence+=(normalized-self.presence)*(1.-(-dt/tau).exp());
+        if self.presence<0.001 {self.presence=0.;}
+        self.detector.step(normalized,dt,playing,1.);
+        // Sample the envelope at fixed time intervals, regardless of refresh
+        // rate. Delay across the edge makes music-driven changes travel.
+        self.elapsed+=dt;
+        while self.elapsed>=HISTORY_STEP {
+            self.elapsed-=HISTORY_STEP;
+            self.head=(self.head+1)%HISTORY;
+            self.history[self.head]=self.presence;
+        }
+        // This is a smooth carrier for sustained energy, not a beat clock.
+        // It cannot draw any light without a nonzero envelope.
+        self.phase=(self.phase+dt*self.presence*(0.85+band as f32*0.32)).rem_euclid(1.);
+    }
+    fn delayed(&self,seconds:f32)->f32{
+        let t=(seconds/HISTORY_STEP).clamp(0.,(HISTORY-2) as f32);
+        let i=t.floor() as usize;let f=t-i as f32;
+        let a=self.history[(self.head+HISTORY-i)%HISTORY];
+        let b=self.history[(self.head+HISTORY-i-1)%HISTORY];
+        a+(b-a)*f
+    }
+}
 #[derive(Default)]
 pub struct Resonance {
-    bands:[PolarEcho;3],
+    bands:[BandMotion;BAND_COUNT],
 }
 impl Resonance {
     pub fn clear(&mut self){*self=Self::default();}
-    pub fn step(&mut self,levels:[f32;3],dt:f32,playing:bool,sensitivity:f32,mix:[f32;3]){
-        for i in 0..3 {
-            self.bands[i].step(levels[i],dt,playing && mix[i]>0.,sensitivity*mix[i]);
+    pub fn step(&mut self,levels:[f32;BAND_COUNT],dt:f32,playing:bool){
+        for (i,band) in self.bands.iter_mut().enumerate(){
+            band.step(levels[i],dt,playing,i);
         }
     }
-    pub fn ink(&self,softness:f32,sensitivity:f32,mix:[f32;3],corner:Option<CornerSpan>,emphasis:f32)->EchoInk {
-        let mut energy=[0.0f32;ECHO_SAMPLES];
+    pub fn ink(&self,softness:f32,sensitivity:f32,mix:[f32;BAND_COUNT],corner:Option<CornerSpan>,emphasis:f32)->EchoInk {
+        let mut bass=[0.0f32;ECHO_SAMPLES];
+        let mut detail=[0.0f32;ECHO_SAMPLES];
         let softness=softness.clamp(0.,1.);
         let emphasis=emphasis.clamp(0.,1.);
-        for (band,detector) in self.bands.iter().enumerate(){
-            let weight=mix[band].clamp(0.,1.)*[1.0,0.74,0.46][band];
+        for (band,motion) in self.bands.iter().enumerate(){
+            // Apply the user's gain once, at the ink stage. A 0% setting
+            // is a true mute; a 100% treble setting is not secretly reduced.
+            let weight=mix[band].clamp(0.,1.)*STRENGTH[band];
             if weight==0.0{continue}
-            for pulse in &detector.waves {
-                let speed=(0.88+pulse.amplitude*0.35)*[1.0,1.05,1.24][band];
-                for k in 0..[1,3,2][band] {
-                    let age=pulse.age-k as f32*[0.13,0.11,0.065][band];
+            let energy=if band<2{&mut bass}else{&mut detail};
+            for pulse in &motion.detector.waves {
+                let speed=(0.88+pulse.amplitude*0.35)*SPEED[band];
+                let layers=[1,1,2,3,2,2][band];
+                for k in 0..layers {
+                    let age=pulse.age-k as f32*[0.13,0.13,0.11,0.085,0.065,0.048][band];
                     if !(0.0..2.2).contains(&age){continue}
                     let pos=age*speed;
-                    let sigma=(0.025+softness*0.075)*[1.0,0.65,0.33][band]+k as f32*0.012;
-                    let attack=(age/(if band==2{0.025}else{ATTACK})).clamp(0.,1.);
-                    let gain=(-age*[1.1,1.4,2.9][band]).exp()*attack*pulse.amplitude*0.63f32.powi(k)*weight;
-                    add_gaussian(&mut energy,pos,sigma,gain);
+                    let sigma=(0.025+softness*0.075)*WIDTH[band]+k as f32*0.007;
+                    let attack=(age/[0.050,0.050,0.038,0.03,0.022,0.018][band]).clamp(0.,1.);
+                    let gain=(-age*DECAY_RATE[band]).exp()*attack*pulse.amplitude*0.63f32.powi(k)*weight;
+                    add_gaussian(energy,pos,sigma,gain);
                 }
                 if let Some(c)=corner {
-                    // Brief energy pooling exactly at the current curve,
-                    // gated by the actual pulse's arrival, not a static arc.
                     let age=pulse.age-c.center/speed;
                     if age>=0.0 && emphasis>0.0 {
                         let attack=(age/0.045).clamp(0.,1.);
-                        let gain=attack*(-age*4.0).exp()*pulse.amplitude*weight*emphasis*[1.4,0.95,0.55][band];
-                        add_gaussian(&mut energy,c.center,(c.length*0.55).max(0.009),gain);
+                        let gain=attack*(-age*4.0).exp()*pulse.amplitude*weight*emphasis*
+                            [1.4,1.4,1.15,1.05,0.95,0.85][band];
+                        add_gaussian(energy,c.center,(c.length*0.55).max(0.009),gain);
                     }
                 }
             }
+            for (i,e) in energy.iter_mut().enumerate(){
+                let d=i as f32/(ECHO_SAMPLES-1) as f32;
+                let live=motion.delayed(d/SPEED[band]);
+                if live<0.003{continue}
+                // Different wavelengths: wide bass swells, rolling vocal
+                // bands and narrow high-frequency ripples. Energy history
+                // determines how much of each wave actually exists.
+                let cycles=[0.90,1.15,1.65,2.25,3.25,4.6][band];
+                let carrier=(0.5+0.5*(std::f32::consts::TAU*(d*cycles-motion.phase)).cos()).powi(2);
+                let corner_gain=corner.map(|c|{
+                    let sigma=(c.length*0.65).max(0.009);
+                    1.+0.55*emphasis*(-0.5*((d-c.center)/sigma).powi(2)).exp()
+                }).unwrap_or(1.);
+                let amount=[0.16,0.18,0.31,0.38,0.36,0.34][band];
+                *e+=live*weight*amount*carrier*corner_gain;
+            }
         }
+        let sensitivity=sensitivity.clamp(0.,1.);
         std::array::from_fn(|i|{
             let d=i as f32/(ECHO_SAMPLES-1) as f32;
-            let e=(energy[i]*sensitivity.clamp(0.,1.)*2.7).clamp(0.,1.);
-            // Dissolve down the last part of each rounded corner only.
+            // Separate soft-knee layers keep the bass powerful without
+            // letting a saturated bass pulse hide all vocal/treble detail.
+            let low=0.88*(1.-(-bass[i]*2.9*sensitivity).exp());
+            let high=1.-(-detail[i]*3.1*sensitivity).exp();
+            let e=low+(1.-low)*high;
             let end=if let Some(c)=corner {
                 let f=((1.0-d)/(c.length*0.65).max(0.001)).clamp(0.,1.);
                 f*f*(3.0-2.0*f)
             }else{1.0};
             let alpha=if e<0.004{0.0}else{e.powf(0.85)*end};
-            let core=e.powf(0.75);
+            let core=(e.powf(0.75)+high*0.12).min(1.);
             ([255.,164.+91.*core,100.+155.*core],alpha)
         })
     }
@@ -367,37 +505,98 @@ mod tests {
         assert!(ink.iter().filter(|v|v.1>0.05).count()>hard.iter().filter(|v|v.1>0.05).count());
     }
 
-    #[test] fn frequency_bank_separates_three_bands(){
+    #[test] fn frequency_bank_separates_six_bands(){
+        for rate in [44100.,48000.,96000.] {
+            let k=BandFilter::coefficients(rate);
+            for (expected,hz) in [38.,122.,355.,1000.,3000.,8500.].into_iter().enumerate(){
+                let mut f=BandFilter::default();
+                let mut energy=[0.;BAND_COUNT];
+                let count=(rate*0.30) as usize;
+                for i in 0..count {
+                    let v=(std::f32::consts::TAU*hz*i as f32/rate).sin();
+                    let band=f.sample(v,&k);
+                    if i>=count/3 {for j in 0..BAND_COUNT {energy[j]+=band[j]*band[j];}}
+                }
+                assert!(energy.iter().enumerate().all(|(i,e)|i==expected||energy[expected]>*e),
+                    "rate {rate}, frequency {hz}, energy {energy:?}");
+            }
+        }
+    }
+    #[test] fn quiet_vocal_and_treble_survive_loud_bass_in_capture(){
         let rate=48000.;
         let k=BandFilter::coefficients(rate);
-        for (expected,hz) in [60.,800.,8000.].into_iter().enumerate(){
+        let measure=|mixed:bool|{
             let mut f=BandFilter::default();
-            let mut energy=[0.;3];
-            for i in 0..4800 {
-                let v=(std::f32::consts::TAU*hz*i as f32/rate).sin();
-                let band=f.sample(v,k);
-                if i>=1000 {for j in 0..3 {energy[j]+=band[j]*band[j];}}
+            let mut power=[0.;BAND_COUNT];
+            for i in 0..14400 {
+                let t=std::f32::consts::TAU*i as f32/rate;
+                let mut value=0.45*(122.*t).sin();
+                if mixed{value+=0.025*(1000.*t).sin()+0.008*(8500.*t).sin();}
+                let bands=f.sample(value,&k);
+                if i>=4800 {for j in 0..BAND_COUNT {power[j]+=bands[j]*bands[j];}}
             }
-            assert!(energy.iter().enumerate().all(|(i,e)|i==expected||energy[expected]>*e));
+            power.map(|p|(p/9600.).sqrt())
+        };
+        let bass=measure(false);
+        let mixed=measure(true);
+        assert!(bass[1]>0.28);
+        assert!(bass[3]<0.0007 && bass[5]<0.0001);
+        assert!(mixed[3]>0.012 && mixed[5]>0.004);
+        assert!((mixed[1]-bass[1]).abs()<0.002);
+    }
+    #[test] fn quiet_high_band_stays_visible_under_bass(){
+        let mut r=Resonance::default();
+        // Bass much louder in RMS than the vocal and treble.
+        let levels=[0.,0.35,0.,0.012,0.,0.006];
+        for _ in 0..27 {r.step(levels,1./60.,true);}
+        let mut bass_only=[0.;BAND_COUNT];bass_only[1]=0.8;
+        let mut full=bass_only;full[3]=0.9;full[5]=0.75;
+        let bass=r.ink(0.75,1.,bass_only,None,0.8);
+        let music=r.ink(0.75,1.,full,None,0.8);
+        assert!(bass.iter().any(|v|v.1>0.4));
+        assert!(music.iter().zip(bass.iter()).any(|(m,b)|m.1>b.1+0.05));
+        for band in [3,5] {
+            let mut mix=[0.;BAND_COUNT];mix[band]=1.;
+            let strong=r.ink(0.75,1.,mix,None,0.8);
+            assert!(strong.iter().any(|v|v.1>0.15));
+            mix[band]=0.2;
+            let weak=r.ink(0.75,1.,mix,None,0.8);
+            assert!(strong.iter().zip(weak.iter()).any(|(a,b)|a.1>b.1+0.08));
+            mix[band]=0.;
+            assert!(r.ink(0.75,1.,mix,None,0.8).iter().all(|v|v.1==0.));
         }
+    }
+    #[test] fn sustained_vocals_move_and_silence_recedes(){
+        let mut r=Resonance::default();
+        let mix=BAND_DEFAULTS.map(|v|f32::from(v)/100.);
+        for _ in 0..210 {r.step([0.,0.,0.012,0.025,0.004,0.],1./60.,true);}
+        let a=r.ink(0.75,1.,mix,None,0.8);
+        for _ in 0..18 {r.step([0.,0.,0.012,0.025,0.004,0.],1./60.,true);}
+        let b=r.ink(0.75,1.,mix,None,0.8);
+        assert!(a.iter().any(|v|v.1>0.15));
+        assert!(a.iter().zip(b.iter()).any(|(x,y)|(x.1-y.1).abs()>0.03));
+        assert!(r.bands.iter().all(|b|b.detector.waves.is_empty()));
+        for _ in 0..360 {r.step([0.;BAND_COUNT],1./60.,true);}
+        assert!(r.ink(0.75,1.,mix,None,0.8).iter().all(|v|v.1==0.));
+        assert!(r.ink(0.75,0.,mix,None,0.8).iter().all(|v|v.1==0.));
     }
     #[test] fn corner_resonance_arrival_fade_and_zero_radius(){
         let span=corner_span(1920,32.,3.).unwrap();
         assert!(span.center<1.0 && span.center>0.9);
         assert!(corner_span(1920,0.,3.).is_none());
         let mut r=Resonance::default();
-        // Inject an existing onset into the pure visual engine for geometry testing.
-        r.bands[0].waves.push(Echo{age:span.center/1.23+0.18,amplitude:1.0});
-        let silent=r.ink(0.75,1.,[0.;3],Some(span),0.8);
+        r.bands[1].detector.waves.push(Echo{age:span.center/1.23+0.18,amplitude:1.0});
+        let silent=r.ink(0.75,1.,[0.;BAND_COUNT],Some(span),0.8);
         assert!(silent.iter().all(|v|v.1==0.));
-        let plain=r.ink(0.75,1.,[0.8,0.,0.],Some(span),0.);
-        let emphasized=r.ink(0.75,1.,[0.8,0.,0.],Some(span),0.8);
+        let mix=[0.,0.8,0.,0.,0.,0.];
+        let plain=r.ink(0.75,1.,mix,Some(span),0.);
+        let emphasized=r.ink(0.75,1.,mix,Some(span),0.8);
         let index=(span.center*(ECHO_SAMPLES-1) as f32).round() as usize;
         assert!(emphasized[index].1>plain[index].1);
         assert_eq!(emphasized[ECHO_SAMPLES-1].1,0.);
         let mut empty=Resonance::default();
-        for _ in 0..200 {empty.step([0.;3],0.01,true,1.,[0.8,0.65,0.5]);}
-        assert!(empty.ink(0.75,1.,[0.8,0.65,0.5],Some(span),0.8).iter().all(|v|v.1==0.));
+        for _ in 0..200 {empty.step([0.;BAND_COUNT],0.01,true);}
+        assert!(empty.ink(0.75,1.,mix,Some(span),0.8).iter().all(|v|v.1==0.));
     }
 
 }

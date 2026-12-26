@@ -2,7 +2,7 @@
 // Arco's existing corner mask, privacy dots and arrival effects stay above it.
 use super::*;
 use super::spectrum_audio::Worker;
-use super::spectrum_math::{self, Transition, PolarEcho, EchoInk, Resonance};
+use super::spectrum_math::{self, Transition, PolarEcho, EchoInk, Resonance, BAND_COUNT, BAND_DEFAULTS};
 use std::sync::atomic::Ordering;
 use std::time::Instant;
 
@@ -17,12 +17,13 @@ const FALLOFF:usize=280;
 const CORNER:usize=290;
 const BAND:usize=320;
 const BAND_STRIDE:usize=32;
+const BALANCE:usize=BAND+BAND_COUNT*BAND_STRIDE;
 #[derive(Clone,Copy,PartialEq,Eq)]
 enum Style {Rainbow,Polar,Corner}
 
 #[derive(Clone,Copy)]
-struct Options {enabled:bool, thickness:u8, pulse:u8,style:Style,falloff:u8,emphasis:u8,bands:[u8;3]}
-impl Default for Options {fn default()->Self{Self{enabled:false,thickness:1,pulse:100,style:Style::Corner,falloff:75,emphasis:80,bands:[80,65,50]}}}
+struct Options {enabled:bool, thickness:u8, pulse:u8,style:Style,falloff:u8,emphasis:u8,bands:[u8;BAND_COUNT]}
+impl Default for Options {fn default()->Self{Self{enabled:false,thickness:1,pulse:100,style:Style::Corner,falloff:75,emphasis:80,bands:BAND_DEFAULTS}}}
 struct Layer {
     monitor:MonitorRect, hwnd:HWND, dc:HDC, bitmap:HBITMAP, old:HGDIOBJ,
     bits:*mut u8, height:i32, transition:Transition, shown:bool,
@@ -109,7 +110,15 @@ pub fn load(){
             let style=match it.next(){Some("rainbow")=>Style::Rainbow,Some("polar-classic")=>Style::Polar,_=>Style::Corner};
             let falloff=it.next().and_then(|s|s.parse::<u8>().ok()).unwrap_or(75).min(100);
             let emphasis=it.next().and_then(|v|v.parse::<u8>().ok()).unwrap_or(80).min(100);
-            let bands=[80,65,50].map(|default|it.next().and_then(|v|v.parse::<u8>().ok()).unwrap_or(default).min(100));
+            let legacy=[80,65,50].map(|default|it.next().and_then(|v|v.parse::<u8>().ok()).unwrap_or(default).min(100));
+            // Keep the original three lines for older Arco builds. Legacy
+            // custom settings are split into pairs; the old untouched defaults
+            // migrate to the more balanced six-band preset.
+            let bands=if it.next()==Some("six-band-v2") {
+                BAND_DEFAULTS.map(|default|it.next().and_then(|v|v.parse::<u8>().ok()).unwrap_or(default).min(100))
+            }else if legacy==[80,65,50]{BAND_DEFAULTS}else{
+                [legacy[0],legacy[0],legacy[1],legacy[1],legacy[2],legacy[2]]
+            };
             STATE.with(|s|s.borrow_mut().opts=Options{enabled,thickness,pulse,style,falloff,emphasis,bands});
         }
     }
@@ -117,7 +126,9 @@ pub fn load(){
 fn save(opts:Options){
     if let Some(p)=path(){
         if let Some(parent)=p.parent(){let _=std::fs::create_dir_all(parent);}
-        if let Err(e)=std::fs::write(p,format!("{}\n{}\n{}\n{}\n{}\n{}\n{}\n{}\n{}\n",opts.enabled,opts.thickness,opts.pulse,match opts.style{Style::Rainbow=>"rainbow",Style::Polar=>"polar-classic",Style::Corner=>"corner"},opts.falloff,opts.emphasis,opts.bands[0],opts.bands[1],opts.bands[2])){eprintln!("Spectrum Flow settings: {e}");}
+        let mut settings=format!("{}\n{}\n{}\n{}\n{}\n{}\n{}\n{}\n{}\nsix-band-v2\n",opts.enabled,opts.thickness,opts.pulse,match opts.style{Style::Rainbow=>"rainbow",Style::Polar=>"polar-classic",Style::Corner=>"corner"},opts.falloff,opts.emphasis,opts.bands[1],opts.bands[3],opts.bands[5]);
+        for value in opts.bands {settings.push_str(&format!("{value}\n"));}
+        if let Err(e)=std::fs::write(p,settings){eprintln!("Spectrum Flow settings: {e}");}
     }
 }
 pub unsafe fn menu(menu:HMENU){
@@ -165,7 +176,9 @@ pub unsafe fn menu(menu:HMENU){
         }
         let mix=CreatePopupMenu();
         if !mix.is_null(){
-            for (band,label) in ["Bass","Midrange","Treble"].into_iter().enumerate(){
+            AppendMenuW(mix,MF_STRING,BALANCE,wide("Reset to balanced response").as_ptr());
+            AppendMenuW(mix,MF_SEPARATOR,0,ptr::null());
+            for (band,label) in ["Sub-bass (20-60 Hz)","Bass (60-250 Hz)","Low mids (250-500 Hz)","Vocals / mids (500 Hz-2 kHz)","Presence (2-4 kHz)","Treble (4-20 kHz)"].into_iter().enumerate(){
                 let menu=CreatePopupMenu();
                 if menu.is_null(){continue}
                 for i in 0..=20{
@@ -178,8 +191,8 @@ pub unsafe fn menu(menu:HMENU){
     }
     AppendMenuW(menu,MF_POPUP,popup as usize,wide("Ambient Awareness / Spectrum Flow").as_ptr());
 }
-pub fn handles(id:usize)->bool{id==TOGGLE || (THICKNESS+1..=THICKNESS+10).contains(&id) || (PULSE..=PULSE+10).contains(&id)||id==STYLE_RAINBOW||id==STYLE_POLAR||id==STYLE_CORNER||(FALLOFF..=FALLOFF+4).contains(&id)||(CORNER..=CORNER+10).contains(&id)||band_command(id).is_some()}
-fn band_command(id:usize)->Option<(usize,u8)>{let delta=id.checked_sub(BAND)?;let band=delta/BAND_STRIDE;let step=delta%BAND_STRIDE;(band<3 && step<=20).then_some((band,(step*5) as u8))}
+pub fn handles(id:usize)->bool{id==TOGGLE || (THICKNESS+1..=THICKNESS+10).contains(&id) || (PULSE..=PULSE+10).contains(&id)||id==STYLE_RAINBOW||id==STYLE_POLAR||id==STYLE_CORNER||(FALLOFF..=FALLOFF+4).contains(&id)||(CORNER..=CORNER+10).contains(&id)||id==BALANCE||band_command(id).is_some()}
+fn band_command(id:usize)->Option<(usize,u8)>{let delta=id.checked_sub(BAND)?;let band=delta/BAND_STRIDE;let step=delta%BAND_STRIDE;(band<BAND_COUNT && step<=20).then_some((band,(step*5) as u8))}
 pub unsafe fn command(hwnd:HWND,id:usize){
     let opts=STATE.with(|s|{
         let mut s=s.borrow_mut();
@@ -192,6 +205,7 @@ pub unsafe fn command(hwnd:HWND,id:usize){
         }
         else if (FALLOFF..=FALLOFF+4).contains(&id){s.opts.falloff=((id-FALLOFF)*25) as u8}
         else if (CORNER..=CORNER+10).contains(&id){s.opts.emphasis=((id-CORNER)*10) as u8}
+        else if id==BALANCE{s.opts.bands=BAND_DEFAULTS;}
         else if let Some((band,value))=band_command(id){s.opts.bands[band]=value;}
         s.opts
     });
@@ -226,8 +240,8 @@ pub unsafe fn tick(){
             Some(s.echo.ink(opts.falloff as f32/100.0,opts.pulse as f32/100.0))
         }else{None};
         if opts.style==Style::Corner {
-            let bands=s.worker.as_ref().map(|w|w.signal.bands()).unwrap_or([0.;3]);
-            s.resonance.step(bands,dt,playing,opts.pulse as f32/100.,opts.bands.map(|v|v as f32/100.));
+            let bands=s.worker.as_ref().map(|w|w.signal.bands()).unwrap_or([0.;BAND_COUNT]);
+            s.resonance.step(bands,dt,playing);
         }
         let level=s.level;
         let state=&mut *s;
