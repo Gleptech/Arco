@@ -108,10 +108,12 @@ struct BandMeter {
         // Compare real bass transients with an adaptive baseline; no synthetic
         // clocks, tempo assumptions, random pulses, or volume-only beat events.
         let raw = gate ? energy.bass : 0
-        if raw > max(0.004, bassBaseline * 1.42, previousBass * 1.08),
-           now - lastOnset >= 0.15 {
+        if raw > max(0.0025, bassBaseline * 1.22, previousBass * 1.045),
+           now - lastOnset >= 0.13 {
             reading.serial &+= 1
-            reading.impact = min(1, max(0.12, b * 1.05 + 0.10))
+            let relative = raw / max(bassBaseline, 0.0025)
+            let transientBoost = min(0.25, max(0, (relative - 1.15) * 0.16))
+            reading.impact = min(1, max(0.12, b * 1.10 + 0.10 + transientBoost))
             lastOnset = now
         }
         bassBaseline += (raw - bassBaseline) * (1 - exp(-dt / 0.60))
@@ -306,10 +308,10 @@ struct AscentPulse {
     func value(at position: Double, now: Double) -> Double {
         let elapsed = now - birth
         guard elapsed >= 0, elapsed < duration, position >= 0, position <= reach else { return 0 }
-        let phase = elapsed / duration
+        let phase = min(1, elapsed / (duration * 0.78))
         let front = reach * (1 - pow(1 - phase, 1.7))
         let difference = front - position
-        let width = reach * (difference >= 0 ? 0.23 : 0.045)
+        let width = reach * (difference >= 0 ? 0.30 : 0.055)
         let shape = exp(-pow(difference / max(0.008, width), 2))
         let attack = min(1, elapsed / 0.045)
         let release = min(1, (duration - elapsed) / 0.16)
@@ -360,6 +362,7 @@ enum HarmonicSelfTests {
         check(quiet.reach < strong.reach && strong.reach == 1, "stronger bass travels farther")
         check(quiet.value(at: 0.9, now: 0.2) == 0, "quiet pulse cannot reach top")
         check(strong.value(at: 0.5, now: 2) == 0, "expired pulse disappears")
+        check(strong.value(at: 1, now: strong.duration * 0.80) > 0.5, "strong bass reaches and illuminates the center")
         return failures == 0
     }
 }
