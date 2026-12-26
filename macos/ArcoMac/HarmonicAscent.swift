@@ -292,9 +292,11 @@ private final class DisplayGlow {
     }
 
     func update(pulses: [AscentPulse], bass: Double, mid: Double, treble: Double,
-                now: Double, intensity: Double, reduced: Bool) {
+                now: Double, intensity: Double, reduced: Bool,
+                intelligence: HarmonicIntelligenceMotion, mix: Double,
+                tuning: IntelligenceTuning, sideReach: Double) {
         let strength = min(0.88, intensity * 1.50)
-        if strength == 0 || (pulses.isEmpty && max(bass, mid, treble) < 0.003) {
+        if strength == 0 || (pulses.isEmpty && (mix < 0.001 || intelligence.waves.isEmpty) && max(bass, mid, treble, intelligence.sustain) < 0.003) {
             for panel in panels.values { panel.show(false) }
             return
         }
@@ -307,7 +309,10 @@ private final class DisplayGlow {
         let horizontalLength = Double(geometry.horizontalLength)
         let verticalLength = Double(geometry.verticalLength)
         // Prepare time-dependent values once per frame, not for every pixel.
-        let acrossWaves = acrossEnabled && !reduced ? pulses.compactMap { $0.acrossWave(now: now) } : []
+        let acrossWaves = mix < 0.999 && acrossEnabled && !reduced ? pulses.compactMap { $0.acrossWave(now: now) } : []
+        let adaptiveFields = mix > 0.001 && !reduced ? intelligence.waves.map { $0.field } : []
+        let sideLimit = halfArc + max(0, verticalLength - halfArc) * sideReach
+        let fadeLength = min(55, max(12, sideLimit * 0.24))
         for index in 0..<geometry.sampleCount {
             let s = geometry.coordinate(at: index)
             let distance = abs(s)
@@ -333,7 +338,7 @@ private final class DisplayGlow {
             let farFade = AcrossWave.ease((1 - sidePosition) * 14)
             let sideEntry = 1 - AcrossWave.ease(-s / max(12, halfArc + 10))
             var side = 0.0
-            if !reduced && sideEnabled && sideEntry > 0 {
+            if mix < 0.999 && !reduced && sideEnabled && sideEntry > 0 {
                 for pulse in pulses {
                     side = max(side, pulse.value(at: max(0, s) / verticalLength, now: now))
                 }
@@ -342,7 +347,22 @@ private final class DisplayGlow {
             // Local details remain softly attached to the chosen corners.
             let allow = directionEnabled ? 1.0 : 1 - AcrossWave.ease(distance / max(1, halfArc + 10))
             let localLevel = max(cornerBass * sideEntry, detail * allow) * (s >= 0 ? farFade : 1)
-            let level = Float(min(0.88, strength * max(localLevel, centerBass, across, side)))
+            let legacy = max(localLevel, centerBass, across, side)
+            // Intelligence stays on the same signed-distance field. Only
+            // longitudinal energy changes; bloom/inset never grow inward.
+            var adaptive = 0.0
+            if mix > 0.001 {
+                let exit = AcrossWave.ease((sideLimit - s) / fadeLength)
+                var waveLevel = 0.0
+                for field in adaptiveFields {
+                    waveLevel = max(waveLevel, field.value(at: fromCenter) * exit)
+                }
+                let center = intelligence.sustain * 0.16 * exp(-pow((s + horizontalLength) / 54, 2))
+                // Real mid/treble envelopes, localized; no synthetic oscillators.
+                let texture = localFade * max(mid * 0.19, treble * 0.12) * exit
+                adaptive = max(waveLevel, center, texture) * tuning.profile.brightness
+            }
+            let level = Float(min(0.88, strength * (legacy * (1 - mix) + adaptive * mix)))
             values.append(level)
             if s > halfArc { sideMax = max(sideMax, level) }
             else if s < -halfArc { acrossMax = max(acrossMax, level) }
@@ -375,6 +395,12 @@ final class HarmonicController: NSObject {
     private var displays: [CGDirectDisplayID: DisplayGlow] = [:]
     private var pulses: [AscentPulse] = []
     private var seen: UInt64 = 0
+    private var adaptiveSeen: UInt64 = 0
+    private var intelligence = HarmonicIntelligenceMotion()
+    private var mode: HarmonicMode = .ascent
+    private var tuning = IntelligenceTuning()
+    private var modeMix = 0.0
+    private var sideReach = 0.75
     private var bass = 0.0, mid = 0.0, treble = 0.0
     private var lastTick = 0.0
     private var enabled = false
@@ -386,12 +412,17 @@ final class HarmonicController: NSObject {
     private var routeListener: AudioObjectPropertyListenerBlock?
 
     func configure(enabled requested: Bool, intensity value: Double, style requestedStyle: HarmonicStyle,
-                   preferences: CornerPreferences) {
+                   preferences: CornerPreferences, mode requestedMode: HarmonicMode,
+                   tuning requestedTuning: IntelligenceTuning) {
         let changed = requested != enabled
         enabled = requested
         intensity = value.isFinite ? min(max(value, 0), 1) : 0.40
         let newStyle = requestedStyle.normalized
         if style.position != newStyle.position || style.bassTravel != newStyle.bassTravel { pulses.removeAll() }
+        mode = requestedMode
+        tuning = requestedTuning.normalized
+        // While off, adopt the selected settings without a startup flash.
+        if changed { modeMix = mode == .intelligence ? 1 : 0; sideReach = tuning.sideReach }
         style = newStyle
         self.preferences = preferences
         if !enabled {
@@ -418,6 +449,7 @@ final class HarmonicController: NSObject {
                 try source.start()
                 session = source
                 seen = 0
+                adaptiveSeen = 0
                 lastTick = ProcessInfo.processInfo.systemUptime
                 reconcile()
                 installRouteListener()
@@ -514,6 +546,8 @@ final class HarmonicController: NSObject {
         for display in displays.values { display.close() }
         displays.removeAll()
         pulses.removeAll()
+        intelligence = HarmonicIntelligenceMotion()
+        adaptiveSeen = 0
         bass = 0; mid = 0; treble = 0
         seen = 0
     }
@@ -540,11 +574,23 @@ final class HarmonicController: NSObject {
                 pulses.append(AscentPulse(birth: now, impact: reading.impact))
             }
         }
+        var adaptiveHit: Double? = nil
+        if active && reading.adaptiveSerial != adaptiveSeen {
+            adaptiveSeen = reading.adaptiveSerial
+            if adaptiveSeen != 0 { adaptiveHit = reading.adaptiveImpact }
+        }
+        intelligence.advance(dt: dt, bass: active ? reading.adaptiveBass : 0,
+                             impact: adaptiveHit, tuning: tuning, reduced: reduced)
+        let targetMix: Double = mode == .intelligence ? 1 : 0
+        modeMix = reduced ? targetMix : modeMix + (targetMix - modeMix) * (1 - exp(-dt / 0.095))
+        if abs(modeMix - targetMix) < 0.001 { modeMix = targetMix }
+        sideReach += (tuning.sideReach - sideReach) * (1 - exp(-dt / 0.12))
         pulses.removeAll { now - $0.birth >= $0.lifetime }
         if reduced { pulses.removeAll() }
         for display in displays.values {
             display.update(pulses: pulses, bass: bass, mid: mid, treble: treble, now: now,
-                           intensity: intensity, reduced: reduced)
+                           intensity: intensity, reduced: reduced, intelligence: intelligence,
+                           mix: modeMix, tuning: tuning, sideReach: sideReach)
         }
         if active { setStatus("Live · system audio") }
         else { setStatus("Waiting for audio · play music or check permission") }
