@@ -79,6 +79,9 @@ struct MeterReading {
     var serial: UInt64 = 0
     var impact = 0.0
     var timestamp = -1.0
+    var adaptiveBass = 0.0
+    var adaptiveSerial: UInt64 = 0
+    var adaptiveImpact = 0.0
 }
 
 struct BandMeter {
@@ -86,6 +89,8 @@ struct BandMeter {
     private var bassBaseline = 0.0
     private var previousBass = 0.0
     private var lastOnset = -10.0
+    private var adaptiveReference = 0.003
+    private var lastAdaptiveOnset = -10.0
 
     static func normalized(_ rms: Double, floor: Double, ceiling: Double) -> Double {
         guard rms.isFinite, rms > 0 else { return 0 }
@@ -115,6 +120,19 @@ struct BandMeter {
             let transientBoost = min(0.25, max(0, (relative - 1.15) * 0.16))
             reading.impact = min(1, max(0.12, b * 1.10 + 0.10 + transientBoost))
             lastOnset = now
+        }
+        // A slowly decaying peak reference adapts to the current track's
+        // dynamics. Separate onset detection keeps the legacy mode unchanged.
+        adaptiveReference = max(0.003, raw, adaptiveReference * exp(-dt / 6))
+        let relativeLevel = min(1, sqrt(raw / adaptiveReference))
+        let adaptiveLevel = gate ? 0.64 * relativeLevel + 0.36 * b : 0
+        reading.adaptiveBass = envelope(reading.adaptiveBass, adaptiveLevel, dt: dt)
+        if raw > max(0.00035, bassBaseline * 1.18, previousBass * 1.055),
+           now - lastAdaptiveOnset >= 0.13 {
+            let novelty = min(1, max(0, (raw / max(bassBaseline, 0.00035) - 1) / 2))
+            reading.adaptiveImpact = min(1, max(0.10, 0.78 * adaptiveLevel + 0.22 * novelty))
+            reading.adaptiveSerial &+= 1
+            lastAdaptiveOnset = now
         }
         bassBaseline += (raw - bassBaseline) * (1 - exp(-dt / 0.60))
         previousBass = raw
@@ -360,6 +378,124 @@ struct AscentPulse {
     }
 }
 
+/// Local signal-driven motion, not a genre classifier or an AI service.
+enum HarmonicMode: String, CaseIterable, Identifiable, Hashable {
+    case ascent = "Ascent"
+    case intelligence = "Intelligence"
+    var id: Self { self }
+}
+enum HarmonicProfile: String, CaseIterable, Identifiable, Hashable {
+    case subtle = "Subtle"
+    case adaptive = "Adaptive"
+    case expressive = "Expressive"
+    var id: Self { self }
+    var gain: Double {
+        switch self { case .subtle: return 0.78; case .adaptive: return 1; case .expressive: return 1.18 }
+    }
+    var brightness: Double {
+        switch self { case .subtle: return 0.68; case .adaptive: return 0.86; case .expressive: return 1 }
+    }
+}
+
+struct IntelligenceTuning: Equatable {
+    var profile: HarmonicProfile = .adaptive
+    var responsiveness = 0.45
+    var sideReach = 0.75
+    var diffusion = 0.65
+
+    var normalized: Self {
+        func unit(_ value: Double, _ fallback: Double) -> Double {
+            value.isFinite ? min(1, max(0, value)) : fallback
+        }
+        return Self(profile: profile, responsiveness: unit(responsiveness, 0.45),
+                    sideReach: unit(sideReach, 0.75), diffusion: unit(diffusion, 0.65))
+    }
+}
+
+/// Distance is in half-edge lengths: 0 is the center, 1 the center of
+/// the corner arc. The same physical-distance coordinate continues up
+/// the side, with no new animation or velocity reset at the corner.
+struct InertialWave {
+    let impact: Double
+    var age = 0.0
+    var front = 0.0
+    var velocity = 0.0
+    var impulse: Double
+    var width = 0.055
+    var opacity = 0.0
+    var boost = 0.0
+    static let lifetime = 3.0
+
+    init(impact: Double, drive: Double) {
+        self.impact = impact
+        impulse = drive * 68
+    }
+
+    mutating func advance(dt: Double, sustain: Double, cadence: Double, diffusion: Double) {
+        age += dt
+        // Finite acceleration, then friction. Sustained energy reduces drag;
+        // dense beats increase resistance instead of lighting the whole edge.
+        let drag = 1.75 + 0.52 * AcrossWave.ease((front - 0.82) / 0.6)
+            + 0.68 * cadence - 0.30 * sustain
+        let launch = impulse * exp(-age / 0.09)
+        velocity = (velocity + (launch + boost) * dt) * exp(-drag * dt)
+        boost *= exp(-dt / 0.13)
+        front += velocity * dt
+        width += dt * (0.055 + 0.17 * diffusion) * exp(-age / 1.1)
+        let attack = AcrossWave.ease(age / 0.085)
+        let release = exp(-age / (0.40 + 0.53 * impact + 0.12 * sustain))
+        // Silk diffusion spreads energy, but does not increase brightness.
+        let dilution = sqrt(0.055 / max(0.055, width))
+        opacity = impact * attack * release * (0.60 + 0.40 * dilution)
+            * AcrossWave.ease((Self.lifetime - age) / 0.38)
+    }
+
+    var field: AcrossWave { AcrossWave(front: front, width: width, opacity: opacity) }
+}
+
+struct HarmonicIntelligenceMotion {
+    private(set) var waves: [InertialWave] = []
+    private(set) var sustain = 0.0
+    private(set) var cadence = 0.0
+    private var timeSinceHit = 10.0
+
+    mutating func advance(dt rawDT: Double, bass: Double, impact: Double?, tuning input: IntelligenceTuning,
+                          reduced: Bool) {
+        let dt = min(0.20, max(0, rawDT))
+        let tuning = input.normalized
+        let target = min(1, max(0, bass))
+        sustain += (target - sustain) * (1 - exp(-dt / (target > sustain ? 0.22 : 0.28)))
+        timeSinceHit += dt
+        if let impact {
+            let density = 1 - AcrossWave.ease((timeSinceHit - 0.13) / 0.65)
+            cadence += (density - cadence) * 0.42
+            timeSinceHit = 0
+            if !reduced {
+                let strength = min(1, max(0, impact * tuning.profile.gain * (0.76 + 0.52 * tuning.responsiveness)))
+                if strength > 0 {
+                    // A new impulse can lend momentum to a still-nearby
+                    // wave. Its position and opacity are never reset.
+                    for i in waves.indices where waves[i].front < 0.36 {
+                        waves[i].boost += 3.6 * strength * (1 - AcrossWave.ease(waves[i].front / 0.36))
+                    }
+                    let drive = pow(strength, 1.38) * (1 - 0.16 * cadence)
+                    waves.append(InertialWave(impact: strength, drive: drive))
+                }
+            }
+        }
+        cadence *= exp(-dt / 1.1)
+        if reduced { waves.removeAll(); return }
+        // Small substeps keep integration stable across timer jitter.
+        let steps = max(1, Int(ceil(dt * 120)))
+        for _ in 0..<steps {
+            for i in waves.indices {
+                waves[i].advance(dt: dt / Double(steps), sustain: sustain, cadence: cadence, diffusion: tuning.diffusion)
+            }
+        }
+        waves.removeAll { $0.age >= InertialWave.lifetime }
+    }
+}
+
 enum HarmonicSelfTests {
     static func run() -> Bool {
         var failures = 0
@@ -428,6 +564,31 @@ enum HarmonicSelfTests {
               "across fades continuously to zero before removal")
         check(strong.lifetime >= strong.acrossDuration && strong.lifetime >= strong.duration,
               "overlapping paths expire only after completing both releases")
+        check(meter.reading.adaptiveSerial == 1, "adaptive detector ignores sustained bass")
+        var quietMeter = BandMeter()
+        quietMeter.update(BandEnergy(bass: 0.001, rms: 0.002), duration: 0.02, now: 1)
+        check(quietMeter.reading.serial == 0 && quietMeter.reading.adaptiveSerial == 1,
+              "adaptive detector responds to quiet real bass without altering legacy detection")
+        let tuning = IntelligenceTuning()
+        var softMotion = HarmonicIntelligenceMotion(), strongMotion = HarmonicIntelligenceMotion()
+        for i in 0..<120 {
+            softMotion.advance(dt: 1.0 / 120, bass: 0, impact: i == 0 ? 0.25 : nil, tuning: tuning, reduced: false)
+            strongMotion.advance(dt: 1.0 / 120, bass: 0, impact: i == 0 ? 1 : nil, tuning: tuning, reduced: false)
+        }
+        check(softMotion.waves[0].front < 1 && strongMotion.waves[0].front > 1.1,
+              "inertia carries strong hits around the corner, quiet hits stay across")
+        let first = strongMotion.waves[0]
+        strongMotion.advance(dt: 1.0 / 120, bass: 0.4, impact: 0.8, tuning: tuning, reduced: false)
+        check(strongMotion.waves.count == 2 && strongMotion.waves[0].front >= first.front,
+              "new impulse preserves existing motion")
+        check(strongMotion.waves[0].width > first.width && strongMotion.waves[0].opacity <= 1,
+              "diffusion expands without additive brightness")
+        for _ in 0..<480 {
+            strongMotion.advance(dt: 1.0 / 120, bass: 0, impact: nil, tuning: tuning, reduced: false)
+        }
+        check(strongMotion.waves.isEmpty && strongMotion.sustain < 0.001, "silence releases all momentum")
+        softMotion.advance(dt: 1.0 / 120, bass: 0.8, impact: 1, tuning: tuning, reduced: true)
+        check(softMotion.waves.isEmpty, "reduced motion suppresses traveling waves")
         return failures == 0
     }
 }
