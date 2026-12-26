@@ -1,4 +1,4 @@
-# Arco for macOS · 0.3.0 experimental
+# Arco for macOS · 0.3.1 experimental
 
 A native Swift/AppKit port of Arco's adjustable display rounding with opt-in Harmonic Ascent system-audio lighting. This lab is separate from the Windows Rust utility; no Windows sources, releases or settings have been changed.
 
@@ -57,11 +57,11 @@ If Xcode is installed but `xcodebuild` reports that only command-line tools are 
 4. To recover the original thin edge, choose Bottom, 0 pt inset, and 3 pt bloom. Reset placement restores the updated defaults.
 
 - Monochrome white only, with no change to the black rounding masks.
-- **Bass travel** has three modes: Sides, Across, and Both (default). With Bottom selected, Sides rises toward the top; Across sends simultaneous bass waves toward the center of the bottom edge; Both combines them. Top mirrors the path. Quiet transients travel partway; strong hits reach the horizontal center and fade, or dissolve before the opposite side corners. Sustained bass remains visible at the origin.
+- **Bass travel** has three modes: Sides, Across, and Both (default). With Bottom selected, Sides rises toward the top; Across gathers a single soft white pulse at the center, then expands outward along the selected edge; Both combines it with the separate side ascent. Quiet transients travel partway; strong hits pass smoothly through the rounded corners and dissolve over a short side tail. Across has a 65 ms eased attack, impact-dependent travel, and a 290 ms eased release. Overlapping pulses use bounded maximum opacity rather than additive brightness; they remain alive until their releases finish. Sustained bass stays softly visible at the selected origin.
 - Midrange and treble remain localized around the chosen corners, including a short dissolving horizontal tail. No constant white glow.
 - Five small click-through windows sample one shared analytic rounded contour at native Retina backing resolution. Cross-edge opacity has a compact smooth falloff; the same distance coordinate and alpha function meet at each corner/side/horizontal join. No rectangular blur layers, low-resolution upscaling, or additive white blending. Inset and bloom stay adjustable; the maximum occupied band at the straight edges is 24 pt (12 pt inset + 12 pt bloom).
 - The top position on a built-in display follows the calibrated lower radius if the top mask is disabled; exact factory curvature still needs visual calibration.
-- Respects reduced-motion settings (stationary lower-corner response instead of traveling pulses).
+- Respects reduced-motion settings (stationary response at the selected origins instead of traveling pulses).
 - Uses a private, unmuted Core Audio process tap of the system mix, including nonmusic sounds. No microphone input, files, retained PCM, display capture or network transfer. The analyzer retains only scalar envelopes and filter state. The real playback device is not reassigned or muted.
 - Enablement is session-only for privacy; intensity, position, inset, bloom, bass travel and measurement-guide preferences persist. Turning off or quitting releases the private device and tap. Sleep releases the tap; wake restarts it if explicitly enabled for the current run.
 - If audio permissions or protected playback prevent access, the animation stays dark. Check System Settings > Privacy & Security > Screen & System Audio Recording (or System Audio Recording), and toggle Harmonic Ascent off/on. If necessary, quit and reopen after granting permission. Verify protected Apple Music tracks and headphone/output changes on the actual Mac; system audio can vary by source and OS.
@@ -80,7 +80,7 @@ The native curve is an approximation, not a known factory corner-radius measurem
 4. Move the Dock, change desktop resolution, sleep/wake, and attach/detach an external display. Check alignment.
 5. Quit and reopen, ensuring settings persist and only one icon appears.
 6. Observe idle CPU and memory in Activity Monitor. The 60 Hz visual update and analysis run only with Harmonic Ascent enabled; silent edges hide and there is no animation when disabled. Exact usage must be measured on hardware.
-7. Enable the visualizer, grant audio permission, and test Apple Music, a browser, headphones and a different output. Confirm audio continues normally; verify strong bass travels along both sides and mids/treble remain at the selected corners. Move between Top and Bottom, adjust inset and bloom during playback, and verify the live change without restarting. Silence should fade to darkness.
+7. Enable the visualizer, grant audio permission, and test Apple Music, a browser, headphones and a different output. Confirm audio continues normally; verify Across begins at the center and releases smoothly around the corners, Sides travels along both sides, and mids/treble remain at the selected corners. Move between Top and Bottom, adjust inset and bloom during playback, and verify the live change without restarting. Silence should fade to darkness.
 8. Turn the visualizer off and verify the system-audio indicator disappears, without changing corner rounding.
 
 ## Scope
