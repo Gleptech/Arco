@@ -1,4 +1,4 @@
-# Arco for macOS · 0.2.0 experimental
+# Arco for macOS · 0.2.1 experimental
 
 A native Swift/AppKit port of Arco's adjustable display rounding with opt-in Harmonic Ascent system-audio lighting. This lab is separate from the Windows Rust utility; no Windows sources, releases or settings have been changed.
 
@@ -50,17 +50,19 @@ If Xcode is installed but `xcodebuild` reports that only command-line tools are 
 
 ## Harmonic Ascent (experimental)
 
-1. In the Arco menu or Settings, enable **Harmonic Ascent**. Accept macOS system-audio capture permission if prompted.
+1. In the Arco menu, enable **Harmonic Ascent**, then choose **Harmonic Settings…** (or the Harmonic tab in Settings). Accept macOS system-audio capture permission if prompted.
 2. Play audio in Apple Music, a browser or another app. Watch the status in Settings: **Live · system audio** confirms non-silent audio samples are being received.
-3. Start with the default **25% intensity**. Increase only if the effect is too faint.
+3. Tune the effect live: choose **Bottom** or **Top** position, adjust **Edge inset** from 0–12 logical points, and **Bloom width** from 2–12 points. The default look is 2 pt inset and 7 pt bloom, with increased contrast and a 40% initial intensity for new settings. Existing saved intensity is preserved. Try 45–55% if it is still too faint.
+4. To recover the original thin edge, choose Bottom, 0 pt inset, and 3 pt bloom. Reset placement restores the updated defaults.
 
 - Monochrome white only, with no change to the black rounding masks.
-- Bass transients travel upward along the two vertical sides; quiet transients travel partway, strong ones approach the top. The horizontal center and top edge remain untouched.
-- Midrange and treble use independent band envelopes and short-range movement in the lower corners only. No constant white glow.
-- The straight side panels are exactly 3 logical points wide; the curved corner strokes are at most 2.6 points wide with a dissolving, short bottom tail.
+- With Bottom selected, bass transients travel upward along both vertical sides; with Top selected the motion is mirrored downward. Quiet transients travel partway and strong transients approach the opposite end, fading before its corners. The horizontal center remains untouched.
+- Midrange and treble remain localized around the chosen corners, including a short dissolving horizontal tail. No constant white glow.
+- The straight side panels and soft curved strokes are bounded by the chosen 2–12 pt bloom width. Inset moves the light inward symmetrically without changing the black corner masks. A continuous side alpha mask and layered curve falloff keep the edges soft, not a hard border. At maximum width and inset, the effect occupies at most the outer 24 pt on the straight sides.
+- The top position on a built-in display follows the calibrated lower radius if the top mask is disabled; exact factory curvature still needs visual calibration.
 - Respects reduced-motion settings (stationary lower-corner response instead of traveling pulses).
 - Uses a private, unmuted Core Audio process tap of the system mix, including nonmusic sounds. No microphone input, files, retained PCM, display capture or network transfer. The analyzer retains only scalar envelopes and filter state. The real playback device is not reassigned or muted.
-- Enablement is session-only for privacy; intensity persists. Turning off or quitting releases the private device and tap. Sleep releases the tap; wake restarts it if explicitly enabled for the current run.
+- Enablement is session-only for privacy; intensity, position, inset, and bloom persist. Turning off or quitting releases the private device and tap. Sleep releases the tap; wake restarts it if explicitly enabled for the current run.
 - If audio permissions or protected playback prevent access, the animation stays dark. Check System Settings > Privacy & Security > Screen & System Audio Recording (or System Audio Recording), and toggle Harmonic Ascent off/on. If necessary, quit and reopen after granting permission. Verify protected Apple Music tracks and headphone/output changes on the actual Mac; system audio can vary by source and OS.
 
 ## Rendering
@@ -77,7 +79,7 @@ The native curve is an approximation, not a known factory corner-radius measurem
 4. Move the Dock, change desktop resolution, sleep/wake, and attach/detach an external display. Check alignment.
 5. Quit and reopen, ensuring settings persist and only one icon appears.
 6. Observe idle CPU and memory in Activity Monitor. The 60 Hz visual update and analysis run only with Harmonic Ascent enabled; silent edges hide and there is no animation when disabled. Exact usage must be measured on hardware.
-7. Enable the visualizer, grant audio permission, and test Apple Music, a browser, headphones and a different output. Confirm audio continues normally; verify strong bass rises along both sides and mids/treble remain at the corners. Silence should fade to darkness.
+7. Enable the visualizer, grant audio permission, and test Apple Music, a browser, headphones and a different output. Confirm audio continues normally; verify strong bass travels along both sides and mids/treble remain at the selected corners. Move between Top and Bottom, adjust inset and bloom during playback, and verify the live change without restarting. Silence should fade to darkness.
 8. Turn the visualizer off and verify the system-audio indicator disappears, without changing corner rounding.
 
 ## Scope
