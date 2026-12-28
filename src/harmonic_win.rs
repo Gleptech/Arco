@@ -48,8 +48,6 @@ impl Renderer{
     pub(super) fn clear(&mut self){*self=Self::default()}
     pub(super) unsafe fn raise(&self){for d in &self.displays{for t in &d.tiles{if t.surface.shown{raise_overlay(t.surface.hwnd);}}}}
     pub(super) unsafe fn tick(&mut self,reading:Reading,intelligence:bool,settings:Settings,reduced:bool){
-        // The music effect is bottom-only; the geometry still supports mirrored tests.
-        let settings=Settings{top:false,..settings};
         let now=Instant::now();
         let dt=self.last.map(|t|now.duration_since(t).as_secs_f64()).unwrap_or(1.0/60.0);
         // Match the source Mac 60 Hz motion cadence even on a high-refresh PC.

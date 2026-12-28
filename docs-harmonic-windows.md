@@ -1,72 +1,86 @@
-# Harmonic Intelligence on Windows — experimental Mac-source port
+# Harmonic on Windows — experimental Mac-source port
 
-This branch starts from Windows Spectrum Flow commit 04d9c70 and the
-user-provided Arco-Mac-Source.zip, especially HarmonicAscent.swift and
-HarmonicAudio.swift. No main/public branch changes. The previously approved
-Ambient Breath, Writing glow, rounded corners, and privacy features remain.
-The music response now has exactly one exposed style: Harmonic Intelligence.
-
+Based on the user-provided Arco-Mac-Source.zip, especially HarmonicAscent.swift and
+HarmonicAudio.swift. This branch starts from Windows Spectrum Flow commit 04d9c70.
+No main/public branch changes. Existing Polar Echo, Classic Polar, Rainbow, Ambient
+Breath, Writing glow, per-display rounded corners, and privacy features remain.
+ 
 ## Run
 ```powershell
 cd C:\Development\Arco-Spectrum
-Get-Process arco -ErrorAction SilentlyContinue | Stop-Process -Force
 git fetch origin
-git switch labs/harmonic-windows
-git pull --ff-only
+git switch --track origin/labs/harmonic-windows
 cargo test --locked
 cargo build --locked --release
+Get-Process arco -ErrorAction SilentlyContinue | Stop-Process -Force
 .\target\release\arco.exe
 ```
 
-Right-click Arco in the notification area and select Spectrum Flow > Harmonic
-Intelligence to toggle music response. Open Spectrum Flow settings to
-calibrate it. Ambient Breath and Writing glow remain independent. Ascent,
-Rainbow and Polar music choices and their inactive six-band menu are no
-longer exposed on this experimental branch; earlier code remains in history.
+Right-click Arco in the notification area, Spectrum Flow > Harmonic Intelligence
+or Harmonic Ascent. The shortcuts select the mode and enable music response.
+Open Spectrum Flow settings to change visual style, placement and parameters.
+Existing saved style is preserved; a new config starts with Intelligence selected,
+but the audio feature is disabled until explicitly enabled.
 
-## Approved calibration
-New installations and Restore visual defaults use the user's selected values:
-bottom placement, 0 logical px inset, 5 logical px bloom, 44% intensity,
-Expressive personality, 45% responsiveness, 22% maximum side reach,
-70% Silk diffusion, 100% Edge dissolve, Both bass travel, and bass activation
-wave enabled. Existing saved calibration and audio enablement survive; the
-only forced migrations are the Intelligence style and bottom placement.
-New installations still require explicit audio enablement.
+Source defaults transferred from Mac: bottom placement, 2 logical px inset, 7
+logical px bloom, 40% intensity, Adaptive profile, 45% responsiveness, 75% side
+reach, 65% diffusion, Both bass travel. Top is selectable. The existing Windows
+corner radius is reused per monitor; Windows DPI determines scaling. The Mac
+source stores different top/bottom radii; Windows has one radius per display.
+ 
+Intelligence copies the source's current-audio swell, color phase, onset bounce,
+1.6 s quadratic activation front, 2.2 s inward bloom/echo, 200 ms activation and
+600 ms release time constants. Ascent copies the white, genuine bass-onset pulse
+fields and side/across modes. No fabricated rhythm. The user's archive actually
+evaluates a symmetrical signed-distance field for the activation, rather than an
+independent right-to-left sweep. The port follows the code, not older descriptions.
 
-## Instant awakening and bass energy
-The selected Instant motion reveals in 250 ms and finishes dissolving in
-450 ms total. It does not restart for bass hits. After the startup sweep, real
-adaptive bass onsets generate a concentrated center impact and two outward
-crests. At full responsiveness/power, the crests cross the reachable contour
-in about 420 ms; quieter hits travel more gently (up to 640 ms). Each impulse
-broadens and loses brightness as it expands, with a 200 ms dissipating tail.
-Silk diffusion controls the crest's broadening. Bass travel can be Both,
-Across, or Sides; Both launches from bottom center. Combined peaks are
-bounded instead of summed, and the steady visualizer remains underneath.
-The optional bass activation toggle restores the earlier broad bass bounce
-when off. Windows reduced motion suppresses traveling transients.
+Mac Core Audio is replaced by WASAPI default-render-endpoint loopback; the Mac
+modes gate on non-silent fresh PCM, rather than Windows media-session metadata.
+Other Windows modes keep the original media-session detection. No PCM is retained,
+stored, transmitted, or replayed. Old six-band controls are for the original modes.
+Windows settings preserve audio enablement across launches (as previously); Mac
+audio enablement is session-only. Disable Music response to release capture.
+Lock and sleep clear the visual state; Windows animation accessibility setting
+disables transient travel. Ambient Breath/typing resume when Mac music winds down.
 
-## Continuous corner dissolve
-The rectangular backing surfaces are disjoint, using the same inward feather
-for the bottom and adjacent sides. The new shared longitudinal taper applies
-to steady light, startup bloom and bass crests. At very low side reach, the
-rounded corner still completes; a short translucent feather fades past the
-bright-core extent rather than cutting abruptly across the curve. At 0% the
-bright line does not extend up the straight side. The maximum side reach
-controls the core's length, not a hard clipping rectangle.
+Tests cover filter separation, authentic bass onset detection, geometry joins,
+activation/release, premultiplied alpha, and saved options migration. CI runs the
+Windows tests and release build. Actual frame appearance, audio-device transitions,
+DPI, multi-monitor, fullscreen and overlay latency need visual testing on a PC.
 
-## Setup
-The original first-run marker is respected, so this update does not reopen
-completed onboarding. Open Spectrum Flow > Harmonic setup at any time.
-The setup is now a single-style bottom-edge introduction, with an isolated
-visual-only simulated bass preview and calibration for intensity, bloom,
-side reach and dissolve. Finish applies the draft; Skip and close leave the
-existing calibration. All remaining controls are in Spectrum Flow settings.
+## Bass activation wave
+Harmonic Intelligence now reuses its startup crest and soft trailing echo for
+real adaptive bass onsets after the initial activation. A short 750–1020 ms
+accelerating contour sweep follows each hit, with a 180 ms release tail. Stronger
+hits brighten and move the crest faster. The existing maximum side reach bounds
+travel; responsiveness and personality scale the intensity. Multiple waves use
+a maximum rather than adding white light. Only the moving crest gets the inward
+feather, and the steady music visualizer is never reset. Windows reduced motion
+disables the traveling crest. Open Spectrum Flow > Bass activation wave
+(Intelligence) to toggle it independently; off restores the original broad bass
+bounce. Existing saved settings enable this new option by default.
 
-Mac Core Audio is replaced by WASAPI default-render-endpoint loopback. Audio
-analysis is local; no PCM is retained, stored, transmitted, or replayed.
-Lock and sleep clear the visual state. Ambient Breath/typing resume when
-music winds down. Tests cover real onset detection, instant reveal, bass
-energy expansion, low-reach continuous alpha, geometry at multiple DPI
-scales, and settings migration. The actual monitor appearance and behavior
-still require PC testing.
+## Harmonic setup and continuous edge dissolve
+On the first foreground launch after this update, the three-step native setup
+opens automatically. It can always be reopened from the tray's Spectrum Flow
+> Harmonic setup. Choose a style, tune position/intensity/bloom/edge dissolve,
+replay the startup animation in a live visual-only preview, and choose whether
+to enable system-audio response and bass activation. Preview uses simulated
+scalar energy; it does not play sound or open a capture session. Finish applies
+the draft; Skip keeps existing preferences; closing the window allows setup on
+the next foreground launch. Hidden startup does not interrupt the desktop.
+Ambient and writing settings and the previous motion calibration are preserved.
+The first-run completion marker is separate from the Spectrum settings file.
+
+Harmonic's five overlapping backing surfaces are replaced by three disjoint
+surfaces whose support includes the complete feather, independent of corner
+radius and DPI. The underlying contour blends across deep corner joins rather
+than abruptly switching side/anchor coordinates. The glow has a smooth,
+zero-alpha inward tail and a soft longitudinal exit. Edge dissolve is an
+independent 0–100% control (default 75%) in setup and Spectrum Flow settings;
+Silk diffusion retains its earlier meaning and existing calibration. Music
+analysis, bass onset timing, startup timing, crest travel, responsiveness,
+placement and profile settings are unchanged. Existing settings files migrate
+without a reset. Geometry tests check non-overlap, backing-pixel coverage,
+smooth corner joins and feather termination.
