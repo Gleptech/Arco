@@ -20,6 +20,9 @@ const MAC_ASCENT:usize=223;
 const MAC_INTELLIGENCE:usize=224;
 const BASS_AWAKENING:usize=225;
 const OPEN_SETUP:usize=226;
+const DIAG_FREEZE:usize=227;
+const DIAG_UNIFIED:usize=228;
+const DIAG_EXPORT:usize=229;
 const BAND:usize=320;
 const BAND_STRIDE:usize=32;
 const BALANCE:usize=BAND+BAND_COUNT*BAND_STRIDE;
@@ -379,6 +382,16 @@ pub unsafe fn menu(menu:HMENU){
         AppendMenuW(popup,MF_STRING|if opts.style==style{MF_CHECKED}else{0},id,wide(style.label()).as_ptr());
     }
     AppendMenuW(popup,MF_STRING|if opts.harmonic.bass_awakening{MF_CHECKED}else{0},BASS_AWAKENING,wide("Bass activation wave (Intelligence)").as_ptr());
+    if opts.style.harmonic(){
+        let diag=CreatePopupMenu();
+        if !diag.is_null(){
+            let (frozen,unified)=STATE.with(|s|{let s=s.borrow();(s.harmonic.frozen(),s.harmonic.unified())});
+            AppendMenuW(diag,MF_STRING|if frozen{MF_CHECKED}else{0},DIAG_FREEZE,wide("Freeze animation").as_ptr());
+            AppendMenuW(diag,MF_STRING|if unified{MF_CHECKED}else{0},DIAG_UNIFIED,wide("Unified renderer").as_ptr());
+            AppendMenuW(diag,MF_STRING,DIAG_EXPORT,wide("Export raw alpha mask...").as_ptr());
+            AppendMenuW(popup,MF_POPUP,diag as usize,wide("Render diagnostics").as_ptr());
+        }
+    }
     let mix=CreatePopupMenu();
     if !mix.is_null(){
         AppendMenuW(mix,MF_STRING,BALANCE,wide("Reset to balanced response").as_ptr());
@@ -395,8 +408,25 @@ pub unsafe fn menu(menu:HMENU){
 }
 fn band_command(id:usize)->Option<(usize,u8)>{let delta=id.checked_sub(BAND)?;let band=delta/BAND_STRIDE;let step=delta%BAND_STRIDE;
     (band<BAND_COUNT&&step<=20).then_some((band,(step*5) as u8))}
-pub fn handles(id:usize)->bool{id==OPEN_SETUP||id==OPEN_PANEL||id==TOGGLE||id==TOGGLE_AMBIENT||id==MAC_ASCENT||id==MAC_INTELLIGENCE||id==BASS_AWAKENING||id==BALANCE||band_command(id).is_some()}
+pub fn handles(id:usize)->bool{id==DIAG_FREEZE||id==DIAG_UNIFIED||id==DIAG_EXPORT||id==OPEN_SETUP||id==OPEN_PANEL||id==TOGGLE||id==TOGGLE_AMBIENT||id==MAC_ASCENT||id==MAC_INTELLIGENCE||id==BASS_AWAKENING||id==BALANCE||band_command(id).is_some()}
 pub unsafe fn command(hwnd:HWND,id:usize){
+    if matches!(id,DIAG_FREEZE|DIAG_UNIFIED|DIAG_EXPORT){
+        // Release the RefCell borrow before displaying a modal message.
+        let result:Result<Option<String>,String>=STATE.with(|s|{
+            let mut s=s.borrow_mut();
+            match id{
+                DIAG_FREEZE=>s.harmonic.toggle_freeze().map(|_|None),
+                DIAG_UNIFIED=>s.harmonic.toggle_unified().map(|_|None),
+                _=>s.harmonic.export_alpha().map(|p|Some(format!("Raw alpha exported to:\n{}\n\nOnly Arco's glow pixels were saved.",p.display()))),
+            }
+        });
+        match result{
+            Ok(Some(message))=>{MessageBoxW(hwnd,wide(&message).as_ptr(),wide("Arco render diagnostics").as_ptr(),MB_OK);},
+            Err(message)=>{MessageBoxW(hwnd,wide(&message).as_ptr(),wide("Arco render diagnostics").as_ptr(),MB_OK|MB_ICONERROR);},
+            Ok(None)=>{}
+        }
+        return
+    }
     if id==OPEN_SETUP{harmonic_onboarding::open(hwnd);return}
     if id==OPEN_PANEL{open_panel(hwnd);return}
     let opts=change_options(|opts|{
