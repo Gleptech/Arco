@@ -59,7 +59,8 @@ impl Setup{
         let reading=Reading{timestamp:Some(now),rms:0.1,bass:0.40+peak*0.46,
             adaptive_bass:0.43+peak*0.44,mid:0.38+0.14*(t*2.4).sin(),treble:0.26+0.12*(t*4.6).cos(),
             serial:(t/0.94) as u64+1,adaptive_serial:(t/0.94) as u64+1,impact:0.82,adaptive_impact:0.86,
-            bass_hit_serial:(t/0.94) as u64+1,bass_hit_impact:0.86,bass_hit_confidence:0.85};
+            bass_hit_serial:(t/0.94) as u64+1,bass_hit_impact:0.86,bass_hit_confidence:0.85,
+            accent_serial:[(t/0.72) as u64+1,(t/0.235) as u64+1],accent_impact:[0.66,0.52]};
         self.motion.advance(reading,dt,self.draft.style==Style::Intelligence,self.draft.harmonic,reduced);
         self.prepare();
         let frame=self.motion.frame(self.geometry.unwrap(),self.draft.harmonic);
@@ -258,7 +259,7 @@ unsafe fn paint(hwnd:HWND){
         info.bmiHeader=BITMAPINFOHEADER{biSize:mem::size_of::<BITMAPINFOHEADER>() as u32,biWidth:PW,biHeight:-PH,
             biPlanes:1,biBitCount:32,biCompression:BI_RGB,..mem::zeroed()};
         StretchDIBits(dc,24,76,PW,PH,0,0,PW,PH,s.image.as_ptr().cast(),&info,DIB_RGB_COLORS,SRCCOPY);
-        words(dc,24,256,"Visual preview · simulated bass",12,400,secondary);
+        words(dc,24,256,"Visual preview · simulated audio",12,400,secondary);
         if s.focus==REPLAY{shape(dc,368,248,160,32,7,control);}
         words(dc,379,256,"Replay activation",13,500,accent);
         let button=|id:usize,x:i32,y:i32,w:i32,h:i32,selected:bool|{

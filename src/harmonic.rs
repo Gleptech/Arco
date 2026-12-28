@@ -49,7 +49,8 @@ impl Channel {
 #[derive(Clone,Copy,Debug,Default)]
 pub struct Reading {pub bass:f64,pub mid:f64,pub treble:f64,pub rms:f64,pub serial:u64,pub impact:f64,
     pub adaptive_bass:f64,pub adaptive_serial:u64,pub adaptive_impact:f64,
-    pub bass_hit_serial:u64,pub bass_hit_impact:f64,pub bass_hit_confidence:f64,pub timestamp:Option<Instant>}
+    pub bass_hit_serial:u64,pub bass_hit_impact:f64,pub bass_hit_confidence:f64,
+    pub accent_serial:[u64;2],pub accent_impact:[f64;2],pub timestamp:Option<Instant>}
 impl Reading {pub fn active(self)->bool{self.timestamp.is_some_and(|t|t.elapsed().as_secs_f64()<0.30)&&self.rms>0.0008}}
 // The continuous adaptive envelope and the visual onset detector are deliberately
 // separate. A sustained low note may animate the steady glow but does not
@@ -92,8 +93,35 @@ impl BassDetector{
         None
     }
 }
-pub struct Meter {pub reading:Reading,baseline:f64,previous:f64,last_onset:f64,reference:f64,last_adaptive:f64,bass_detector:BassDetector}
-impl Default for Meter {fn default()->Self {Self{reading:Reading::default(),baseline:0.0,previous:0.0,last_onset:-10.0,reference:0.003,last_adaptive:-10.0,bass_detector:BassDetector::default()}}}
+// Mid and high accents are independent of the stricter bass gate. Use raw
+// band transients rather than a periodic animation or the bass reference.
+struct AccentDetector{baseline:f64,previous:f64,peak:f64,armed:bool,last:f64}
+impl Default for AccentDetector{
+    fn default()->Self{Self{baseline:0.0,previous:0.0,peak:0.0,armed:true,last:-10.0}}
+}
+impl AccentDetector{
+    fn detect(&mut self,raw:f64,rms:f64,high:bool,dt:f64,now:f64)->Option<f64>{
+        let raw=if rms>0.0008&&raw.is_finite(){raw.max(0.0)}else{0.0};
+        let floor=if high{0.0015}else{0.0030};
+        let interval=if high{0.075}else{0.16};
+        let ratio=if high{0.12}else{0.18};
+        if raw<=self.peak*0.72{self.armed=true;self.peak=0.0;}
+        let rise=raw/self.previous.max(floor*0.5);
+        let novelty=raw/self.baseline.max(floor*0.5);
+        let mut impact=None;
+        if raw>=floor&&raw>=rms*ratio&&rise>=1.16&&novelty>=1.22
+            &&now-self.last>=interval&&(self.armed||raw>self.peak*1.50){
+            self.peak=raw;self.armed=false;self.last=now;
+            impact=Some(unit(0.65*normalized(raw,if high{-60.0}else{-56.0},if high{-17.0}else{-15.0})
+                +0.35*unit((novelty-1.22)/1.5)));
+        }
+        if !self.armed{self.peak=self.peak.max(raw);}
+        self.previous=raw;self.baseline=approach(self.baseline,raw,dt,if high{0.32}else{0.55});
+        impact
+    }
+}
+pub struct Meter {pub reading:Reading,baseline:f64,previous:f64,last_onset:f64,reference:f64,last_adaptive:f64,bass_detector:BassDetector,accent_detectors:[AccentDetector;2]}
+impl Default for Meter {fn default()->Self {Self{reading:Reading::default(),baseline:0.0,previous:0.0,last_onset:-10.0,reference:0.003,last_adaptive:-10.0,bass_detector:BassDetector::default(),accent_detectors:Default::default()}}}
 fn normalized(rms:f64,floor:f64,ceiling:f64)->f64 {
     if !rms.is_finite()||rms<=0.0{return 0.0} unit((20.0*rms.max(0.0000001).log10()-floor)/(ceiling-floor))
 }
@@ -123,6 +151,12 @@ impl Meter {
         if let Some((confidence,impact))=self.bass_detector.detect(energy,self.baseline,self.previous,adaptive,dt,now){
             self.reading.bass_hit_serial=self.reading.bass_hit_serial.wrapping_add(1);
             self.reading.bass_hit_confidence=confidence;self.reading.bass_hit_impact=impact;
+        }
+        for (i,band) in [energy.mid,energy.treble].into_iter().enumerate(){
+            if let Some(impact)=self.accent_detectors[i].detect(band,energy.rms,i==1,dt,now){
+                self.reading.accent_serial[i]=self.reading.accent_serial[i].wrapping_add(1);
+                self.reading.accent_impact[i]=impact;
+            }
         }
         self.baseline=approach(self.baseline,raw,dt,0.60);self.previous=raw;
         self.reading.bass=envelope(self.reading.bass,b,dt);self.reading.mid=envelope(self.reading.mid,m,dt);
@@ -363,6 +397,53 @@ impl AwakeningEnvelope{
     }
 }
 
+// Sustained energy extends only the steady silk trace. It cannot launch a
+// crest or change the user's stored reach. Three qualified hits within two
+// seconds keep it raised; loud RMS needs a duration, not just a peak.
+#[derive(Debug)]
+struct EnergyReach{hits:[f64;3],rhythm_until:f64,loud_charge:f64,loud:bool,phase:f64}
+impl Default for EnergyReach{
+    fn default()->Self{Self{hits:[-10.0;3],rhythm_until:-10.0,loud_charge:0.0,loud:false,phase:0.0}}
+}
+impl EnergyReach{
+    fn advance(&mut self,dt:f64,now:f64,active:bool,rms:f64,hit:bool,enabled:bool){
+        if !enabled{*self=Self::default();return}
+        if active&&hit{
+            self.hits.rotate_left(1);self.hits[2]=now;
+            if now-self.hits[0]<=2.0{self.rhythm_until=now+1.2;}
+        }
+        let high=active&&rms.is_finite()&&rms>=0.14;
+        self.loud_charge=(self.loud_charge+dt*if high{1.0}else{-1.5}).clamp(0.0,0.85);
+        if self.loud_charge>=0.65{self.loud=true}
+        else if self.loud_charge<=0.20{self.loud=false}
+        let raised=active&&(self.loud||now<self.rhythm_until);
+        self.phase=unit(self.phase+dt*if raised{1.0/1.35}else{-1.0/SIDE_SETTLE});
+        if !active{self.hits=[-10.0;3];self.rhythm_until=-10.0;}
+    }
+    fn boost(&self)->f64{ease(self.phase)}
+}
+
+// Two different local shapes: broad vocal-range silk swells and finer
+// high-frequency shimmers gliding inward from the corners. Repeated real
+// onsets overlap by maximum, never by summing flashes.
+#[derive(Clone,Copy,Debug)]
+struct BandAccent{birth:f64,impact:f64,high:bool}
+impl BandAccent{
+    fn lifetime(self)->f64{if self.high{0.38}else{0.88}}
+    fn level(self,now:f64,along:f64)->f64{
+        let age=now-self.birth;let duration=self.lifetime();
+        if age<0.0||age>=duration{return 0.0}
+        let phase=ease(age/duration);
+        let (front,width,attack,release)=if self.high{
+            (1.06-0.64*phase,0.085+0.045*phase,0.035,0.24)
+        }else{
+            (0.18+0.92*phase,0.27+0.13*phase,0.12,0.42)
+        };
+        let lobe=(1.0-((along-front)/width).powi(2)).max(0.0).powi(2);
+        self.impact*lobe*ease(age/attack)*ease((duration-age)/release)
+    }
+}
+
 // A real adaptive bass onset launches a shortened copy of the awakening.
 // Its own lifetime means a following hit never resets an earlier wave.
 #[derive(Clone,Copy,Debug)]
@@ -385,13 +466,13 @@ impl BassAwakening{
     }
 }
 
-pub struct Motion {pulses:Vec<Pulse>,bass_awakenings:Vec<BassAwakening>,intelligence:Intelligence,seen:u64,adaptive_seen:u64,bass_hit_seen:u64,last_bass_wave:f64,bass:f64,mid:f64,treble:f64,
+pub struct Motion {pulses:Vec<Pulse>,bass_awakenings:Vec<BassAwakening>,accents:Vec<BandAccent>,accent_seen:[u64;2],energy_reach:EnergyReach,intelligence:Intelligence,seen:u64,adaptive_seen:u64,bass_hit_seen:u64,last_bass_wave:f64,bass:f64,mid:f64,treble:f64,
     activation:f64,awakening_start:Option<f64>,now:f64,mix:f64,side_reach:f64,color_phase:f64,spread:f64,bloom:f64,reduced:bool,
     initialized:bool}
-impl Default for Motion{fn default()->Self{Self{pulses:vec![],bass_awakenings:vec![],intelligence:Intelligence::default(),seen:0,adaptive_seen:0,bass_hit_seen:0,last_bass_wave:-10.0,bass:0.0,mid:0.0,treble:0.0,
+impl Default for Motion{fn default()->Self{Self{pulses:vec![],bass_awakenings:vec![],accents:vec![],accent_seen:[0;2],energy_reach:EnergyReach::default(),intelligence:Intelligence::default(),seen:0,adaptive_seen:0,bass_hit_seen:0,last_bass_wave:-10.0,bass:0.0,mid:0.0,treble:0.0,
     activation:0.0,awakening_start:None,now:0.0,mix:0.0,side_reach:0.75,color_phase:0.0,spread:1.0,bloom:0.0,reduced:false,initialized:false}}}
 impl Motion{
-    pub fn visible(&self)->bool {self.activation>=0.001||!self.pulses.is_empty()||!self.intelligence.waves.is_empty()||!self.bass_awakenings.is_empty()}
+    pub fn visible(&self)->bool {self.activation>=0.001||!self.pulses.is_empty()||!self.intelligence.waves.is_empty()||!self.bass_awakenings.is_empty()||!self.accents.is_empty()}
     pub fn advance(&mut self,reading:Reading,dt:f64,intelligence:bool,settings:Settings,reduced:bool){
         let dt=dt.clamp(0.0,0.20);self.now+=dt;let now=self.now;
         let active=reading.active();let target=if active{1.0}else{0.0};self.reduced=reduced;
@@ -423,6 +504,20 @@ impl Motion{
                 self.last_bass_wave=now;
             }
         }
+        self.energy_reach.advance(dt,now,active,reading.rms,qualified.is_some(),intelligence&&!reduced);
+        // Consume the independent mid/high serials even when not rendering
+        // Intelligence. The startup crest remains untouched.
+        for i in 0..2{
+            if reading.accent_serial[i]!=self.accent_seen[i]{
+                self.accent_seen[i]=reading.accent_serial[i];
+                if active&&intelligence&&!reduced&&time>=2.2&&reading.accent_serial[i]!=0{
+                    let impact=unit(reading.accent_impact[i]*settings.gain()*(0.70+0.60*settings.responsiveness as f64/100.0));
+                    self.accents.push(BandAccent{birth:now,impact,high:i==1});
+                }
+            }
+        }
+        if reduced||!intelligence{self.accents.clear()}
+        else{self.accents.retain(|a|now-a.birth<a.lifetime());}
         // Ascent's legacy pulse and Intelligence's separate crest keep
         // their original motion curves, but both require a qualified hit.
         if let Some(impact)=qualified{
@@ -461,6 +556,10 @@ impl Motion{
         // A wider soft shoulder retreats as the temporary extent returns.
         let preference_fade=(preferred_limit*0.24).clamp(12.0,55.0+42.0*g.softness);
         let settle_fade=fade_length+54.0*g.softness*envelope.side_boost*self.mix;
+        let energy_boost=self.energy_reach.boost()*self.mix;
+        let energy_limit=AwakeningEnvelope{side_boost:energy_boost,..envelope}.side_limit(g,self.side_reach);
+        let energy_fade=(energy_limit*0.24).clamp(12.0,55.0+42.0*g.softness)+54.0*g.softness*energy_boost;
+        let energy_opacity=if energy_limit>preferred_limit+0.001{0.40*energy_boost*(1.0-envelope.side_boost)}else{0.0};
         let mut values=Vec::with_capacity(g.samples());let mut color=Vec::with_capacity(g.samples());
         let mut bass_bloom=Vec::with_capacity(g.samples());
         let length=horizontal+vertical;
@@ -491,7 +590,12 @@ impl Motion{
                 let beat_exit=ease((preferred_limit-s)/preference_fade);
                 // Current source uses a broad current-audio swell, not a trailing history.
                 let center=self.intelligence.sustain*0.16*(-((s+horizontal)/54.0).powi(2)).exp();
-                let trace=if self.reduced{0.0}else{(self.bass*0.45+self.mid*0.30+self.treble*0.20)*(0.8+0.2*(from_center*6.28-self.color_phase).cos())*exit};
+                // Preserve startup brightness and the configured steady glow.
+                // Beyond that field, only a dim trace can extend, not the
+                // startup bloom, bass crest, or mid/high accent brightness.
+                let soft_extension=energy_opacity*ease((energy_limit-s)/energy_fade);
+                let trace_exit=exit+(1.0-exit)*soft_extension;
+                let trace=if self.reduced{0.0}else{(self.bass*0.45+self.mid*0.30+self.treble*0.20)*(0.8+0.2*(from_center*6.28-self.color_phase).cos())*trace_exit};
                 let texture=local_fade*(self.mid*0.19).max(self.treble*0.12)*exit;
                 let live_swells=settings.bass_awakening&&!self.reduced;
                 // Keep the original broad bounce when the new feature is off.
@@ -505,6 +609,15 @@ impl Motion{
                     // Bounded headroom keeps overlapping crests from washing
                     // out to white; each crest opens only its local region.
                     adaptive+=(1.0-adaptive)*beat*0.80;
+                }
+                if !self.reduced&&!self.accents.is_empty(){
+                    let mut levels=[0.0_f64;2];
+                    for a in &self.accents{
+                        let i=a.high as usize;
+                        levels[i]=levels[i].max(a.level(self.now,from_center));
+                    }
+                    let accent=(0.18*levels[0]+0.12*levels[1]).min(0.24)*beat_exit;
+                    adaptive+=(1.0-adaptive)*accent;
                 }
                 adaptive*=settings.brightness();
             }
@@ -807,6 +920,120 @@ mod tests{
             for j in 1..12{meter.update(quiet,0.02,t+j as f64*0.02);}
         }
         assert_eq!(meter.reading.bass_hit_serial,12);
+    }
+
+    #[test]fn loudness_requires_sustained_energy_and_releases_gradually(){
+        let mut e=EnergyReach::default();let mut now=0.0;
+        let mut step=|e:&mut EnergyReach,rms:f64,hit:bool|{
+            now+=0.02;e.advance(0.02,now,true,rms,hit,true);
+        };
+        // A single strong peak, or ordinary loudness, does not lift the sides.
+        step(&mut e,0.9,false);
+        for _ in 0..30{step(&mut e,0.10,false);}
+        assert_eq!(e.boost(),0.0);
+        for _ in 0..25{step(&mut e,0.18,false);}
+        assert_eq!(e.boost(),0.0);
+        for _ in 0..100{step(&mut e,0.18,false);}
+        assert!(e.boost()>0.999);
+        for _ in 0..80{step(&mut e,0.10,false);}
+        assert!(e.boost()>0.80&&e.boost()<1.0);
+        for _ in 0..300{step(&mut e,0.10,false);}
+        assert_eq!(e.boost(),0.0);
+    }
+    #[test]fn repeated_bass_lifts_only_a_dim_steady_trace(){
+        let settings=Settings{side_reach:22,intensity:44,inset:0,bloom:5,edge_dissolve:100,profile:2,..Settings::default()};
+        let g=Geometry::new(1920.0,1080.0,25.0,settings);
+        let mid=g.sample(g.center(),g.height/2.0);
+        let anchor=g.sample(g.width/2.0,g.height-g.center());
+        let opposite=g.sample(g.width/2.0,g.center());
+        let mut m=Motion::default();
+        let mut r=Reading{rms:0.09,bass:0.70,adaptive_bass:0.70,mid:0.55,treble:0.40,bass_hit_confidence:0.90,bass_hit_impact:0.80,..Reading::default()};
+        let step=|m:&mut Motion,r:&mut Reading|{
+            r.timestamp=Some(Instant::now());m.advance(*r,1.0/60.0,true,settings,false);
+        };
+        for _ in 0..600{step(&mut m,&mut r);}
+        assert_eq!(m.frame(g,settings).pixel(mid)[3],0);
+        r.bass_hit_serial=1;step(&mut m,&mut r);
+        for _ in 0..30{step(&mut m,&mut r);}
+        assert_eq!(m.energy_reach.boost(),0.0);
+        r.bass_hit_serial=2;step(&mut m,&mut r);
+        for _ in 0..30{step(&mut m,&mut r);}
+        assert_eq!(m.energy_reach.boost(),0.0);
+        for i in 3..8{
+            r.bass_hit_serial=i;
+            for _ in 0..30{step(&mut m,&mut r);}
+        }
+        assert!(m.energy_reach.boost()>0.99);
+        let frame=m.frame(g,settings);let a=frame.pixel(mid)[3];
+        assert!(a>3&&a<(frame.pixel(anchor)[3] as f64*0.40) as u8);
+        assert_eq!(frame.pixel(opposite)[3],0);
+        assert_eq!(frame.bass_bloom[mid.index],0.0); // bass crest retains the original boundary
+        let baseline=settings.side_reach;
+        for _ in 0..120{step(&mut m,&mut r);}
+        assert!(m.energy_reach.boost()>0.75&&m.energy_reach.boost()<1.0);
+        for _ in 0..360{step(&mut m,&mut r);}
+        assert_eq!(m.frame(g,settings).pixel(mid)[3],0);
+        assert_eq!(settings.side_reach,baseline);
+        m.energy_reach.phase=1.0;
+        m.advance(Reading{timestamp:Some(Instant::now()),..r},1.0/60.0,true,settings,true);
+        assert_eq!(m.energy_reach.boost(),0.0);
+    }
+    #[test]fn higher_saved_reach_is_never_changed_by_energy_extension(){
+        let settings=Settings{side_reach:85,..Settings::default()};
+        let g=Geometry::new(1920.0,1080.0,25.0,settings);
+        let mut m=Motion::default();
+        let r=Reading{timestamp:Some(Instant::now()),rms:0.10,mid:0.6,bass:0.6,treble:0.5,..Reading::default()};
+        for _ in 0..600{m.advance(Reading{timestamp:Some(Instant::now()),..r},1.0/60.0,true,settings,false);}
+        let baseline=m.frame(g,settings).values;
+        m.energy_reach.phase=1.0;
+        assert_eq!(m.frame(g,settings).values,baseline);
+    }
+    #[test]fn mid_and_high_onsets_repeat_independently_without_false_bass(){
+        let mut m=Meter::default();
+        let rest=Energy{bass:0.0002,mid:0.005,treble:0.002,rms:0.008};
+        for i in 0..100{
+            let mut e=rest;
+            if i%15==0{e.mid=0.07;e.rms=0.075;}
+            if i%5==0{e.treble=0.04;e.rms=e.rms.max(0.05);}
+            m.update(e,0.02,i as f64*0.02);
+        }
+        assert_eq!(m.reading.accent_serial,[7,20]);
+        assert_eq!(m.reading.bass_hit_serial,0);
+        let held=Energy{bass:0.0002,mid:0.08,treble:0.03,rms:0.09};
+        m.update(held,0.02,2.0);
+        let before=m.reading.accent_serial;
+        for i in 1..150{
+            m.update(Energy{mid:0.075+0.003*(i as f64).sin(),..held},0.02,2.0+i as f64*0.02);
+        }
+        assert_eq!(m.reading.accent_serial,before);
+    }
+    #[test]fn mid_and_high_accents_have_distinct_bounded_motion(){
+        let settings=Settings{side_reach:22,..Settings::default()};
+        let g=Geometry::new(1920.0,1080.0,25.0,settings);
+        let mut m=Motion::default();
+        let mut r=Reading{rms:0.08,bass:0.35,mid:0.65,treble:0.55,..Reading::default()};
+        let step=|m:&mut Motion,r:&mut Reading,reduced:bool|{
+            r.timestamp=Some(Instant::now());m.advance(*r,1.0/60.0,true,settings,reduced);
+        };
+        for _ in 0..600{step(&mut m,&mut r,false);}
+        r.accent_serial=[1,1];r.accent_impact=[0.9,0.9];
+        for _ in 0..8{step(&mut m,&mut r,false);}
+        assert_eq!(m.accents.len(),2);
+        assert!(m.bass_awakenings.is_empty()&&m.pulses.is_empty());
+        assert_eq!(m.energy_reach.boost(),0.0);
+        let mid=m.accents[0];let high=m.accents[1];
+        assert!(mid.level(m.now,0.23)>mid.level(m.now,0.90));
+        assert!(high.level(m.now,0.90)>high.level(m.now,0.23));
+        let accented=m.frame(g,settings).values;
+        let accents=std::mem::take(&mut m.accents);
+        let base=m.frame(g,settings).values;
+        assert!(accented.iter().zip(&base).any(|(a,b)|a-b>0.015));
+        assert!(accented.iter().zip(&base).all(|(a,b)|a-b<=0.24&&a>=b));
+        m.accents=accents;
+        r.accent_serial=[2,2];step(&mut m,&mut r,false);
+        assert_eq!(m.accents.len(),4);
+        step(&mut m,&mut r,true);assert!(m.accents.is_empty());
+        step(&mut m,&mut r,false);assert!(m.accents.is_empty()); // never replay an old event
     }
 
 }

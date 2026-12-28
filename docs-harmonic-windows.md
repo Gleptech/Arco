@@ -130,3 +130,28 @@ The Perimeter Awakening travel and top-center dissolve retain their original
 timing. Only the temporary midpoint-to-preference settling interval is doubled
 from 3 to 6 seconds, following the same gradual easing and preserving the
 saved Maximum side reach.
+
+## Sustained energy and independent mid/high motion
+
+Harmonic Intelligence can temporarily lift the steady trace toward each side
+midpoint when three qualified bass events occur within two seconds, or
+sustained loudness charges the energy gate (raw RMS >= 0.14, roughly -17 dBFS,
+for about 650 ms; gaps discharge it). Continued qualified hits sustain the
+lift. The independent eased lift takes 1.35 s; it dissolves back over six
+seconds once the rhythm or loudness subsides. The extra side trace has at most
+40% of the normal trace opacity before the soft tip taper and does not carry
+the bright crest, startup bloom or new mid/high accents. It cannot shorten a
+saved reach above the midpoint, change saved preferences, or illuminate the
+opposite edge. Reduced Motion disables this automatic extension.
+
+The existing 180–2500 Hz mid band and 2500–12000 Hz treble band now also have
+independent real onset channels. Each uses its own energy floor, band share,
+rise, slow baseline, trough/rearm and minimum event interval. Repeated
+vocal-range changes produce broad, slow silk swells; repeated hi-hat-range
+changes produce finer, short inward shimmers near the corners. These are
+frequency-based responses, not source separation or instrument recognition.
+They are independently timed, bounded in brightness, and fade inside the
+saved reach. They do not create bass events or bypass the Bass hit threshold.
+The original bass crest and full-perimeter awakening retain their speeds,
+colors and geometry. Other visual modes and saved settings are unchanged.
+The onboarding visual-only simulation demonstrates the same three bands.
