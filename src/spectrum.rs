@@ -74,6 +74,7 @@ fn parse_options(text:&str)->Options{
         // Old files have no trailing flag; enable the new effect by default.
         h.bass_awakening=it.next()!=Some("false");
         h.edge_dissolve=it.next().and_then(|v|v.parse::<u8>().ok()).unwrap_or(75).min(100);
+        h.bass_threshold=it.next().and_then(|v|v.parse::<u8>().ok()).unwrap_or(defaults.harmonic.bass_threshold).min(100);
     }
     opts
 }
@@ -86,7 +87,7 @@ fn encode_options(opts:Options)->String{
     let h=opts.harmonic;
     settings.push_str(&format!("harmonic-mac-v1\n{}\n{}\n{}\n{}\n{}\n{}\n{}\n{}\n{}\n",h.top,h.inset,h.bloom,h.travel,h.intensity,h.profile,h.responsiveness,h.side_reach,h.diffusion));
     settings.push_str(if h.bass_awakening{"true\n"}else{"false\n"});
-    settings.push_str(&format!("{}\n",h.edge_dissolve));
+    settings.push_str(&format!("{}\n{}\n",h.edge_dissolve,h.bass_threshold));
     settings
 }
 pub fn load(){
@@ -423,9 +424,13 @@ mod options_tests{
         assert_eq!(result.bands,old.bands);
         assert_eq!((result.thickness,result.pulse,result.falloff,result.emphasis),(4,80,25,60));
         assert!(result.style==Style::Corner);
-        let opts=Options{style:Style::Intelligence,harmonic:HarmonicSettings{top:true,inset:4,bloom:10,profile:2,bass_awakening:false,edge_dissolve:92,..HarmonicSettings::default()},..opts};
+        let opts=Options{style:Style::Intelligence,harmonic:HarmonicSettings{top:true,inset:4,bloom:10,profile:2,bass_awakening:false,edge_dissolve:92,bass_threshold:78,..HarmonicSettings::default()},..opts};
         let result=parse_options(&encode_options(opts));
         assert!(result.style==Style::Intelligence);assert_eq!(result.harmonic,opts.harmonic);
+        let encoded=encode_options(opts);
+        let previous=encoded.trim_end_matches('\n').rsplit_once('\n').unwrap().0;
+        let migrated=parse_options(previous);
+        assert_eq!(migrated.harmonic,HarmonicSettings{bass_threshold:60,..opts.harmonic});
     }
 }
 
@@ -433,13 +438,13 @@ mod options_tests{
 // panel. All controls respond live. Mouse drag, Tab/Shift-Tab, arrows,
 // Home/End, Space and Enter work without reopening a tray menu.
 const PANEL_W:i32=520;
-const PANEL_H:i32=694;
+const PANEL_H:i32=735;
 const PANEL_STYLE:u32=WS_OVERLAPPED|WS_CAPTION|WS_SYSMENU;
 const PANEL_CLASS:&str="ArcoSpectrumControlsV3";
-fn row_count()->usize{if options().style.harmonic(){15}else{12}}
+fn row_count()->usize{if options().style.harmonic(){16}else{12}}
 const TRACK_LEFT:i32=244;
 const TRACK_RIGHT:i32=451;
-const MAC_LABELS:[&str;7]=["Intensity","Edge inset","Bloom width","Responsiveness","Maximum side reach","Silk diffusion","Edge dissolve"];
+const MAC_LABELS:[&str;8]=["Intensity","Edge inset","Bloom width","Responsiveness","Bass hit threshold","Maximum side reach","Silk diffusion","Edge dissolve"];
 const LABELS:[&str;7]=["Audio responsiveness","Brightness","Wave softness","Corner emphasis","Side extension","Glow size","Breathing speed"];
 thread_local!{
     static PANEL:Cell<HWND>=Cell::new(ptr::null_mut());
@@ -452,15 +457,15 @@ fn row_rect(i:usize)->DipRect{
     match i{
         0..=2=>DipRect::new(18,78+i as i32*37,484,34),
         3=>DipRect::new(18,193,484,35),
-        4..=10=>DipRect::new(18,244+(i as i32-4)*41,484,37),
-        11..=14=>DipRect::new(18,531+(i as i32-11)*38,484,35),
+        4..=11=>DipRect::new(18,244+(i as i32-4)*41,484,37),
+        12..=15=>DipRect::new(18,572+(i as i32-12)*38,484,35),
         _=>DipRect::new(18,645,484,35),
     }
 }
 fn row_at(x:i32,y:i32)->Option<usize>{(0..row_count()).find(|&i|row_rect(i).contains(x,y))}
-fn is_slider(i:usize)->bool{if options().style.harmonic(){(4..=10).contains(&i)}else{(4..=10).contains(&i)}}
+fn is_slider(i:usize)->bool{if options().style.harmonic(){(4..=11).contains(&i)}else{(4..=10).contains(&i)}}
 fn slider_value(o:Options,i:usize)->u8{
-    if o.style.harmonic(){let h=o.harmonic;return match i{4=>h.intensity,5=>h.inset,6=>h.bloom,7=>h.responsiveness,8=>h.side_reach,9=>h.diffusion,_=>h.edge_dissolve}}
+    if o.style.harmonic(){let h=o.harmonic;return match i{4=>h.intensity,5=>h.inset,6=>h.bloom,7=>h.responsiveness,8=>h.bass_threshold,9=>h.side_reach,10=>h.diffusion,_=>h.edge_dissolve}}
     match i{4=>o.pulse,5=>o.brightness,6=>o.falloff,7=>o.emphasis,8=>o.extension,9=>o.thickness,_=>o.breath_speed}
 }
 fn slider_range(i:usize)->(u8,u8){
@@ -469,7 +474,7 @@ fn slider_range(i:usize)->(u8,u8){
 fn set_slider(i:usize,v:u8)->Options{
     let (min,max)=slider_range(i);let v=v.clamp(min,max);
     change_options(|o|{
-        if o.style.harmonic(){let h=&mut o.harmonic;match i{4=>h.intensity=v,5=>h.inset=v,6=>h.bloom=v,7=>h.responsiveness=v,8=>h.side_reach=v,9=>h.diffusion=v,10=>h.edge_dissolve=v,_=>{}}}
+        if o.style.harmonic(){let h=&mut o.harmonic;match i{4=>h.intensity=v,5=>h.inset=v,6=>h.bloom=v,7=>h.responsiveness=v,8=>h.bass_threshold=v,9=>h.side_reach=v,10=>h.diffusion=v,11=>h.edge_dissolve=v,_=>{}}}
         else{match i{4=>o.pulse=v,5=>o.brightness=v,6=>o.falloff=v,7=>o.emphasis=v,8=>o.extension=v,9=>o.thickness=v,10=>o.breath_speed=v,_=>{}}}
     })
 }
@@ -487,10 +492,10 @@ unsafe fn apply_row(i:usize,reverse:bool){
     let opts=change_options(|o|match i{
         0=>o.enabled=!o.enabled,1=>o.ambient=!o.ambient,2=>o.writing=!o.writing,
         3=>o.style=if reverse{o.style.prev()}else{o.style.next()},
-        11 if o.style.harmonic()=>o.harmonic.top=!o.harmonic.top,
-        12 if o.style.harmonic()=>o.harmonic.profile=(o.harmonic.profile+if reverse{2}else{1})%3,
-        13 if o.style.harmonic()=>o.harmonic.travel=(o.harmonic.travel+if reverse{2}else{1})%3,
-        14 if o.style.harmonic()=>o.harmonic=HarmonicSettings::default(),
+        12 if o.style.harmonic()=>o.harmonic.top=!o.harmonic.top,
+        13 if o.style.harmonic()=>o.harmonic.profile=(o.harmonic.profile+if reverse{2}else{1})%3,
+        14 if o.style.harmonic()=>o.harmonic.travel=(o.harmonic.travel+if reverse{2}else{1})%3,
+        15 if o.style.harmonic()=>o.harmonic=HarmonicSettings::default(),
         11=>{let enabled=o.enabled;let ambient=o.ambient;let writing=o.writing;let style=o.style;let harmonic=o.harmonic;
             *o=Options{enabled,ambient,writing,style,harmonic,..Options::default()};},
         _=>{}
@@ -595,7 +600,7 @@ unsafe extern "system" fn panel_proc(hwnd:HWND,msg:u32,wp:WPARAM,lp:LPARAM)->LRE
                     PANEL_FOCUS.with(|p|p.set((i+if shift{row_count()-1}else{1})%row_count()));invalidate_panel();
                 }
                 0x20|0x0d if !is_slider(i)=>apply_row(i,false),
-                0x25|0x27 if i==3||(options().style.harmonic()&&(11..=13).contains(&i))=>apply_row(i,wp==0x25),
+                0x25|0x27 if i==3||(options().style.harmonic()&&(12..=14).contains(&i))=>apply_row(i,wp==0x25),
                 0x25|0x27|0x26|0x28|0x24|0x23 if is_slider(i)=>{
                     let (min,max)=slider_range(i);let current=slider_value(options(),i);
                     let step=if max<=12{1}else{5};
@@ -637,7 +642,7 @@ unsafe fn paint_panel(hwnd:HWND){
     let r=row_rect(3);shape(dc,r.x,r.y,r.w,r.h,8,if focus==3{control}else{surface});
     words(dc,30,r.y+9,"Visual style",14,500,text);
     words(dc,280,r.y+9,o.style.label(),14,500,text);words(dc,475,r.y+9,"›",18,500,accent);
-    for i in 4..=10{
+    for i in 4..=(if o.style.harmonic(){11}else{10}){
         let r=row_rect(i);let (min,max)=slider_range(i);let v=slider_value(o,i);
         shape(dc,r.x,r.y,r.w,r.h,8,if focus==i{control}else{surface});
         words(dc,30,r.y+10,if o.style.harmonic(){MAC_LABELS[i-4]}else{LABELS[i-4]},14,400,text);
@@ -651,12 +656,12 @@ unsafe fn paint_panel(hwnd:HWND){
         words(dc,462,r.y+10,&label,12,500,secondary);
     }
     if o.style.harmonic(){
-        for (i,label,value) in [(11,"Position",if o.harmonic.top{"Top"}else{"Bottom"}),(12,"Motion personality",["Subtle","Adaptive","Expressive"][o.harmonic.profile as usize]),(13,"Bass travel",["Sides","Across","Both"][o.harmonic.travel as usize])] {
+        for (i,label,value) in [(12,"Position",if o.harmonic.top{"Top"}else{"Bottom"}),(13,"Motion personality",["Subtle","Adaptive","Expressive"][o.harmonic.profile as usize]),(14,"Bass travel",["Sides","Across","Both"][o.harmonic.travel as usize])] {
             let r=row_rect(i);shape(dc,r.x,r.y,r.w,r.h,8,if focus==i{control}else{surface});
             words(dc,30,r.y+9,label,14,500,text);words(dc,323,r.y+9,value,14,500,text);words(dc,475,r.y+9,"›",18,500,accent);
         }
     }
-    let reset=if o.style.harmonic(){14}else{11};
+    let reset=if o.style.harmonic(){15}else{11};
     let r=row_rect(reset);shape(dc,r.x,r.y,r.w,r.h,8,if focus==reset{control}else{surface});
     words(dc,30,r.y+9,"Restore visual defaults",14,500,accent);
     SetMapMode(dc,MM_TEXT);BitBlt(target,0,0,rect.right,rect.bottom,dc,0,0,SRCCOPY);

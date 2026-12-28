@@ -58,7 +58,8 @@ impl Setup{
         let peak=(-phase*7.0).exp();
         let reading=Reading{timestamp:Some(now),rms:0.1,bass:0.40+peak*0.46,
             adaptive_bass:0.43+peak*0.44,mid:0.38+0.14*(t*2.4).sin(),treble:0.26+0.12*(t*4.6).cos(),
-            serial:(t/0.94) as u64+1,adaptive_serial:(t/0.94) as u64+1,impact:0.82,adaptive_impact:0.86};
+            serial:(t/0.94) as u64+1,adaptive_serial:(t/0.94) as u64+1,impact:0.82,adaptive_impact:0.86,
+            bass_hit_serial:(t/0.94) as u64+1,bass_hit_impact:0.86,bass_hit_confidence:0.85};
         self.motion.advance(reading,dt,self.draft.style==Style::Intelligence,self.draft.harmonic,reduced);
         self.prepare();
         let frame=self.motion.frame(self.geometry.unwrap(),self.draft.harmonic);

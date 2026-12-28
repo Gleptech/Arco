@@ -98,7 +98,7 @@ There is no extra permanent top lighting or double-composited center.
 
 During the awakening, the broad music glow temporarily rises to the physical
 center of each side. When the perimeter bloom has finished, a wider feather
-eases downward over three seconds to the user's exact stored Maximum side
+eases downward over six seconds to the user's exact stored Maximum side
 reach. Preferences already higher than the midpoint are never shortened.
 The stored setting is not modified. Bass onset wave timing, responsiveness,
 colors, profile, and the bass crest's configured travel range are unchanged.
@@ -109,3 +109,24 @@ Four disjoint backing rectangles cover the full rounded contour; unused
 opposite bands are hidden when no light remains. Tests check continuous
 midpoint geometry, a shared opposite-center crest, smooth retraction to
 22% and the absence of permanent opposite-edge light.
+
+## Bass hit threshold and slower side dissolve
+
+The separate Bass hit threshold control is live and defaults to 60%. It
+qualifies discrete bass events from the real 30–180 Hz analysis, combining
+low-band energy relative to overall and higher-band energy with a distinct
+new rise. Near-silent bass leakage and ordinary fluctuations do not count.
+A detector rearms after a meaningful trough (or a substantially stronger
+attack) and separates hits by at least 220 ms. The threshold is independent
+of the steady adaptive RMS response and the Responsiveness setting: higher
+threshold means fewer visible discrete crests, not a weaker continuous glow.
+Each event is consumed only once; changing the slider never replays a stale
+onset. Accepted bass crests retain their previous duration, easing and
+impact shaping. Existing saved settings retain every other value and gain a
+60% threshold automatically. The simulated onboarding preview also uses the
+qualified event channel.
+
+The Perimeter Awakening travel and top-center dissolve retain their original
+timing. Only the temporary midpoint-to-preference settling interval is doubled
+from 3 to 6 seconds, following the same gradual easing and preserving the
+saved Maximum side reach.

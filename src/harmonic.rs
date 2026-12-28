@@ -48,10 +48,52 @@ impl Channel {
 }
 #[derive(Clone,Copy,Debug,Default)]
 pub struct Reading {pub bass:f64,pub mid:f64,pub treble:f64,pub rms:f64,pub serial:u64,pub impact:f64,
-    pub adaptive_bass:f64,pub adaptive_serial:u64,pub adaptive_impact:f64,pub timestamp:Option<Instant>}
+    pub adaptive_bass:f64,pub adaptive_serial:u64,pub adaptive_impact:f64,
+    pub bass_hit_serial:u64,pub bass_hit_impact:f64,pub bass_hit_confidence:f64,pub timestamp:Option<Instant>}
 impl Reading {pub fn active(self)->bool{self.timestamp.is_some_and(|t|t.elapsed().as_secs_f64()<0.30)&&self.rms>0.0008}}
-pub struct Meter {pub reading:Reading,baseline:f64,previous:f64,last_onset:f64,reference:f64,last_adaptive:f64}
-impl Default for Meter {fn default()->Self {Self{reading:Reading::default(),baseline:0.0,previous:0.0,last_onset:-10.0,reference:0.003,last_adaptive:-10.0}}}
+// The continuous adaptive envelope and the visual onset detector are deliberately
+// separate. A sustained low note may animate the steady glow but does not
+// repeatedly launch the discrete awakening crest.
+const HIT_INTERVAL:f64=0.22;
+#[derive(Debug)]
+struct BassDetector{armed:bool,peak:f64,release:f64,last:f64}
+impl Default for BassDetector{fn default()->Self{Self{armed:true,peak:0.0,release:0.0,last:-10.0}}}
+impl BassDetector{
+    fn detect(&mut self,energy:Energy,baseline:f64,previous:f64,adaptive:f64,dt:f64,now:f64)->Option<(f64,f64)>{
+        let raw=if energy.rms>0.0008&&energy.bass.is_finite(){energy.bass.max(0.0)}else{0.0};
+        // Rearm only after a real trough, not small changes in a sustained
+        // note. A notably stronger transient can still interrupt a held note.
+        let stronger=!self.armed&&raw>self.peak*1.45;
+        if !self.armed{
+            if raw<=self.peak*0.76{
+                self.release+=dt;
+                if self.release>=0.035{self.armed=true;self.peak=0.0;self.release=0.0;}
+            }else{self.release=0.0;}
+        }
+        let ratio=raw/energy.rms.max(raw).max(0.0008);
+        let power=raw*raw;
+        let share=power/(power+energy.mid.powi(2)+energy.treble.powi(2)).max(0.000000001);
+        let spectral=unit((ratio-0.18)/0.52)*0.65+unit((share-0.10)/0.65)*0.35;
+        let rise=raw/previous.max(0.0007);
+        let relative=raw/baseline.max(0.0007);
+        let novelty=0.65*unit((relative-1.18)/1.25)+0.35*unit((rise-1.08)/0.65);
+        let confidence=unit(0.70*spectral+0.30*novelty);
+        // Absolute floor, genuine low-band energy and onset contrast prevent
+        // normalization of near-zero bass leakage into a powerful hit.
+        if raw>=0.0008&&ratio>=0.20&&share>=0.09&&raw>baseline*1.20&&rise>1.08
+            &&confidence>=0.30&&(self.armed||stronger)&&now-self.last>=HIT_INTERVAL{
+            self.armed=false;self.peak=raw;self.release=0.0;self.last=now;
+            // Preserve the original adaptive impact shaping; confidence
+            // decides whether to launch, not how fast the crest travels.
+            let impact=(0.78*adaptive+0.22*unit((raw/baseline.max(0.00035)-1.0)/2.0)).clamp(0.10,1.0);
+            return Some((confidence,impact));
+        }
+        if !self.armed{self.peak=self.peak.max(raw);}
+        None
+    }
+}
+pub struct Meter {pub reading:Reading,baseline:f64,previous:f64,last_onset:f64,reference:f64,last_adaptive:f64,bass_detector:BassDetector}
+impl Default for Meter {fn default()->Self {Self{reading:Reading::default(),baseline:0.0,previous:0.0,last_onset:-10.0,reference:0.003,last_adaptive:-10.0,bass_detector:BassDetector::default()}}}
 fn normalized(rms:f64,floor:f64,ceiling:f64)->f64 {
     if !rms.is_finite()||rms<=0.0{return 0.0} unit((20.0*rms.max(0.0000001).log10()-floor)/(ceiling-floor))
 }
@@ -78,6 +120,10 @@ impl Meter {
             self.reading.adaptive_impact=(0.78*adaptive+0.22*novelty).clamp(0.10,1.0);
             self.reading.adaptive_serial=self.reading.adaptive_serial.wrapping_add(1);self.last_adaptive=now;
         }
+        if let Some((confidence,impact))=self.bass_detector.detect(energy,self.baseline,self.previous,adaptive,dt,now){
+            self.reading.bass_hit_serial=self.reading.bass_hit_serial.wrapping_add(1);
+            self.reading.bass_hit_confidence=confidence;self.reading.bass_hit_impact=impact;
+        }
         self.baseline=approach(self.baseline,raw,dt,0.60);self.previous=raw;
         self.reading.bass=envelope(self.reading.bass,b,dt);self.reading.mid=envelope(self.reading.mid,m,dt);
         self.reading.treble=envelope(self.reading.treble,h,dt);self.reading.rms=energy.rms;
@@ -87,8 +133,8 @@ impl Meter {
 
 #[derive(Clone,Copy,PartialEq,Eq,Debug)]
 pub struct Settings {pub top:bool,pub inset:u8,pub bloom:u8,pub travel:u8,pub intensity:u8,
-    pub profile:u8,pub responsiveness:u8,pub side_reach:u8,pub diffusion:u8,pub bass_awakening:bool,pub edge_dissolve:u8}
-impl Default for Settings {fn default()->Self{Self{top:false,inset:2,bloom:7,travel:2,intensity:40,profile:1,responsiveness:45,side_reach:75,diffusion:65,bass_awakening:true,edge_dissolve:75}}}
+    pub profile:u8,pub responsiveness:u8,pub side_reach:u8,pub diffusion:u8,pub bass_awakening:bool,pub edge_dissolve:u8,pub bass_threshold:u8}
+impl Default for Settings {fn default()->Self{Self{top:false,inset:2,bloom:7,travel:2,intensity:40,profile:1,responsiveness:45,side_reach:75,diffusion:65,bass_awakening:true,edge_dissolve:75,bass_threshold:60}}}
 impl Settings {
     fn gain(self)->f64{[0.78,1.0,1.18][self.profile.min(2) as usize]}
     fn brightness(self)->f64{[0.68,0.86,1.0][self.profile.min(2) as usize]}
@@ -287,7 +333,7 @@ fn awakening_shape(along:f32,front:f32)->f32{
 const ORIGINAL_SWEEP:f64=1.6;
 const ORIGINAL_BLOOM:f64=2.2;
 const LOOP_RELEASE:f64=0.60;
-const SIDE_SETTLE:f64=3.0;
+const SIDE_SETTLE:f64=6.0;
 
 #[derive(Clone,Copy,Debug)]
 struct AwakeningEnvelope{front:f64,bloom:f64,side_boost:f64}
@@ -339,10 +385,10 @@ impl BassAwakening{
     }
 }
 
-pub struct Motion {pulses:Vec<Pulse>,bass_awakenings:Vec<BassAwakening>,intelligence:Intelligence,seen:u64,adaptive_seen:u64,bass:f64,mid:f64,treble:f64,
+pub struct Motion {pulses:Vec<Pulse>,bass_awakenings:Vec<BassAwakening>,intelligence:Intelligence,seen:u64,adaptive_seen:u64,bass_hit_seen:u64,last_bass_wave:f64,bass:f64,mid:f64,treble:f64,
     activation:f64,awakening_start:Option<f64>,now:f64,mix:f64,side_reach:f64,color_phase:f64,spread:f64,bloom:f64,reduced:bool,
     initialized:bool}
-impl Default for Motion{fn default()->Self{Self{pulses:vec![],bass_awakenings:vec![],intelligence:Intelligence::default(),seen:0,adaptive_seen:0,bass:0.0,mid:0.0,treble:0.0,
+impl Default for Motion{fn default()->Self{Self{pulses:vec![],bass_awakenings:vec![],intelligence:Intelligence::default(),seen:0,adaptive_seen:0,bass_hit_seen:0,last_bass_wave:-10.0,bass:0.0,mid:0.0,treble:0.0,
     activation:0.0,awakening_start:None,now:0.0,mix:0.0,side_reach:0.75,color_phase:0.0,spread:1.0,bloom:0.0,reduced:false,initialized:false}}}
 impl Motion{
     pub fn visible(&self)->bool {self.activation>=0.001||!self.pulses.is_empty()||!self.intelligence.waves.is_empty()||!self.bass_awakenings.is_empty()}
@@ -360,17 +406,33 @@ impl Motion{
         let decay=(-dt/(if reduced{0.15}else{0.45})).exp();
         self.bass=if active{reading.bass}else{self.bass*decay};
         self.mid=if active{reading.mid}else{self.mid*decay};self.treble=if active{reading.treble}else{self.treble*decay};
-        if active&&reading.serial!=self.seen{self.seen=reading.serial;if !reduced&&reading.serial!=0{self.pulses.push(Pulse{birth:now,impact:reading.impact});}}
+        let legacy_hit=active&&reading.serial!=self.seen;
+        if legacy_hit{self.seen=reading.serial;}
         let mut hit=None;
         if active&&reading.adaptive_serial!=self.adaptive_seen{self.adaptive_seen=reading.adaptive_serial;if self.adaptive_seen!=0{hit=Some(reading.adaptive_impact);}}
-        // Do not layer a second startup over the initial activation.
-        // During steady playback, use the adaptive bass event counter, not
-        // the continuous RMS level or a fabricated rhythm.
+        // Consume each event once even if rejected, while disabled, or while
+        // configuring the slider. Lowering the threshold never replays
+        // a stale hit. The normal adaptive envelope above remains unchanged.
+        let mut qualified=None;
+        if reading.bass_hit_serial!=self.bass_hit_seen{
+            self.bass_hit_seen=reading.bass_hit_serial;
+            if active&&!reduced&&reading.bass_hit_serial!=0
+                &&reading.bass_hit_confidence>=settings.bass_threshold as f64/100.0
+                &&now-self.last_bass_wave>=HIT_INTERVAL{
+                qualified=Some(reading.bass_hit_impact);
+                self.last_bass_wave=now;
+            }
+        }
+        // Ascent's legacy pulse and Intelligence's separate crest keep
+        // their original motion curves, but both require a qualified hit.
+        if let Some(impact)=qualified{
+            self.pulses.push(Pulse{birth:now,impact:if legacy_hit&&reading.serial!=0{reading.impact}else{impact}});
+        }
         if reduced || !settings.bass_awakening || !intelligence{
             self.bass_awakenings.clear();
         }else{
             if active&&time>=1.6{
-                if let Some(impact)=hit{
+                if let Some(impact)=qualified{
                     self.bass_awakenings.push(BassAwakening::new(now,impact,settings));
                 }
             }
@@ -532,7 +594,7 @@ mod tests{
         let hit=Energy{bass:0.2,rms:0.2,..Energy::default()};m.update(hit,0.05,1.0);
         assert_eq!(m.reading.serial,1);assert!(m.reading.impact>0.9);
         for i in 1..100{m.update(hit,0.05,1.0+i as f64*0.05)}
-        assert_eq!(m.reading.serial,1);assert_eq!(m.reading.adaptive_serial,1);
+        assert_eq!(m.reading.serial,1);assert_eq!(m.reading.adaptive_serial,1);assert_eq!(m.reading.bass_hit_serial,1);
     }
     #[test]fn geometry_continuous_and_mirrored(){
         let o=Settings{top:true,..Settings::default()};let g=Geometry::new(1440.0,900.0,25.0,o);
@@ -562,13 +624,13 @@ mod tests{
     }
     #[test] fn bass_awakening_repeats_real_hits_without_restarting_activation(){
         let mut m=Motion::default();let settings=Settings::default();
-        let mut reading=Reading{rms:0.1,bass:0.5,adaptive_bass:0.5,adaptive_impact:0.8,..Reading::default()};
+        let mut reading=Reading{rms:0.1,bass:0.5,adaptive_bass:0.5,adaptive_impact:0.8,bass_hit_impact:0.8,bass_hit_confidence:0.9,..Reading::default()};
         let step=|m:&mut Motion,r:&mut Reading,s:Settings,reduced:bool|{
             r.timestamp=Some(Instant::now());m.advance(*r,1.0/60.0,true,s,reduced);
         };
         for _ in 0..140{step(&mut m,&mut reading,settings,false);}
         assert_eq!(m.spread,1.0);assert!(m.bass_awakenings.is_empty());
-        reading.adaptive_serial=1;step(&mut m,&mut reading,settings,false);
+        reading.adaptive_serial=1;reading.bass_hit_serial=1;step(&mut m,&mut reading,settings,false);
         let birth=m.bass_awakenings[0].birth;
         for _ in 0..18{step(&mut m,&mut reading,settings,false);}
         assert_eq!(m.bass_awakenings.len(),1);assert_eq!(m.spread,1.0);
@@ -576,11 +638,11 @@ mod tests{
         let frame=m.frame(g,settings);
         assert!(frame.bass_bloom.iter().any(|v|*v>0.05));
         assert!(frame.bass_bloom[g.samples()-1]<0.001);
-        reading.adaptive_serial=2;step(&mut m,&mut reading,settings,false);
+        reading.adaptive_serial=2;reading.bass_hit_serial=2;step(&mut m,&mut reading,settings,false);
         assert_eq!(m.bass_awakenings.len(),2);assert_eq!(m.bass_awakenings[0].birth,birth);
         assert_eq!(m.spread,1.0);
         step(&mut m,&mut reading,settings,true);assert!(m.bass_awakenings.is_empty());
-        reading.adaptive_serial=3;step(&mut m,&mut reading,Settings{bass_awakening:false,..settings},false);
+        reading.adaptive_serial=3;reading.bass_hit_serial=3;step(&mut m,&mut reading,Settings{bass_awakening:false,..settings},false);
         assert!(m.bass_awakenings.is_empty());
     }
 
@@ -686,10 +748,65 @@ mod tests{
         assert!(a>12);
         // Once the transient has finished, the original preference is
         // reached smoothly and remains the same saved value.
-        for _ in 0..185{advance(&mut m);}
+        for _ in 0..((SIDE_SETTLE*60.0).ceil() as usize+5){advance(&mut m);}
         assert_eq!(m.frame(g,settings).pixel(mid)[3],0);
         assert!((m.side_reach-0.22).abs()<0.000001);
         assert_eq!(settings.side_reach,22);
+    }
+
+    #[test]fn bass_gate_rejects_mid_treble_leakage_and_held_note_fluctuations(){
+        let mut meter=Meter::default();
+        // Level changes in a mid/high-heavy signal may trigger the old
+        // adaptive reference, but they have no genuine bass significance.
+        for i in 0..100{
+            let raw=if i%10==0{0.006}else{0.001};
+            meter.update(Energy{bass:raw,mid:0.07,treble:0.05,rms:0.09},0.02,i as f64*0.02);
+        }
+        assert_eq!(meter.reading.bass_hit_serial,0);
+        let strong=Energy{bass:0.075,mid:0.025,treble:0.015,rms:0.085};
+        meter.update(strong,0.02,2.1);
+        assert_eq!(meter.reading.bass_hit_serial,1);
+        assert!(meter.reading.bass_hit_confidence>=0.60);
+        for i in 1..100{
+            let raw=if i%5==0{0.075}else{0.065};
+            meter.update(Energy{bass:raw,..strong},0.02,2.1+i as f64*0.02);
+        }
+        assert_eq!(meter.reading.bass_hit_serial,1);
+        for i in 0..4{
+            meter.update(Energy{bass:0.003,mid:0.03,treble:0.015,rms:0.035},0.02,4.2+i as f64*0.02);
+        }
+        meter.update(strong,0.02,4.3);
+        assert_eq!(meter.reading.bass_hit_serial,2);
+    }
+    #[test]fn adjustable_threshold_consumes_each_hit_and_leaves_steady_meter_live(){
+        let mut m=Motion::default();let mut settings=Settings{bass_threshold:65,..Settings::default()};
+        let mut r=Reading{rms:0.09,bass:0.55,mid:0.50,treble:0.30,adaptive_bass:0.55,
+            bass_hit_confidence:0.58,bass_hit_impact:0.72,..Reading::default()};
+        let step=|m:&mut Motion,r:&mut Reading,s:Settings|{r.timestamp=Some(Instant::now());m.advance(*r,1.0/60.0,true,s,false);};
+        for _ in 0..120{step(&mut m,&mut r,settings);}
+        r.bass_hit_serial=1;r.adaptive_serial=1;r.adaptive_impact=0.7;step(&mut m,&mut r,settings);
+        assert!(m.bass_awakenings.is_empty()&&m.pulses.is_empty());
+        assert!(m.intelligence.sustain>0.5);
+        settings.bass_threshold=50;step(&mut m,&mut r,settings);
+        assert!(m.bass_awakenings.is_empty()); // no retroactive wave
+        r.bass_hit_serial=2;step(&mut m,&mut r,settings);assert_eq!(m.bass_awakenings.len(),1);
+        r.bass_hit_serial=3;step(&mut m,&mut r,settings);assert_eq!(m.bass_awakenings.len(),1);
+        for _ in 0..15{step(&mut m,&mut r,settings);}
+        r.bass_hit_serial=4;r.bass_hit_confidence=0.9;step(&mut m,&mut r,settings);
+        assert_eq!(m.bass_awakenings.len(),2);
+    }
+    #[test]fn fast_separate_kicks_keep_their_own_events(){
+        let mut meter=Meter::default();
+        let hit=Energy{bass:0.08,mid:0.035,treble:0.015,rms:0.09};
+        let quiet=Energy{bass:0.003,mid:0.04,treble:0.02,rms:0.05};
+        // 240 ms spacing is real rhythmic bass, not periodic synthesized
+        // pulses. A trough and the 220 ms refractory period separate hits.
+        for i in 0..12{
+            let t=i as f64*0.24;
+            meter.update(hit,0.02,t);
+            for j in 1..12{meter.update(quiet,0.02,t+j as f64*0.02);}
+        }
+        assert_eq!(meter.reading.bass_hit_serial,12);
     }
 
 }
