@@ -59,7 +59,13 @@ pub struct Reading {pub bass:f64,pub mid:f64,pub treble:f64,pub rms:f64,pub seri
     pub adaptive_bass:f64,pub adaptive_serial:u64,pub adaptive_impact:f64,
     pub bass_hit_serial:u64,pub bass_hit_impact:f64,pub bass_hit_confidence:f64,pub bass_hit_drop:bool,
     pub accent_serial:[u64;2],pub accent_impact:[f64;2],
-    pub surge_serial:u64,pub surge_impact:f64,pub surge_confidence:f64,pub timestamp:Option<Instant>}
+    pub surge_serial:u64,pub surge_impact:f64,pub surge_confidence:f64,pub stereo_balance:f64,pub timestamp:Option<Instant>}
+// Balance uses the existing channel energy, not a second DSP pass.
+pub fn stereo_balance(left_power:f64,right_power:f64)->f64{
+    if !left_power.is_finite()||!right_power.is_finite(){return 0.0}
+    let l=left_power.max(0.0).sqrt();let r=right_power.max(0.0).sqrt();
+    if l+r<0.0008{0.0}else{((r-l)/(r+l)).clamp(-1.0,1.0)}
+}
 impl Reading {pub fn active(self)->bool{self.timestamp.is_some_and(|t|t.elapsed().as_secs_f64()<0.30)&&self.rms>0.0008}}
 // The continuous adaptive envelope and the visual onset detector are deliberately
 // separate. A sustained low note may animate the steady glow but does not
@@ -340,7 +346,7 @@ impl Intelligence{
 pub struct Geometry {pub width:f64,pub height:f64,pub radius:f64,pub inset:f64,pub bloom:f64,pub top:bool,pub far:f64,pub softness:f64}
 #[derive(Clone,Copy,Default)]
 pub struct Pixel {index:usize,fraction:f32,opacity:f32,bleed:f32,
-    loop_along:f32,loop_opacity:f32,loop_bleed:f32,inward:f32,loop_inward:f32}
+    loop_along:f32,loop_opacity:f32,loop_bleed:f32,inward:f32,loop_inward:f32,stereo:f32}
 impl Pixel{
     // Retain the luminous contour; only its surrounding optical halo is
     // replaced by a two-dimensional spatial convolution.
@@ -419,8 +425,11 @@ impl Geometry{
         Some((s,profile,bleed,inward))
     }
     pub fn sample(self,x:f64,y:f64)->Pixel{
+        // Smoothly join the independent stereo halves at the centre.
+        let offset=x-self.width*0.5;
+        let stereo=(offset.signum()*ease(offset.abs()/(self.width*0.32).max(1.0))) as f32;
         let x=x.min(self.width-x);let y=if self.top{y}else{self.height-y};
-        let mut pixel=Pixel::default();
+        let mut pixel=Pixel{stereo,..Pixel::default()};
         // Preserve the old anchor field and its physical opposite-edge margin.
         // Unlike that field, the transient can continue over the opposite corners.
         if y<self.height-self.far{
@@ -706,10 +715,38 @@ impl CornerDropField{
     }
 }
 
-pub struct Motion {corner_drop:Option<CornerDrop>,last_corner_drop:f64,surge:Option<Surge>,surge_seen:u64,last_surge:f64,next_surge_style:u8,pulses:Vec<Pulse>,bass_awakenings:Vec<BassAwakening>,accents:Vec<BandAccent>,accent_seen:[u64;2],energy_reach:EnergyReach,intelligence:Intelligence,seen:u64,adaptive_seen:u64,bass_hit_seen:u64,last_bass_wave:f64,bass:f64,mid:f64,treble:f64,
+// Continuous phrase context. This never emits an onset or a synthetic beat;
+// it only shapes the existing steady field and the interaction of real crests.
+#[derive(Default)]
+struct PhraseResonance{fast:f64,slow:f64,tension:f64,memory:f64,pan:f64,tone:f64,weight:f64}
+impl PhraseResonance{
+    fn advance(&mut self,reading:Reading,dt:f64,active:bool,enabled:bool,settled:bool,hit:Option<f64>){
+        if !enabled{*self=Self::default();return}
+        let level=if active{unit((reading.rms.max(0.0001).log10()+3.0)/2.2)*0.55+
+            (reading.bass*0.45+reading.mid*0.35+reading.treble*0.20)*0.45}else{0.0};
+        self.fast=approach(self.fast,level,dt,if level>self.fast{0.24}else{0.72});
+        self.slow=approach(self.slow,level,dt,2.8);
+        // Rising energy is observed, never predicted: only a gentle gather.
+        let rising=if active{unit((self.fast-self.slow)*3.2)}else{0.0};
+        self.tension=approach(self.tension,rising,dt,if rising>self.tension{0.35}else{0.85});
+        self.memory*=(-dt/1.45).exp();
+        if let Some(power)=hit{self.memory+=(1.0-self.memory)*unit(power)*0.42;}
+        let pan=if active&&reading.stereo_balance.is_finite(){reading.stereo_balance.clamp(-1.0,1.0)}else{0.0};
+        self.pan=approach(self.pan,pan,dt,0.24);
+        let tone=if active{(reading.mid*0.34+reading.treble*0.66-reading.bass).clamp(-1.0,1.0)}else{0.0};
+        self.tone=approach(self.tone,tone,dt,0.85);
+        self.weight=if !settled&&active{0.0}else{approach(self.weight,if active{1.0}else{0.0},dt,0.85)};
+    }
+    fn flow_gain(&self)->f64{1.0+self.weight*(-0.19+0.28*self.fast+0.18*self.tension)}
+    fn carry(&self,crest:f64,overlap:f64)->f64{
+        // Only reinforce existing light. No additional wave or extended support.
+        (crest+(1.0-crest)*overlap*self.memory*self.weight*0.22).clamp(0.0,1.0)
+    }
+}
+pub struct Motion {phrase:PhraseResonance,corner_drop:Option<CornerDrop>,last_corner_drop:f64,surge:Option<Surge>,surge_seen:u64,last_surge:f64,next_surge_style:u8,pulses:Vec<Pulse>,bass_awakenings:Vec<BassAwakening>,accents:Vec<BandAccent>,accent_seen:[u64;2],energy_reach:EnergyReach,intelligence:Intelligence,seen:u64,adaptive_seen:u64,bass_hit_seen:u64,last_bass_wave:f64,bass:f64,mid:f64,treble:f64,
     activation:f64,awakening_start:Option<f64>,awakening_kind:AwakeningKind,next_awakening:AwakeningKind,now:f64,mix:f64,side_reach:f64,color_phase:f64,spread:f64,bloom:f64,reduced:bool,
     initialized:bool}
-impl Default for Motion{fn default()->Self{Self{corner_drop:None,last_corner_drop:-100.0,surge:None,surge_seen:0,last_surge:-100.0,next_surge_style:0,pulses:vec![],bass_awakenings:vec![],accents:vec![],accent_seen:[0;2],energy_reach:EnergyReach::default(),intelligence:Intelligence::default(),seen:0,adaptive_seen:0,bass_hit_seen:0,last_bass_wave:-10.0,bass:0.0,mid:0.0,treble:0.0,
+impl Default for Motion{fn default()->Self{Self{phrase:PhraseResonance::default(),corner_drop:None,last_corner_drop:-100.0,surge:None,surge_seen:0,last_surge:-100.0,next_surge_style:0,pulses:vec![],bass_awakenings:vec![],accents:vec![],accent_seen:[0;2],energy_reach:EnergyReach::default(),intelligence:Intelligence::default(),seen:0,adaptive_seen:0,bass_hit_seen:0,last_bass_wave:-10.0,bass:0.0,mid:0.0,treble:0.0,
     activation:0.0,awakening_start:None,awakening_kind:AwakeningKind::Perimeter,next_awakening:AwakeningKind::Perimeter,now:0.0,mix:0.0,side_reach:0.75,color_phase:0.0,spread:1.0,bloom:0.0,reduced:false,initialized:false}}}
 impl Motion{
     pub fn restart(&mut self){let next=self.next_awakening;let style=self.next_surge_style;*self=Self::default();self.next_awakening=next;self.next_surge_style=style;}
@@ -766,6 +803,7 @@ impl Motion{
                 self.next_surge_style=(self.next_surge_style+1)%3;self.last_surge=now;
             }
         }
+        self.phrase.advance(reading,dt,active,intelligence&&!reduced,time>=2.2,qualified);
         self.energy_reach.advance(dt,now,active,reading.rms,qualified.is_some(),intelligence&&!reduced);
         // Consume the independent mid/high serials even when not rendering
         // Intelligence. The startup crest remains untouched.
@@ -809,7 +847,7 @@ impl Motion{
         self.side_reach=approach(self.side_reach,settings.side_reach as f64/100.0,dt,0.12);
         self.pulses.retain(|p|now-p.birth<p.lifetime());
         if reduced{self.pulses.clear()}else{
-            self.color_phase=(self.color_phase+dt*unit(self.bass*0.6+self.mid*0.3+self.treble*0.1)*1.2).rem_euclid(2.0*PI);
+            self.color_phase=(self.color_phase+dt*unit(self.bass*0.6+self.mid*0.3+self.treble*0.1)*1.2*self.phrase.flow_gain()).rem_euclid(2.0*PI);
         }
     }
     pub fn frame(&self,g:Geometry,settings:Settings)->Frame{
@@ -833,6 +871,8 @@ impl Motion{
         let mut bass_bloom=Vec::with_capacity(g.samples());
         let mut accent_bloom=Vec::with_capacity(g.samples());
         let length=horizontal+vertical;
+        let phrase_weight=self.phrase.weight*self.mix;
+        let phrase_gain=1.0+phrase_weight*(-0.13+0.19*self.phrase.fast+0.20*self.phrase.tension);
         // The steady trace gets a modest residual feather. A strong bass
         // crest can overflow farther, toward the midpoint, while the tip
         // fades to a fraction of the core intensity. A saved higher reach
@@ -878,7 +918,7 @@ impl Motion{
                 // startup bloom, bass crest, or mid/high accent brightness.
                 let soft_extension=energy_opacity*ease((energy_limit-s)/energy_fade);
                 let trace_exit=exit+(1.0-exit)*soft_extension;
-                let trace=if self.reduced{0.0}else{(self.bass*0.45+self.mid*0.30+self.treble*0.20)*(0.8+0.2*(from_center*6.28-self.color_phase).cos())*trace_exit};
+                let trace=if self.reduced{0.0}else{(self.bass*0.45+self.mid*0.30+self.treble*0.20)*(0.8+0.2*(from_center*6.28-self.color_phase).cos())*trace_exit*phrase_gain};
                 let texture=local_fade*(self.mid*0.19).max(self.treble*0.12)*exit;
                 let live_swells=settings.bass_awakening&&!self.reduced;
                 // Keep the original broad bounce when the new feature is off.
@@ -888,7 +928,12 @@ impl Motion{
                 adaptive=if self.reduced{center.max(texture)}else{(center.max(texture)*0.55+trace*1.25+(self.bloom*0.55+broad_bounce)*exit).min(1.0)};
                 if live_swells{
                     let along=(s+horizontal)/length;
-                    beat=bass_fields.iter().map(|p|p.value(s,along)).fold(0.0,f64::max);
+                    let (mut strongest,mut next)=(0.0_f64,0.0_f64);
+                    for p in &bass_fields{
+                        let v=p.value(s,along);
+                        if v>strongest{next=strongest;strongest=v;}else{next=next.max(v);}
+                    }
+                    beat=self.phrase.carry(strongest,next);
                     if let Some(corner)=corner_field{beat=beat.max(corner.value(s));}
                     // Bounded headroom keeps overlapping crests from washing
                     // out to white; each crest opens only its local region.
@@ -908,10 +953,15 @@ impl Motion{
             values.push((strength*(legacy*(1.0-self.mix)+adaptive*self.mix)).min(0.88) as f32);
             bass_bloom.push((beat*strength*self.mix*settings.brightness()) as f32);
             accent_bloom.push((accent*strength*self.mix*settings.brightness()) as f32);
-            let t=i as f32/(g.samples()-1) as f32*9.42-self.color_phase as f32;
+            let u=i as f32/(g.samples()-1) as f32;
+            let shape=phrase_weight as f32;
+            // Slow palette temperature drift and smooth spectral stretching.
+            // User saturation still applies last; zero remains neutral.
+            let t=u*9.42-self.color_phase as f32
+                +shape*(self.phrase.tone as f32*0.48+(u-0.5)*self.phrase.tension as f32*0.8);
             color.push(saturate([0.72+0.28*t.cos(),0.58+0.26*(t+2.2).cos(),0.78+0.22*(t-2.1).cos()],settings.saturation));
         }
-        Frame{values,color,bass_bloom,accent_bloom,surge:self.surge.and_then(|p|p.field(self.now,strength*self.mix*settings.brightness())),mix:if self.reduced{0.0}else{self.mix as f32},spread:self.spread as f32,
+        Frame{stereo:(self.phrase.pan*phrase_weight*0.16) as f32,values,color,bass_bloom,accent_bloom,surge:self.surge.and_then(|p|p.field(self.now,strength*self.mix*settings.brightness())),mix:if self.reduced{0.0}else{self.mix as f32},spread:self.spread as f32,
             loop_bloom:(envelope.bloom*self.mix*strength) as f32,loop_front:envelope.front as f32,
             loop_end:self.awakening_kind.target(g) as f32,loop_feather:self.awakening_kind.feather(g) as f32,
             loop_ratio:g.loop_ratio() as f32,length:(horizontal+vertical) as f32,softness:g.softness as f32,
@@ -919,7 +969,7 @@ impl Motion{
             chromatic_activity:(self.bass*0.36+self.mid*0.24+self.treble*0.30).clamp(0.0,1.0) as f32,chromatic_width:(g.bloom*0.5).max(1.0) as f32}
     }
 }
-pub struct Frame{surge:Option<SurgeField>,values:Vec<f32>,color:Vec<[f32;3]>,bass_bloom:Vec<f32>,accent_bloom:Vec<f32>,mix:f32,spread:f32,
+pub struct Frame{stereo:f32,surge:Option<SurgeField>,values:Vec<f32>,color:Vec<[f32;3]>,bass_bloom:Vec<f32>,accent_bloom:Vec<f32>,mix:f32,spread:f32,
     loop_bloom:f32,loop_front:f32,loop_end:f32,loop_feather:f32,loop_ratio:f32,length:f32,softness:f32,chromatic:f32,chromatic_activity:f32,chromatic_width:f32}
 impl Frame{
     // The opposite band is not rasterized every steady frame when it has
@@ -968,6 +1018,10 @@ impl Frame{
             let bass_local=(p.opacity*0.55+p.bleed*1.5)*beat*0.26;
             let accent_local=(p.opacity*0.50+p.bleed*1.0)*interp(&self.accent_bloom)*0.38;
             local=bass_local.max(accent_local)*reveal;
+            // Stereo only modulates the existing steady contour. It cannot
+            // turn on an excluded side or alter any perimeter event.
+            let balance=1.0+p.stereo*self.stereo;
+            base*=balance;local*=balance;
         }
         let mut transient=0.0;
         if loop_present{
@@ -1013,6 +1067,52 @@ impl Frame{
 #[cfg(test)]
 mod tests{
     use super::*;
+    #[test]fn phrase_resonance_builds_and_releases_without_creating_hits(){
+        let mut p=PhraseResonance::default();
+        let quiet=Reading{rms:0.006,bass:0.15,mid:0.2,treble:0.1,..Reading::default()};
+        let loud=Reading{rms:0.2,bass:0.8,mid:0.75,treble:0.6,..Reading::default()};
+        for _ in 0..300{p.advance(quiet,0.02,true,true,true,None);}
+        let calm=p.fast;let calm_gain=p.flow_gain();
+        for _ in 0..35{p.advance(loud,0.02,true,true,true,None);}
+        assert!(p.fast>calm&&p.tension>0.2&&p.flow_gain()>calm_gain);
+        assert_eq!(p.memory,0.0);
+        p.advance(loud,0.02,true,true,true,Some(0.9));
+        assert!(p.memory>0.3&&p.carry(0.6,0.4)>0.6);
+        assert_eq!(p.carry(0.6,0.0),0.6);
+        assert_eq!(p.carry(0.0,0.0),0.0);
+        let remembered=p.memory;
+        for _ in 0..30{p.advance(quiet,0.02,true,true,true,None);}
+        assert!(p.memory>0.0&&p.memory<remembered);
+        for _ in 0..500{p.advance(Reading::default(),0.02,false,true,true,None);}
+        assert!(p.memory<0.001&&p.weight<0.001);
+        p.advance(loud,0.02,true,false,true,Some(1.0));
+        assert_eq!(p.flow_gain(),1.0);assert_eq!(p.memory,0.0);
+    }
+    #[test]fn phrase_resonance_stereo_is_smooth_mono_safe_and_reduced_motion_neutral(){
+        assert_eq!(stereo_balance(1.,1.),0.);
+        assert_eq!(stereo_balance(0.,0.),0.);
+        assert_eq!(stereo_balance(1.,0.),-1.);
+        assert_eq!(stereo_balance(0.,1.),1.);
+        let settings=Settings{intensity:55,..Settings::default()};
+        let g=Geometry::new(1920.,1080.,25.,settings);
+        let mut m=Motion::default();
+        let mut r=Reading{rms:0.08,bass:0.55,mid:0.5,treble:0.4,stereo_balance:1.,..Reading::default()};
+        for _ in 0..120{r.timestamp=Some(Instant::now());m.advance(r,1./60.,true,settings,false);}
+        assert_eq!(m.frame(g,settings).stereo,0.0); // preserve launch
+        for _ in 0..480{r.timestamp=Some(Instant::now());m.advance(r,1./60.,true,settings,false);}
+        let (x,y)=(g.center(),g.height*0.92);
+        let (left,right)=(g.sample(x,y),g.sample(g.width-x,y));
+        let f=m.frame(g,settings);
+        assert!(f.stereo>0.1&&f.pixel(right)[3]>f.pixel(left)[3]);
+        assert_eq!(g.sample(g.width*0.5,g.height-g.center()).stereo,0.0);
+        assert!(g.sample(g.width*0.5+0.01,g.height-g.center()).stereo.abs()<0.00001);
+        r.stereo_balance=0.0;
+        for _ in 0..180{r.timestamp=Some(Instant::now());m.advance(r,1./60.,true,settings,false);}
+        assert!(m.frame(g,settings).stereo.abs()<0.00001);
+        r.timestamp=Some(Instant::now());m.advance(r,1./60.,true,settings,true);
+        assert_eq!(m.frame(g,settings).stereo,0.0);
+        assert!(m.bass_awakenings.is_empty()&&m.surge.is_none());
+    }
     #[test]fn filter_separation(){
         for (f,band) in [(80.0,0),(900.0,1),(6500.0,2)]{
             let mut c=Channel::new(48000.0);let mut e=Energy::default();
