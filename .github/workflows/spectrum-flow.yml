@@ -1,7 +1,7 @@
 name: Spectrum Flow Windows checks
 on:
   push:
-    branches: ['labs/spectrum-flow', 'labs/harmonic-windows', 'labs/harmonic-chromatic']
+    branches: ['labs/spectrum-flow', 'labs/harmonic-windows', 'labs/harmonic-chromatic', 'labs/harmonic-render-diagnostics']
   workflow_dispatch:
 permissions:
   contents: read
@@ -11,5 +11,6 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - run: rustup update stable
-      - run: cargo +stable test --locked
+      - run: cargo +stable test --locked diagnostics_tests
       - run: cargo +stable build --locked --release
+      - run: cargo +stable test --locked
