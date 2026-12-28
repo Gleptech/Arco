@@ -1,6 +1,6 @@
 // Windows GSMTC transport state + render-endpoint WASAPI loopback.
 // All COM/WinRT objects are confined to the worker MTA. No audio is stored.
-use super::harmonic::{Channel, Energy, Meter, Reading};
+use super::harmonic::{Channel, Energy, Meter, Reading, stereo_balance};
 use super::{AudioCom, NetworkGuid, CoCreateInstance};
 use super::spectrum_math::{BandFilter, BandCoefficients, BAND_COUNT};
 use std::{ffi::c_void, mem, ptr, sync::{Arc, atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering}}, thread, time::{Duration, Instant}};
@@ -130,11 +130,11 @@ impl Loopback {
         let harmonic=if harmonic{vec![Channel::new(format.rate as f64);format.channels.min(2)]}else{vec![]};
         Some(Self{client,capture,format,filters,coefficients,id,harmonic})
     }
-    unsafe fn read(&mut self)->Option<Option<(f32,[f32;BAND_COUNT],Energy,f64)>>{
+    unsafe fn read(&mut self)->Option<Option<(f32,[f32;BAND_COUNT],Energy,f64,f64)>>{
         let next:unsafe extern "system" fn(*mut c_void,*mut u32)->i32=mem::transmute(self.capture.slot(5));
         let get:unsafe extern "system" fn(*mut c_void,*mut *mut u8,*mut u32,*mut u32,*mut u64,*mut u64)->i32=mem::transmute(self.capture.slot(3));
         let release:unsafe extern "system" fn(*mut c_void,u32)->i32=mem::transmute(self.capture.slot(4));
-        let mut sum=0.0f64; let mut classic_bass=0.0f64; let mut bands=[0.0f64;BAND_COUNT]; let mut count=0u64; let mut harmonic=Energy::default();let mut harmonic_count=0u64;
+        let mut sum=0.0f64; let mut classic_bass=0.0f64; let mut bands=[0.0f64;BAND_COUNT]; let mut count=0u64; let mut harmonic=Energy::default();let mut harmonic_count=0u64;let mut stereo_power=[0.0_f64;2];
         for _ in 0..64 {
             let mut packet=0;
             if next(self.capture.0,&mut packet)<0{return None}
@@ -153,7 +153,9 @@ impl Loopback {
                         }
                     };
                     if let Some(channel)=self.harmonic.get_mut(c) {
-                        harmonic.add(channel.process(v as f64));harmonic_count+=1;
+                        let energy=channel.process(v as f64);
+                        stereo_power[c]+=energy.rms;
+                        harmonic.add(energy);harmonic_count+=1;
                     }
                     let v=if v.is_finite(){v.clamp(-1.0,1.0)}else{0.0};
                     if self.harmonic.is_empty(){
@@ -172,7 +174,13 @@ impl Loopback {
         let low=(classic_bass/count as f64).sqrt() as f32;
         // The render engine normalizes each raw RMS band independently.
         let duration=count as f64/self.format.channels as f64/self.format.rate as f64;
-        Some(Some(((rms*1.5+low*2.5).clamp(0.,1.),band_rms,harmonic.rms(harmonic_count.max(1) as f64),duration)))
+        let pan=if self.harmonic.len()==2{
+            // Equal sample counts for both front channels; normalize before
+            // checking the quiet floor so buffer length can't change balance.
+            let n=(harmonic_count as f64*0.5).max(1.0);
+            stereo_balance(stereo_power[0]/n,stereo_power[1]/n)
+        }else{0.0};
+        Some(Some(((rms*1.5+low*2.5).clamp(0.,1.),band_rms,harmonic.rms(harmonic_count.max(1) as f64),duration,pan)))
     }
 }
 #[derive(Default)]
@@ -244,11 +252,12 @@ unsafe fn run(signal:&Signal,stop:&AtomicBool,harmonic:bool){
             // WASAPI may report no packet on individual polls. Hold the
             // previous sample briefly rather than invent zero-to-peak beats.
             match audio.as_mut().and_then(|a|a.read()) {
-                Some(Some((value,bands,energy,duration)))=>{
+                Some(Some((value,bands,energy,duration,pan)))=>{
                     last_packet=Instant::now();
                     signal.publish(value,bands);
                     if harmonic{
                         meter.update(energy,duration,origin.elapsed().as_secs_f64());
+                        meter.reading.stereo_balance=pan;
                         signal.publish_harmonic(meter.reading);
                         signal.playing.store(meter.reading.active(),Ordering::Relaxed);
                     }
