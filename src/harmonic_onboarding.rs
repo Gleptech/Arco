@@ -24,7 +24,7 @@ impl Setup{
     fn new(owner:HWND)->Self{
         let mut draft=options();
         // An existing Mac mode, including its calibration, is never reset.
-        if !draft.style.harmonic(){draft.style=Style::Intelligence;}
+        draft.style=Style::Intelligence;draft.harmonic.top=false;
         Self{owner,draft,page:0,focus:NEXT,drag:None,motion:Motion::default(),last:Instant::now(),
             elapsed:0.0,geometry:None,lookup:Vec::new(),backdrop:Vec::new(),image:vec![0;(PW*PH*4) as usize]}
     }
@@ -59,7 +59,7 @@ impl Setup{
         let reading=Reading{timestamp:Some(now),rms:0.1,bass:0.40+peak*0.46,
             adaptive_bass:0.43+peak*0.44,mid:0.38+0.14*(t*2.4).sin(),treble:0.26+0.12*(t*4.6).cos(),
             serial:(t/0.94) as u64+1,adaptive_serial:(t/0.94) as u64+1,impact:0.82,adaptive_impact:0.86};
-        self.motion.advance(reading,dt,self.draft.style==Style::Intelligence,self.draft.harmonic,reduced);
+        self.motion.advance(reading,dt,true,self.draft.harmonic,reduced);
         self.prepare();
         let frame=self.motion.frame(self.geometry.unwrap(),self.draft.harmonic);
         for ((dst,p),bg) in self.image.chunks_exact_mut(4).zip(&self.lookup).zip(&self.backdrop){
@@ -70,9 +70,9 @@ impl Setup{
     }
     fn buttons(&self)->Vec<(usize,DipRect)>{
         let mut rows=match self.page{
-            0=>vec![(0,DipRect::new(24,294,248,75)),(1,DipRect::new(280,294,248,75))],
-            1=>vec![(0,DipRect::new(24,286,504,35)),(1,DipRect::new(24,326,504,42)),
-                (2,DipRect::new(24,372,504,42)),(3,DipRect::new(24,418,504,42))],
+            0=>vec![],
+            1=>vec![(0,DipRect::new(24,286,504,42)),(1,DipRect::new(24,332,504,42)),
+                (2,DipRect::new(24,378,504,42)),(3,DipRect::new(24,424,504,42))],
             _=>vec![(0,DipRect::new(24,294,504,53)),(1,DipRect::new(24,355,504,53))],
         };
         rows.push((REPLAY,DipRect::new(368,248,160,32)));
@@ -81,14 +81,14 @@ impl Setup{
         rows.push((NEXT,DipRect::new(402,496,126,36)));
         rows
     }
-    fn is_slider(&self,id:usize)->bool{self.page==1&&(1..=3).contains(&id)}
+    fn is_slider(&self,id:usize)->bool{self.page==1&&(0..=3).contains(&id)}
     fn slider(&self,id:usize)->(u8,u8,u8){
-        match id{1=>(0,100,self.draft.harmonic.intensity),2=>(2,12,self.draft.harmonic.bloom),
+        match id{0=>(0,100,self.draft.harmonic.intensity),1=>(2,12,self.draft.harmonic.bloom),2=>(0,100,self.draft.harmonic.side_reach),
             _=>(0,100,self.draft.harmonic.edge_dissolve)}
     }
     fn set_slider(&mut self,id:usize,v:u8){
         let (min,max,_)=self.slider(id);let v=v.clamp(min,max);
-        match id{1=>self.draft.harmonic.intensity=v,2=>self.draft.harmonic.bloom=v,_=>self.draft.harmonic.edge_dissolve=v}
+        match id{0=>self.draft.harmonic.intensity=v,1=>self.draft.harmonic.bloom=v,2=>self.draft.harmonic.side_reach=v,_=>self.draft.harmonic.edge_dissolve=v}
     }
     fn slide_to(&mut self,id:usize,x:i32){
         let (min,max,_)=self.slider(id);
@@ -102,11 +102,8 @@ impl Setup{
             NEXT if self.page==2=>return Action::Finish(self.owner,self.draft),
             NEXT=>{self.page+=1;self.focus=NEXT;}
             REPLAY=>self.replay(),
-            0 if self.page==0=>self.draft.style=Style::Intelligence,
-            1 if self.page==0=>self.draft.style=Style::Ascent,
-            0 if self.page==1=>self.draft.harmonic.top=!self.draft.harmonic.top,
             0 if self.page==2=>self.draft.enabled=!self.draft.enabled,
-            1 if self.page==2=>{if self.draft.style==Style::Intelligence{self.draft.harmonic.bass_awakening=!self.draft.harmonic.bass_awakening;}},
+            1 if self.page==2=>self.draft.harmonic.bass_awakening=!self.draft.harmonic.bass_awakening,
             _=>{}
         }
         Action::None
@@ -166,7 +163,7 @@ unsafe fn handle(hwnd:HWND,action:Action){
         Action::None=>{InvalidateRect(hwnd,ptr::null(),0);}
         Action::Skip=>{complete_marker();DestroyWindow(hwnd);}
         Action::Finish(owner,draft)=>{
-            let opts=change_options(|o|{o.style=draft.style;o.enabled=draft.enabled;o.harmonic=draft.harmonic;});
+            let opts=change_options(|o|{o.style=Style::Intelligence;o.enabled=draft.enabled;o.harmonic=draft.harmonic;o.harmonic.top=false;});
             save(opts);complete_marker();DestroyWindow(hwnd);poll(owner);invalidate_panel();
         }
     }
@@ -266,28 +263,25 @@ unsafe fn paint(hwnd:HWND){
         };
         match s.page{
             0=>{
-                for (id,x,title,subtitle,style) in [(0,24,"Intelligence","Adaptive bass crests",Style::Intelligence),(1,280,"Ascent","White, organic pulses",Style::Ascent)]{
-                    button(id,x,294,248,75,s.draft.style==style);
-                    words(dc,x+14,307,title,17,600,text);words(dc,x+14,335,subtitle,13,400,secondary);
-                    if s.draft.style==style{words(dc,x+220,307,"✓",17,600,accent);}
-                }
-                words(dc,24,389,"You can change styles anytime in Spectrum Flow.",13,400,secondary);
+                words(dc,24,294,"Harmonic Intelligence",21,600,text);
+                words(dc,24,330,"A living glow at the bottom of your display.",14,400,secondary);
+                words(dc,24,359,"Instant awakening when music starts.",14,400,secondary);
+                words(dc,24,382,"Bass energy expands from the center and dissolves.",14,400,secondary);
+                words(dc,24,422,"Fine-tune the effect in Spectrum Flow settings.",13,400,secondary);
             }
             1=>{
-                button(0,24,286,504,35,false);words(dc,38,295,"Placement",14,500,text);
-                words(dc,399,295,if s.draft.harmonic.top{"Top edge ›"}else{"Bottom edge ›"},14,500,accent);
-                for (id,y,label) in [(1,326,"Intensity"),(2,372,"Bloom width"),(3,418,"Edge dissolve")]{
+                for (id,y,label) in [(0,286,"Intensity"),(1,332,"Bloom width"),(2,378,"Maximum side reach"),(3,424,"Edge dissolve")]{
                     let (min,max,v)=s.slider(id);let x=252+214*(v-min) as i32/(max-min) as i32;
                     button(id,24,y,504,42,false);words(dc,38,y+12,label,14,500,text);
                     shape(dc,252,y+19,214,4,4,track);if x>252{shape(dc,252,y+19,x-252,4,4,accent);}
                     shape(dc,x-7,y+14,14,14,14,thumb);shape(dc,x-4,y+17,8,8,8,accent);
-                    words(dc,481,y+12,&if id==2{format!("{v} px")}else{format!("{v}%")},12,500,secondary);
+                    words(dc,481,y+12,&if id==1{format!("{v} px")}else{format!("{v}%")},12,500,secondary);
                 }
                 words(dc,24,469,"Higher dissolve softens the glow at the corner joins.",12,400,secondary);
             }
             _=>{
                 for (id,y,title,desc,on) in [(0,294,"Music response","React to the sound playing on this PC.",s.draft.enabled),
-                    (1,355,"Bass activation wave",if s.draft.style==Style::Intelligence{"A traveling crest on real bass hits."}else{"Available in Intelligence mode."},s.draft.harmonic.bass_awakening&&s.draft.style==Style::Intelligence)]{
+                    (1,355,"Bass activation wave","A bright, traveling crest on real bass hits.",s.draft.harmonic.bass_awakening)]{
                     button(id,24,y,504,53,false);words(dc,38,y+6,title,15,600,text);words(dc,38,y+29,desc,12,400,secondary);
                     shape(dc,468,y+16,43,22,22,if on{accent}else{track});shape(dc,if on{492}else{471},y+19,16,16,16,thumb);
                 }

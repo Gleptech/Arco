@@ -88,7 +88,7 @@ impl Meter {
 #[derive(Clone,Copy,PartialEq,Eq,Debug)]
 pub struct Settings {pub top:bool,pub inset:u8,pub bloom:u8,pub travel:u8,pub intensity:u8,
     pub profile:u8,pub responsiveness:u8,pub side_reach:u8,pub diffusion:u8,pub bass_awakening:bool,pub edge_dissolve:u8}
-impl Default for Settings {fn default()->Self{Self{top:false,inset:2,bloom:7,travel:2,intensity:40,profile:1,responsiveness:45,side_reach:75,diffusion:65,bass_awakening:true,edge_dissolve:75}}}
+impl Default for Settings {fn default()->Self{Self{top:false,inset:0,bloom:5,travel:2,intensity:44,profile:2,responsiveness:45,side_reach:22,diffusion:70,bass_awakening:true,edge_dissolve:100}}}
 impl Settings {
     fn gain(self)->f64{[0.78,1.0,1.18][self.profile.min(2) as usize]}
     fn brightness(self)->f64{[0.68,0.86,1.0][self.profile.min(2) as usize]}
@@ -238,25 +238,57 @@ fn awakening_shape(along:f32,front:f32)->f32{
     smooth(wave)+0.35*smooth(echo)
 }
 
-// A real adaptive bass onset launches a shortened copy of the awakening.
-// Its own lifetime means a following hit never resets an earlier wave.
+// The selected Instant Awakening: a 250 ms reveal with a 200 ms
+// inward tail. Keep the separate real-bass impulse independent.
+const STARTUP_SWEEP:f64=0.250;
+const STARTUP_TOTAL:f64=0.450;
+
+// The reach slider bounds the distinct bright core. A soft exit straddles
+// that limit; even 0% completes the rounded corner before the short feather
+// fades to zero. Every lighting term uses this same longitudinal envelope.
 #[derive(Clone,Copy,Debug)]
-struct BassAwakening{birth:f64,power:f64,travel:f64}
+struct SideExit{limit:f64,start:f64,end:f64}
+impl SideExit{
+    fn new(g:Geometry,reach:f64)->Self{
+        let half=g.half_arc();let vertical=g.vertical();
+        let reach=unit(reach);
+        let limit=half+(vertical-half).max(0.0)*reach;
+        let width=30.0+40.0*g.softness+24.0*reach;
+        let start=(limit-width*0.62).max(half).min(vertical);
+        let end=(limit+width*0.38).min(vertical);
+        Self{limit,start,end}
+    }
+    fn weight(self,s:f64)->f64{
+        if s<=self.start{1.0}else if s>=self.end{0.0}else{1.0-ease((s-self.start)/(self.end-self.start).max(0.001))}
+    }
+}
+
+// A true bass onset creates a concentrated flash at its origin, then two
+// symmetric expanding crests following the rounded contour. No reset of
+// the steady glow and no sum of overlapping waves to make a global flash.
+#[derive(Clone,Copy,Debug)]
+struct BassAwakening{birth:f64,power:f64,travel:f64,diffusion:f64}
 impl BassAwakening{
     fn new(birth:f64,impact:f64,settings:Settings)->Self{
         let power=unit(impact*settings.gain()*(0.65+0.65*settings.responsiveness as f64/100.0));
-        Self{birth,power,travel:1.02-0.27*power}
+        Self{birth,power,travel:0.64-0.22*power,diffusion:settings.diffusion as f64/100.0}
     }
-    fn lifetime(self)->f64{self.travel+0.18}
+    fn lifetime(self)->f64{self.travel+0.20}
     fn level(self,now:f64,along:f64,reach:f64)->f64{
         let age=now-self.birth;
-        if age<0.0||age>=self.lifetime(){return 0.0}
+        if age<0.0||age>=self.lifetime()||reach<=0.0{return 0.0}
         let phase=unit(age/self.travel);
-        let front=reach*phase*phase; // original 1.6 s quadratic activation, time-compressed
-        let attack=ease(age/0.055);
-        let release=ease((self.lifetime()-age)/0.30);
-        // A soft, local crest only; no reveal gate or global screen flash.
-        unit(awakening_shape(along as f32,front as f32) as f64*self.power*attack*release)
+        let front=reach*(1.0-(1.0-phase).powf(1.45));
+        // A narrow, bright initial crest broadens as its energy dissipates.
+        let width=reach*(0.035+(0.065+0.05*self.diffusion)*ease(phase));
+        let lobe=|d:f64,w:f64|(-2.2*(d/w.max(0.001)).powi(2)).exp();
+        let crest=lobe(along-front,width);
+        let tail=0.30*lobe(along-(front-width*0.8).max(0.0),width*1.7);
+        let origin=0.34*lobe(along,reach*0.045)*(-age/0.065).exp();
+        let attack=ease(age/0.025);
+        let dilution=1.0-0.58*ease(phase);
+        let release=ease((self.lifetime()-age)/0.20);
+        unit((crest+tail+origin)*self.power*attack*dilution*release)
     }
 }
 
@@ -264,20 +296,20 @@ pub struct Motion {pulses:Vec<Pulse>,bass_awakenings:Vec<BassAwakening>,intellig
     activation:f64,awakening_start:Option<f64>,now:f64,mix:f64,side_reach:f64,color_phase:f64,spread:f64,bloom:f64,reduced:bool,
     initialized:bool}
 impl Default for Motion{fn default()->Self{Self{pulses:vec![],bass_awakenings:vec![],intelligence:Intelligence::default(),seen:0,adaptive_seen:0,bass:0.0,mid:0.0,treble:0.0,
-    activation:0.0,awakening_start:None,now:0.0,mix:0.0,side_reach:0.75,color_phase:0.0,spread:1.0,bloom:0.0,reduced:false,initialized:false}}}
+    activation:0.0,awakening_start:None,now:0.0,mix:0.0,side_reach:0.22,color_phase:0.0,spread:1.0,bloom:0.0,reduced:false,initialized:false}}}
 impl Motion{
     pub fn visible(&self)->bool {self.activation>=0.001||!self.pulses.is_empty()||!self.intelligence.waves.is_empty()||!self.bass_awakenings.is_empty()}
     pub fn advance(&mut self,reading:Reading,dt:f64,intelligence:bool,settings:Settings,reduced:bool){
         let dt=dt.clamp(0.0,0.20);self.now+=dt;let now=self.now;
         let active=reading.active();let target=if active{1.0}else{0.0};self.reduced=reduced;
         if !self.initialized{self.mix=if intelligence{1.0}else{0.0};self.side_reach=settings.side_reach as f64/100.0;self.initialized=true;}
-        self.activation=if reduced{target}else{approach(self.activation,target,dt,if active{0.20}else{0.60})};
+        self.activation=if reduced{target}else{approach(self.activation,target,dt,if active{0.065}else{0.60})};
         if !active&&self.activation<0.03{self.awakening_start=None}
         if active&&self.awakening_start.is_none(){self.awakening_start=Some(now)}
-        let time=self.awakening_start.map(|t|(now-t).max(0.0)).unwrap_or(2.2);
-        let progress=(time/1.6).min(1.0);
+        let time=self.awakening_start.map(|t|(now-t).max(0.0)).unwrap_or(STARTUP_TOTAL);
+        let progress=(time/STARTUP_SWEEP).min(1.0);
         self.spread=if reduced||!active{1.0}else{progress*progress};
-        self.bloom=if reduced||!active{0.0}else{(PI*(time/2.2).min(1.0)).sin().max(0.0)};
+        self.bloom=if reduced||!active{0.0}else{(PI*(time/STARTUP_TOTAL).min(1.0)).sin().max(0.0)};
         let decay=(-dt/(if reduced{0.15}else{0.45})).exp();
         self.bass=if active{reading.bass}else{self.bass*decay};
         self.mid=if active{reading.mid}else{self.mid*decay};self.treble=if active{reading.treble}else{self.treble*decay};
@@ -290,7 +322,7 @@ impl Motion{
         if reduced || !settings.bass_awakening || !intelligence{
             self.bass_awakenings.clear();
         }else{
-            if active&&time>=1.6{
+            if active&&time>=STARTUP_SWEEP{
                 if let Some(impact)=hit{
                     self.bass_awakenings.push(BassAwakening::new(now,impact,settings));
                 }
@@ -313,14 +345,16 @@ impl Motion{
         let across_enabled=settings.travel!=0;let side_enabled=settings.travel!=1;
         let half=g.half_arc();let horizontal=g.horizontal();let vertical=g.vertical();
         let waves:Vec<Across>=if self.mix<0.999&&across_enabled&&!self.reduced {self.pulses.iter().filter_map(|p|p.across(self.now)).collect()}else{vec![]};
-        let side_limit=half+(vertical-half).max(0.0)*self.side_reach;
-        let fade_length=(side_limit*0.24).clamp(12.0,55.0+42.0*g.softness);
+        let side_exit=SideExit::new(g,self.side_reach);
         let mut values=Vec::with_capacity(g.samples());let mut color=Vec::with_capacity(g.samples());
         let mut bass_bloom=Vec::with_capacity(g.samples());
+        let mut exits=Vec::with_capacity(g.samples());
         let length=horizontal+vertical;
         // Map the same normalized front along the continuous rounded path.
         // The existing maximum side reach is the wave's outer boundary.
-        let beat_reach=((horizontal+side_limit)/length).clamp(0.0,1.0);
+        let beat_start=if settings.travel==0{(horizontal-half)/length}else{0.0};
+        let beat_end=if settings.travel==1{(horizontal+half)/length}else{(horizontal+side_exit.limit)/length};
+        let beat_reach=(beat_end-beat_start).clamp(0.001,1.0);
         for i in 0..g.samples(){
             let s=g.coord(i);let d=s.abs();let from_center=(s+horizontal)/horizontal;
             let side_pos=(d/vertical).min(1.0);let enabled=if s>=0.0{side_enabled}else{across_enabled};
@@ -338,44 +372,48 @@ impl Motion{
             }else{0.0};
             let allow=if enabled{1.0}else{1.0-ease(d/(half+10.0).max(1.0))};
             let local=(corner_bass*entry).max(detail*allow)*(if s>=0.0{far}else{1.0});
+            let exit=side_exit.weight(s);exits.push(exit as f32);
             let legacy=local.max(center_bass).max(across).max(side);
             let mut adaptive=0.0;let mut beat=0.0;
             if self.mix>0.001{
-                let exit=ease((side_limit-s)/fade_length);
+                
                 // Current source uses a broad current-audio swell, not a trailing history.
                 let center=self.intelligence.sustain*0.16*(-((s+horizontal)/54.0).powi(2)).exp();
-                let trace=if self.reduced{0.0}else{(self.bass*0.45+self.mid*0.30+self.treble*0.20)*(0.8+0.2*(from_center*6.28-self.color_phase).cos())*exit};
-                let texture=local_fade*(self.mid*0.19).max(self.treble*0.12)*exit;
+                let trace=if self.reduced{0.0}else{(self.bass*0.45+self.mid*0.30+self.treble*0.20)*(0.8+0.2*(from_center*6.28-self.color_phase).cos())};
+                let texture=local_fade*(self.mid*0.19).max(self.treble*0.12);
                 let live_swells=settings.bass_awakening&&!self.reduced;
                 // Keep the original broad bounce when the new feature is off.
                 // With the feature on, the bass transient moves as a crest
                 // instead of brightening the entire contour at once.
                 let broad_bounce=if live_swells{if self.spread<1.0{bounce*0.35}else{0.0}}else{bounce*0.35};
-                adaptive=if self.reduced{center.max(texture)}else{(center.max(texture)*0.55+trace*1.25+(self.bloom*0.55+broad_bounce)*exit).min(1.0)};
+                adaptive=if self.reduced{center.max(texture)}else{(center.max(texture)*0.55+trace*1.25+(self.bloom*0.55+broad_bounce)).min(1.0)};
                 if live_swells{
                     let along=(s+horizontal)/length;
-                    beat=self.bass_awakenings.iter().map(|p|p.level(self.now,along,beat_reach)).fold(0.0,f64::max)*exit;
+                    let travel_gate=if settings.travel==0{ease((along-beat_start)*length/22.0)}else if settings.travel==1{1.0-ease((along-beat_end)*length/32.0)}else{1.0};
+                    beat=self.bass_awakenings.iter().map(|p|p.level(self.now,along-beat_start,beat_reach)).fold(0.0,f64::max)*travel_gate;
                     // Bounded headroom keeps overlapping crests from washing
                     // out to white; each crest opens only its local region.
-                    adaptive+=(1.0-adaptive)*beat*0.80;
+                    adaptive+=(1.0-adaptive)*beat*0.92;
                 }
-                adaptive*=settings.brightness();
+                adaptive*=settings.brightness()*exit;
+                beat*=exit;
             }
             values.push((strength*(legacy*(1.0-self.mix)+adaptive*self.mix)).min(0.88) as f32);
             bass_bloom.push((beat*strength*self.mix*settings.brightness()) as f32);
             let t=i as f32/(g.samples()-1) as f32*9.42-self.color_phase as f32;
             color.push([0.72+0.28*t.cos(),0.58+0.26*(t+2.2).cos(),0.78+0.22*(t-2.1).cos()]);
         }
-        Frame{values,color,bass_bloom,mix:if self.reduced{0.0}else{self.mix as f32},spread:self.spread as f32,
+        Frame{values,color,bass_bloom,exits,mix:if self.reduced{0.0}else{self.mix as f32},spread:self.spread as f32,
             bloom:if self.reduced{0.0}else{(self.bloom*self.mix*strength) as f32},length:(horizontal+vertical) as f32,softness:g.softness as f32}
     }
 }
-pub struct Frame{values:Vec<f32>,color:Vec<[f32;3]>,bass_bloom:Vec<f32>,mix:f32,spread:f32,bloom:f32,length:f32,softness:f32}
+pub struct Frame{values:Vec<f32>,color:Vec<[f32;3]>,bass_bloom:Vec<f32>,exits:Vec<f32>,mix:f32,spread:f32,bloom:f32,length:f32,softness:f32}
 impl Frame{
     pub fn pixel(&self,p:Pixel)->[u8;4]{
         if p.opacity<=0.0&&p.bleed<=0.0{return [0;4]}
         let beat=self.bass_bloom[p.index]+(self.bass_bloom[p.index+1]-self.bass_bloom[p.index])*p.fraction;
         let v=self.values[p.index]+(self.values[p.index+1]-self.values[p.index])*p.fraction;
+        let exit=self.exits[p.index]+(self.exits[p.index+1]-self.exits[p.index])*p.fraction;
         let flow=(v*2.0).clamp(0.0,1.0);
         let along=(p.index as f32+p.fraction)/(self.values.len()-1) as f32;
         let smooth=|x:f32|{let x=x.clamp(0.0,1.0);x*x*(3.0-2.0*x)};
@@ -384,12 +422,12 @@ impl Frame{
         let reveal=smooth(front)*smooth((1.0-along)*self.length/(100.0+40.0*self.softness));
         let profile=p.opacity*(1.0-self.mix)+(p.opacity.powi(3)*(0.30-0.15*flow)+p.opacity.sqrt()*(0.70+0.15*flow))*self.mix;
         let veil=v*p.bleed*(1.0-p.opacity)*(0.055+0.18*self.softness);
-        let base=(v*profile+veil+(p.bleed+(p.opacity+p.bleed*1.5)*awakening)*self.bloom*0.25)*reveal;
+        let base=(v*profile+veil+(p.bleed+(p.opacity+p.bleed*1.5)*awakening)*self.bloom*0.25*exit)*reveal;
         // The new inward feather is confined to the traveling crest, not
         // the whole edge. Composite with remaining alpha headroom.
-        let local=(p.opacity*0.55+p.bleed*1.5)*beat*0.26*reveal;
+        let local=(p.opacity*0.90+p.bleed*0.66)*beat*0.91*reveal;
         let a=((base+(1.0-base.clamp(0.0,1.0))*local)*255.0).round().clamp(0.0,255.0) as u8;
-        let tint=(self.mix*(0.35+0.55*(1.0-p.opacity))).clamp(0.0,1.0);
+        let tint=(self.mix*(0.35+0.55*(1.0-p.opacity))*(1.0-0.48*beat*p.opacity)).clamp(0.0,1.0);
         let c=|i:usize|{let c=self.color[p.index][i]+(self.color[p.index+1][i]-self.color[p.index][i])*p.fraction;
             (a as f32*(1.0-tint+tint*c)).round().clamp(0.0,a as f32) as u8};
         [c(2),c(1),c(0),a] // Windows DIB BGRA
@@ -431,7 +469,7 @@ mod tests{
         for _ in 0..420{motion.advance(Reading::default(),1.0/60.0,true,settings,false);}
         assert!(!motion.visible());
     }
-    #[test] fn bass_awakening_crest_accelerates_and_dissolves(){
+    #[test] fn bass_energy_crest_expands_and_dissolves(){
         let p=BassAwakening::new(0.0,1.0,Settings::default());
         let peak=|age:f64| (0..=100).max_by(|a,b|
             p.level(age,*a as f64/100.0,0.92).total_cmp(&p.level(age,*b as f64/100.0,0.92))).unwrap();
@@ -449,7 +487,7 @@ mod tests{
         assert_eq!(m.spread,1.0);assert!(m.bass_awakenings.is_empty());
         reading.adaptive_serial=1;step(&mut m,&mut reading,settings,false);
         let birth=m.bass_awakenings[0].birth;
-        for _ in 0..18{step(&mut m,&mut reading,settings,false);}
+        for _ in 0..12{step(&mut m,&mut reading,settings,false);}
         assert_eq!(m.bass_awakenings.len(),1);assert_eq!(m.spread,1.0);
         let g=Geometry::new(1920.0,1080.0,25.0,settings);
         let frame=m.frame(g,settings);
@@ -505,6 +543,56 @@ mod tests{
         let b=g.sample(g.radius+20.0,g.radius+20.0+0.001);
         assert!((a.bleed-b.bleed).abs()<0.001);
         assert!((a.index as f32+a.fraction-b.index as f32-b.fraction).abs()<0.02);
+    }
+
+    #[test]fn instant_awakening_completes_in_quarter_second(){
+        let mut m=Motion::default();let settings=Settings::default();
+        let reading=||Reading{timestamp:Some(Instant::now()),rms:0.1,bass:0.6,adaptive_bass:0.6,..Reading::default()};
+        m.advance(reading(),0.0,true,settings,false);assert_eq!(m.spread,0.0);
+        for _ in 0..14{m.advance(reading(),1.0/60.0,true,settings,false);}
+        assert!(m.spread<1.0);
+        for _ in 0..2{m.advance(reading(),1.0/60.0,true,settings,false);}
+        assert_eq!(m.spread,1.0);
+        for _ in 0..12{m.advance(reading(),1.0/60.0,true,settings,false);}
+        assert!(m.bloom<0.00001);
+    }
+    #[test]fn low_side_reach_preserves_the_curve_and_tapers_all_light(){
+        for reach in [0,1,5,10,21,22,100]{
+            let settings=Settings{side_reach:reach,..Settings::default()};
+            let g=Geometry::new(1920.0,1080.0,24.0,settings);
+            let envelope=SideExit::new(g,reach as f64/100.0);
+            assert_eq!(envelope.weight(g.half_arc()-0.01),1.0);
+            assert_eq!(envelope.weight(envelope.end),0.0);
+            let mut last=1.0;
+            for n in 0..101{
+                let s=envelope.start+(envelope.end-envelope.start)*n as f64/100.0;
+                let weight=envelope.weight(s);
+                assert!(weight<=last+1e-10);
+                assert!((last-weight).abs()<=0.016);
+                last=weight;
+            }
+            assert!(last<1e-8);
+            let mut m=Motion::default();
+            let r=||Reading{timestamp:Some(Instant::now()),rms:0.1,bass:0.8,mid:0.5,treble:0.4,adaptive_bass:0.8,..Reading::default()};
+            for _ in 0..9{m.advance(r(),1.0/60.0,true,settings,false);}
+            let frame=m.frame(g,settings);
+            // Even during startup bloom, no light survives beyond the tail.
+            for (i,&w) in frame.exits.iter().enumerate(){
+                if g.coord(i)>envelope.end+1.0{assert_eq!(w,0.0);assert!(frame.values[i]<1e-7);assert!(frame.bass_bloom[i]<1e-7);}
+            }
+            // A side pixel beyond the envelope is transparent, including the bloom.
+            if envelope.end+4.0<g.vertical(){
+                let y=g.height-(g.radius+envelope.end+4.0-g.half_arc());
+                assert_eq!(frame.pixel(g.sample(g.center(),y))[3],0);
+            }
+        }
+    }
+    #[test]fn bass_flash_is_brighter_at_launch_then_dilutes(){
+        let p=BassAwakening::new(0.0,1.0,Settings::default());
+        let peak=|age:f64|(0..=300).map(|i|p.level(age,i as f64/300.0,0.9)).fold(0.0,f64::max);
+        assert!(peak(0.055)>peak(p.travel*0.85)*1.5);
+        assert!(p.level(0.055,0.0,0.9)>p.level(0.055,0.8,0.9));
+        assert_eq!(peak(p.lifetime()+0.001),0.0);
     }
 
 }
