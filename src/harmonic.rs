@@ -342,6 +342,12 @@ pub struct Geometry {pub width:f64,pub height:f64,pub radius:f64,pub inset:f64,p
 pub struct Pixel {index:usize,fraction:f32,opacity:f32,bleed:f32,
     loop_along:f32,loop_opacity:f32,loop_bleed:f32,inward:f32,loop_inward:f32}
 impl Pixel{
+    // Retain the luminous contour; only its surrounding optical halo is
+    // replaced by a two-dimensional spatial convolution.
+    pub fn sharp_weight(self)->f32{
+        let t=(self.opacity.max(self.loop_opacity)*2.5).clamp(0.0,1.0);
+        t*t*(3.0-2.0*t)
+    }
     pub fn steady_index(self)->Option<usize>{
         (self.opacity>0.0||self.bleed>0.0).then_some(self.index)
     }
@@ -571,6 +577,28 @@ fn side_dissolve(s:f64,limit:f64,fade:f64,end:f64,opacity:f64)->f64{
         opacity*ease((end-s)/(end-limit+0.48*fade).max(1.0))
     }else{0.0};
     core+(1.0-core)*outer
+}
+
+// Steady-state only: one monotonic shoulder from the same start to the
+// same end, matched to the old opacity at the configured reach. Unlike
+// stacking two smoothsteps, the slope no longer flattens at that join.
+fn continuous_side_dissolve(s:f64,limit:f64,fade:f64,end:f64,opacity:f64)->f64{
+    let fade=fade.max(1.0);
+    if end<=limit+0.00001{return ease((limit-s)/fade)}
+    let start=limit-fade;let tail=end-limit;
+    if s<=start{return 1.0}
+    if s>=end{return 0.0}
+    let level=(opacity*ease(tail/(tail+0.48*fade))).clamp(0.000001,0.999999);
+    // Harmonic mean of the adjacent secants gives a nonzero monotonic
+    // tangent at the old join, with the same value, beginning and end.
+    let a=(1.0-level)/fade;let b=level/tail;
+    let m=-(2.0*a*b/(a+b));
+    let hermite=|t:f64,y0:f64,y1:f64,d0:f64,d1:f64|{
+        let t2=t*t;let t3=t2*t;
+        (2.0*t3-3.0*t2+1.0)*y0+(-2.0*t3+3.0*t2)*y1+(t3-2.0*t2+t)*d0+(t3-t2)*d1
+    };
+    if s<limit{hermite((s-start)/fade,1.0,level,0.0,m*fade)}
+    else{hermite((s-limit)/tail,level,0.0,m*tail,0.0)}
 }
 
 // A real bass onset launches the original crest. After the original travel
@@ -840,7 +868,7 @@ impl Motion{
                 let old_exit=ease((side_limit-s)/settle_fade);
                 // Do not alter the full-perimeter startup: blend in this
                 // longer tail only as its temporary shoulder settles.
-                let feathered=side_dissolve(s,side_limit,settle_fade,steady_end,0.18);
+                let feathered=continuous_side_dissolve(s,side_limit,settle_fade,steady_end,0.18);
                 let exit=old_exit+(feathered-old_exit)*(1.0-envelope.side_boost);
                 let beat_exit=ease((preferred_limit-s)/preference_fade);
                 // Current source uses a broad current-audio swell, not a trailing history.
@@ -1396,6 +1424,22 @@ mod tests{
             }
         }
     }
+    #[test]fn continuous_steady_shoulder_preserves_reach_without_a_plateau(){
+        for (limit,fade,end) in [(22.0,12.0,98.0),(230.0,55.0,306.0),(750.0,97.0,826.0)]{
+            let v=|s|continuous_side_dissolve(s,limit,fade,end,0.18);
+            assert_eq!(v(limit-fade),1.0);assert_eq!(v(end),0.0);
+            assert!((v(limit)-side_dissolve(limit,limit,fade,end,0.18)).abs()<1e-9);
+            let eps=0.001;
+            let a=(v(limit-eps)-v(limit))/eps;let b=(v(limit)-v(limit+eps))/eps;
+            assert!(a>0.0001&&b>0.0001&&(a-b).abs()<0.0001);
+            let mut last=1.0;
+            for i in 0..1000{
+                let y=v(limit-fade+(end-limit+fade)*i as f64/999.0);
+                assert!(y<=last+1e-9);last=y;
+            }
+        }
+    }
+
     #[test]fn single_bass_crest_continues_softly_past_the_preference(){
         let settings=Settings{side_reach:15,intensity:44,profile:2,edge_dissolve:100,..Settings::default()};
         let g=Geometry::new(1920.0,1080.0,25.0,settings);
