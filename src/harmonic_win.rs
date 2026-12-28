@@ -16,26 +16,43 @@ fn gaussian_weights(sigma:f64)->Vec<f32>{
 }
 fn gaussian_passes(input:&[LinearPixel],temp:&mut [LinearPixel],out:&mut [LinearPixel],w:usize,h:usize,k:&[f32]){
     let r=k.len()/2;
-    // Only valid, padded output cells are used by the reconstruction.
-    for y in 0..h{for x in r..w-r{
-        let mut v=[0.;4];
-        for (j,&a) in k.iter().enumerate(){
-            let p=input[y*w+x-r+j];
-            for c in 0..4{v[c]+=p[c]*a;}
+    // Clear previous frames; transparent rows do not need convolution.
+    temp.fill([0.;4]);out.fill([0.;4]);
+    let mut spans=vec![(0usize,0usize);h];
+    for (y,row) in input.chunks_exact(w).enumerate(){
+        let Some(first)=row.iter().position(|p|p[3]>0.) else{continue};
+        let last=row.iter().rposition(|p|p[3]>0.).unwrap();
+        let lo=first.saturating_sub(r).max(r);
+        let hi=(last+r+1).min(w-r);
+        if lo>=hi{continue}
+        spans[y]=(lo,hi);
+        for x in lo..hi{
+            let mut v=[0.;4];
+            for (j,&a) in k.iter().enumerate(){
+                let p=row[x-r+j];
+                for c in 0..4{v[c]+=p[c]*a;}
+            }
+            temp[y*w+x]=v;
         }
-        temp[y*w+x]=v;
-    }}
-    for y in r..h-r{for x in r..w-r{
-        let mut v=[0.;4];
-        for (j,&a) in k.iter().enumerate(){
-            let p=temp[(y-r+j)*w+x];
-            for c in 0..4{v[c]+=p[c]*a;}
+    }
+    for y in r..h-r{
+        let (mut lo,mut hi)=(w-r,r);
+        for &(a,b) in &spans[y-r..=y+r]{
+            if a<b{lo=lo.min(a);hi=hi.max(b);}
         }
-        out[y*w+x]=v;
-    }}
+        for x in lo..hi{
+            let mut v=[0.;4];
+            for (j,&a) in k.iter().enumerate(){
+                let p=temp[(y-r+j)*w+x];
+                for c in 0..4{v[c]+=p[c]*a;}
+            }
+            out[y*w+x]=v;
+        }
+    }
 }
 fn mix_halo(core:[u8;4],blur:LinearPixel,sharp:f32)->[u8;4]{
     if sharp>=1.0{return core}
+    if sharp==0.0&&blur[3]<0.5{return [0;4]}
     let mut out=[0;4];
     for c in 0..4{
         out[c]=(core[c] as f32*sharp+blur[c]*(1.0-sharp)).round().clamp(0.0,255.0) as u8;
@@ -69,6 +86,7 @@ impl HaloGrid{
         let fx=x.rem_euclid(HALO_STEP) as f32/HALO_STEP as f32;
         let fy=y.rem_euclid(HALO_STEP) as f32/HALO_STEP as f32;
         let i=gy*self.w+gx;
+        if self.out[i][3]==0.0&&self.out[i+1][3]==0.0&&self.out[i+self.w][3]==0.0&&self.out[i+self.w+1][3]==0.0{return [0.;4]}
         std::array::from_fn(|c|{
             let a=self.out[i][c]*(1.0-fx)+self.out[i+1][c]*fx;
             let b=self.out[i+self.w][c]*(1.0-fx)+self.out[i+self.w+1][c]*fx;
@@ -83,7 +101,8 @@ fn padded_tile_rects(g:Geometry,w:i32,h:i32,scale:f64,pad:i32)->[(i32,i32,i32,i3
     [(wide,if g.top{0}else{h-depth},center,depth),(0,0,wide,h),
         (w-wide,0,wide,h),(wide,if g.top{h-depth}else{0},center,depth)]
 }
-struct Tile{surface:Surface,lookup:Vec<Pixel>,first_steady:usize,rendered:bool,halo:HaloGrid}
+struct CoreSample{offset:usize,pixel:Pixel,weight:f32}
+struct Tile{surface:Surface,core:Vec<CoreSample>,first_steady:usize,rendered:bool,halo:HaloGrid}
 struct Display{monitor:MonitorRect,geometry:Geometry,scale:f64,tiles:Vec<Tile>,unified:Option<Surface>,kernel:Vec<f32>}
 unsafe fn present(s:&mut Surface,m:&MonitorRect,corner:HWND)->bool{
     let dst=POINT{x:m.left+s.x,y:m.top+s.y};let src=POINT{x:0,y:0};
@@ -133,13 +152,20 @@ impl Display{
         for (x,y,w,h) in rects{
             if w<=0||h<=0||w as i64*h as i64>=1_500_000{continue}
             if let Some(surface)=Surface::new(m,x,y,w,h){
-                let mut lookup=Vec::with_capacity(w as usize*h as usize);
+                // Full-resolution samples only affect the luminous core.
+                // A zero sharp weight means the exact old result was halo-only.
+                let mut core=Vec::new();
+                let mut first_steady=usize::MAX;
                 for row in 0..h{for col in 0..w{
-                    lookup.push(g.sample((x as f64+col as f64+0.5)/scale,(y as f64+row as f64+0.5)/scale));
+                    let pixel=g.sample((x as f64+col as f64+0.5)/scale,(y as f64+row as f64+0.5)/scale);
+                    if let Some(i)=pixel.steady_index(){first_steady=first_steady.min(i);}
+                    let weight=pixel.sharp_weight();
+                    if weight>0.0{core.push(CoreSample{offset:(row*w+col) as usize,pixel,weight});}
                 }}
+                core.shrink_to_fit();
                 let halo=HaloGrid::new(g,scale,(x,y,w,h),kr,m.width,m.height);
-                let first_steady=lookup.iter().chain(halo.lookup.iter()).filter_map(|p|p.steady_index()).min().unwrap_or(usize::MAX);
-                tiles.push(Tile{surface,lookup,first_steady,rendered:false,halo});
+                first_steady=first_steady.min(halo.lookup.iter().filter_map(|p|p.steady_index()).min().unwrap_or(usize::MAX));
+                tiles.push(Tile{surface,core,first_steady,rendered:false,halo});
             }
         }
         Self{monitor:m.clone(),geometry:g,scale,tiles,unified:None,kernel}
@@ -152,14 +178,18 @@ impl Display{
             if !frame.tile_visible(tile.first_steady){continue}
             let pixels=std::slice::from_raw_parts_mut(s.bits,s.w as usize*s.h as usize*4);
             tile.halo.raster(&frame,&self.kernel);
-            for (i,(p,lookup)) in pixels.chunks_exact_mut(4).zip(&tile.lookup).enumerate(){
-                let rgba=frame.pixel(*lookup);
-                let sharp=lookup.sharp_weight();
-                let result=if sharp>=1.0{rgba}else{
-                    let x=s.x+(i%s.w as usize) as i32;let y=s.y+(i/s.w as usize) as i32;
-                    mix_halo(rgba,tile.halo.at(x,y),sharp)
-                };
-                tile.rendered|=result[3]>0;p.copy_from_slice(&result);
+            let mut core=tile.core.iter().peekable();
+            for (row,line) in pixels.chunks_exact_mut(s.w as usize*4).enumerate(){
+                for (col,p) in line.chunks_exact_mut(4).enumerate(){
+                    let i=row*s.w as usize+col;
+                    let (rgba,sharp)=if core.peek().is_some_and(|c|c.offset==i){
+                        let c=core.next().unwrap();(frame.pixel(c.pixel),c.weight)
+                    }else{([0;4],0.0)};
+                    let result=if sharp>=1.0{rgba}else{
+                        mix_halo(rgba,tile.halo.at(s.x+col as i32,s.y+row as i32),sharp)
+                    };
+                    tile.rendered|=result[3]>0;p.copy_from_slice(&result);
+                }
             }
         }
     }
@@ -273,12 +303,13 @@ impl Renderer{
         if let Some(s)=d.unified.as_ref(){if s.shown{raise_overlay(s.hwnd);}}
         for t in &d.tiles{if t.surface.shown{raise_overlay(t.surface.hwnd);}}
     }}
-    pub(super) unsafe fn tick(&mut self,reading:Reading,intelligence:bool,settings:Settings,reduced:bool){
+    pub(super) unsafe fn tick(&mut self,reading:Reading,intelligence:bool,settings:Settings,reduced:bool,interactive:bool){
         if self.frozen{return} // Preserve the exact cached frame until resumed.
         let now=Instant::now();
         let dt=self.last.map(|t|now.duration_since(t).as_secs_f64()).unwrap_or(1.0/60.0);
         // Match the source Mac 60 Hz motion cadence even on a high-refresh PC.
-        if dt<1.0/65.0{return}
+        // Yield UI time during window movement and geometry-slider drags.
+        if dt<1.0/(if interactive{32.0}else{65.0}){return}
         self.last=Some(now);self.motion.advance(reading,dt,intelligence,settings,reduced);
         if !self.motion.visible(){self.displays.clear();self.last=None;return}
         OVERLAYS.with(|o|{
@@ -309,6 +340,41 @@ impl Renderer{
 #[cfg(test)]
 mod diagnostics_tests{
     use super::*;
+    #[test]fn sparse_gaussian_matches_dense_reference(){
+        fn dense(input:&[LinearPixel],temp:&mut [LinearPixel],out:&mut [LinearPixel],w:usize,h:usize,k:&[f32]){
+    let r=k.len()/2;
+    // Only valid, padded output cells are used by the reconstruction.
+    for y in 0..h{for x in r..w-r{
+        let mut v=[0.;4];
+        for (j,&a) in k.iter().enumerate(){
+            let p=input[y*w+x-r+j];
+            for c in 0..4{v[c]+=p[c]*a;}
+        }
+        temp[y*w+x]=v;
+    }}
+    for y in r..h-r{for x in r..w-r{
+        let mut v=[0.;4];
+        for (j,&a) in k.iter().enumerate(){
+            let p=temp[(y-r+j)*w+x];
+            for c in 0..4{v[c]+=p[c]*a;}
+        }
+        out[y*w+x]=v;
+    }}
+}
+        let (w,h)=(73,51);let mut input=vec![[0.;4];w*h];
+        for y in 11..33{for x in 9..25{
+            if (x+y)%5==0{let a=((x*y)%231+1) as f32;input[y*w+x]=[a*0.2,a*0.6,a*0.9,a];}
+        }}
+        let k=gaussian_weights(2.1);
+        let mut a=vec![[0.;4];w*h];let mut b=a.clone();
+        let mut temp=vec![[99.;4];w*h];let mut out=temp.clone();
+        dense(&input,&mut a,&mut b,w,h,&k);
+        gaussian_passes(&input,&mut temp,&mut out,w,h,&k);
+        assert_eq!(out,b);
+        input.fill([0.;4]);
+        gaussian_passes(&input,&mut temp,&mut out,w,h,&k);
+        assert!(out.iter().all(|p|*p==[0.;4]));
+    }
     #[test]fn continuous_blur_kernel_preserves_energy_and_core(){
         let k=gaussian_weights(2.0);
         assert!((k.iter().sum::<f32>()-1.0).abs()<1e-6);
