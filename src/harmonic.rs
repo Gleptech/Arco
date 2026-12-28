@@ -369,23 +369,37 @@ impl Geometry{
     fn project(self,x:f64,y:f64)->Option<(f64,f64,f64)>{
         let radius=self.radius;
         let support=self.inset+self.bloom+self.feather();
-        // One continuous contour field, including the inside of each corner.
-        // Both axes use the same nearest-edge distance; blend the deep corner
-        // coordinates instead of abruptly choosing a side over the anchor.
-        let (inward,s)=if x<radius&&y<radius{
-            let rx=radius-x;let ry=radius-y;
-            (self.curve()-rx.hypot(ry),(PI/4.0-ry.atan2(rx))*self.curve())
-        }else if x>=radius&&y>=radius{
-            if x.min(y)>=support{return None}
-            let dx=x-radius;let dy=y-radius;
-            let blend=ease(dy/(dx+dy).max(0.000001));
-            (x.min(y)-self.center(),(-self.half_arc()-dx)*(1.0-blend)+(self.half_arc()+dy)*blend)
-        }else if y>=radius{
-            (x-self.center(),self.half_arc()+y-radius)
+        let dx=x-radius;let dy=y-radius;
+        let curve=self.curve();let half=self.bloom/2.0;
+        if dx>=0.0&&dy>=0.0&&x.min(y)>=support{return None}
+        let (inward,s)=if dx<0.0&&dy<0.0{
+            let radial=dx.hypot(dy);let angle=(-dy).atan2(-dx);
+            // Match the straight-edge tangent derivative at every feather
+            // depth, while preserving the exact arc coordinate on its core.
+            (curve-radial,(PI/4.0-angle)*curve+(curve-radial)*(4.0*angle).sin()/4.0)
+        }else if dy>=0.0&&dx<0.0{
+            (x-self.center(),self.half_arc()+dy)
+        }else if dy<0.0{
+            (y-self.center(),-self.half_arc()-dx)
         }else{
-            (y-self.center(),-self.half_arc()-(x-radius))
+            // The deep interior is handled by the common field below.
+            (x.min(y)-self.center(),0.0)
         };
-        let half=self.bloom/2.0;
+        // The angular projection is singular at the rounding center. Ease
+        // into a symmetric, bounded-gradient coordinate in the inner feather.
+        // Both straight runs recover their exact projection outside this join.
+        let blend=if dx>=0.0&&dy>=0.0{1.0}else{ease((inward-half)/(curve-half).max(0.01))};
+        let (inward,s)=if blend>0.0{
+            let join=(curve*0.8).max(1.0).min(self.feather());
+            let w=ease(0.5+(dy-dx)/(2.0*join));
+            let deep_s=(-self.half_arc()-dx)*(1.0-w)+(self.half_arc()+dy)*w;
+            // Round the diagonal distance ridge without extending the support
+            // or brightening a pixel. The compact cubic is C1 at both ends.
+            let d=(dx-dy).abs();
+            let smooth_d=if d<join{let t=d/join;d*t*(2.0-t)}else{d};
+            let deep_inward=((x+y-smooth_d)*0.5-self.center()).max(inward);
+            (inward+(deep_inward-inward)*blend,s+(deep_s-s)*blend)
+        }else{(inward,s)};
         let u=inward.abs()/half;let profile=(1.0-u*u).max(0.0).powf(1.65);
         // Smooth, Gaussian-like inward falloff with zero slope and alpha at
         // its support boundary. No visible straight edge at a tile boundary.
@@ -412,20 +426,7 @@ impl Geometry{
         // each adjacent corner, along each side, around the opposite
         // corner and into the opposite center. No overlapping alpha layers.
         let opposite=y>self.height*0.5;let near_y=if opposite{self.height-y}else{y};
-        if let Some((mut s,profile,bleed))=self.project(x,near_y){
-            // In the deep corner, ease back to the true straight-edge
-            // projection well before the side midpoint. This keeps even the
-            // outer feather continuous when mirrored across the midpoint.
-            if x>=self.radius&&near_y>=self.radius{
-                let join=self.feather().max(1.0);
-                if near_y>=x{
-                    let w=ease((near_y-x)/join);
-                    s=s*(1.0-w)+(self.half_arc()+near_y-self.radius)*w;
-                }else{
-                    let w=ease((x-near_y)/join);
-                    s=s*(1.0-w)+(-self.half_arc()-(x-self.radius))*w;
-                }
-            }
+        if let Some((s,profile,bleed))=self.project(x,near_y){
             let d=self.horizontal()+s;
             let distance=if opposite{self.loop_length()-d}else{d};
             pixel.loop_along=(distance.clamp(0.0,self.loop_length())/(self.horizontal()+self.vertical())) as f32;
@@ -1059,6 +1060,50 @@ mod tests{
         let b=g.sample(g.radius+20.0,g.radius+20.0+0.001);
         assert!((a.bleed-b.bleed).abs()<0.001);
         assert!((a.index as f32+a.fraction-b.index as f32-b.fraction).abs()<0.02);
+    }
+
+    #[test]fn inner_corner_feather_has_no_projection_pinch(){
+        for (radius,inset,bloom,dissolve) in [(12.0,0,3,0),(25.0,2,7,75),(32.0,4,10,100)]{
+            let g=Geometry::new(1920.0,1080.0,radius,Settings{top:true,inset,bloom,edge_dissolve:dissolve,..Settings::default()});
+            let r=g.radius;let eps=0.001;
+            let (center,_,alpha)=g.project(r,r).unwrap();
+            assert!(center.abs()<1e-9);
+            // All directions must converge to the same corner coordinate.
+            for dx in [-eps,0.0,eps]{for dy in [-eps,0.0,eps]{
+                let (s,_,bleed)=g.project(r+dx,r+dy).unwrap();
+                assert!((s-center).abs()<0.02);
+                assert!((bleed-alpha).abs()<0.001);
+            }}
+            // At the arc/straight tangent, compare first derivatives on
+            // both sides at multiple depths, including the inner feather.
+            for depth in [0.0,g.bloom/2.0,g.curve()*0.5,g.curve()*0.9]{
+                let x=g.center()+depth;
+                let (a,_,aa)=g.project(x,r-eps).unwrap();
+                let (b,_,bb)=g.project(x,r).unwrap();
+                let (c,_,cc)=g.project(x,r+eps).unwrap();
+                assert!(((c-b)-(b-a)).abs()/eps<0.01);
+                assert!(((cc-bb)-(bb-aa)).abs()/eps<0.001);
+            }
+            let (a,_,aa)=g.project(r+2.0,r+2.0-eps).unwrap();
+            let (b,_,bb)=g.project(r+2.0,r+2.0).unwrap();
+            let (c,_,cc)=g.project(r+2.0,r+2.0+eps).unwrap();
+            assert!(((c-b)-(b-a)).abs()/eps<0.01);
+            assert!(((cc-bb)-(bb-aa)).abs()/eps<0.001);
+            for (x,y) in [(r-eps,r-eps),(r+2.0,r+3.0),(r-3.0,r+2.0),(g.center(),r+100.0)]{
+                let (s,p,a)=g.project(x,y).unwrap();
+                let (mirror,mp,ma)=g.project(y,x).unwrap();
+                assert!((s+mirror).abs()<1e-8&&(p-mp).abs()<1e-8&&(a-ma).abs()<1e-8);
+                let pixel=g.sample(x,y);
+                let steady=(pixel.index as f64+pixel.fraction as f64)/(g.samples()-1) as f64;
+                assert!((steady-pixel.loop_along as f64).abs()<1e-6);
+                assert_eq!(pixel.bleed,pixel.loop_bleed);
+            }
+            // The straight edge and the physical arc centerline stay exact.
+            assert!((g.project(g.center(),r+100.0).unwrap().0-(g.half_arc()+100.0)).abs()<1e-9);
+            let angle=PI/8.0;
+            let (s,p,_)=g.project(r-g.curve()*angle.cos(),r-g.curve()*angle.sin()).unwrap();
+            assert!((s-(PI/4.0-angle)*g.curve()).abs()<1e-9&&p>0.999999);
+        }
     }
 
     #[test]fn perimeter_connects_both_fronts_at_opposite_center(){
