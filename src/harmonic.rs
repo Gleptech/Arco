@@ -440,10 +440,14 @@ impl Geometry{
 // In steady state an entirely transparent opposite band can be hidden.
 pub fn tile_rects(g:Geometry,w:i32,h:i32,scale:f64)->[(i32,i32,i32,i32);4]{
     let depth=(((g.inset+g.bloom+g.feather()).max(g.radius)*scale).ceil() as i32).clamp(0,h/2);
-    let wide=(((g.inset+g.bloom+g.feather())*scale).ceil() as i32).clamp(0,w/2);
-    let side_h=(h-2*depth).max(0);
-    [(0,if g.top{0}else{h-depth},w,depth),(0,depth,wide,side_h),
-        (w-wide,depth,wide,side_h),(0,if g.top{h-depth}else{0},w,depth)]
+    let wide=(((g.inset+g.bloom+g.feather()).max(g.radius)*scale).ceil() as i32).clamp(0,w/2);
+    let center_w=(w-2*wide).max(0);
+    // Keep each side and both of its rounded corners in one layered window.
+    // Independent Windows surface updates can otherwise expose a horizontal
+    // join through the bright corner shoulder. Join on the flat anchor
+    // instead, past the entire rounded feather; no overlapping alpha.
+    [(wide,if g.top{0}else{h-depth},center_w,depth),(0,0,wide,h),
+        (w-wide,0,wide,h),(wide,if g.top{h-depth}else{0},center_w,depth)]
 }
 
 // The startup wave and each bass wave share this exact crest and soft echo.
@@ -1033,9 +1037,16 @@ mod tests{
                     }
                 }
                 let (x,y,w,h)=tiles[0];
-                assert_eq!((x,w),(0,1920));
+                assert_eq!((x,w),(tiles[1].2,1920-2*tiles[1].2));
                 assert!(h as f64/scale>=g.radius);
                 assert_eq!(if top{y}else{y+h},if top{0}else{1080});
+                // No horizontal window boundary crosses either corner or
+                // side feather, whether the active anchor is top or bottom.
+                for &(sx,sy,sw,sh) in &tiles[1..3]{
+                    assert_eq!((sy,sh),(0,1080));
+                    assert!(sw as f64/scale>=g.radius.max(g.inset+g.bloom+g.feather()));
+                    assert!(sx==0||sx+sw==1920);
+                }
                 // Each point with nonzero feather support has a single tile, now including both anchor bands.
                 for py in (0..1080).step_by(5){
                     for px in (0..100).step_by(3){
