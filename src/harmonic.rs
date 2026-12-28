@@ -57,7 +57,7 @@ impl Channel {
 #[derive(Clone,Copy,Debug,Default)]
 pub struct Reading {pub bass:f64,pub mid:f64,pub treble:f64,pub rms:f64,pub serial:u64,pub impact:f64,
     pub adaptive_bass:f64,pub adaptive_serial:u64,pub adaptive_impact:f64,
-    pub bass_hit_serial:u64,pub bass_hit_impact:f64,pub bass_hit_confidence:f64,
+    pub bass_hit_serial:u64,pub bass_hit_impact:f64,pub bass_hit_confidence:f64,pub bass_hit_drop:bool,
     pub accent_serial:[u64;2],pub accent_impact:[f64;2],
     pub surge_serial:u64,pub surge_impact:f64,pub surge_confidence:f64,pub timestamp:Option<Instant>}
 impl Reading {pub fn active(self)->bool{self.timestamp.is_some_and(|t|t.elapsed().as_secs_f64()<0.30)&&self.rms>0.0008}}
@@ -102,6 +102,37 @@ impl BassDetector{
         None
     }
 }
+// A drop is a special onset following an actual bass-light musical break,
+ // not silence or a regular rhythmic trough. This is a signal heuristic,
+ // not a claim to identify song structure or instruments.
+const DROP_COOLDOWN:f64=12.0;
+struct DropDetector{quiet:f64,active:f64,last:f64}
+impl Default for DropDetector{
+    fn default()->Self{Self{quiet:0.0,active:0.0,last:-100.0}}
+}
+impl DropDetector{
+    fn observe(&mut self,energy:Energy,hit:Option<(f64,f64)>,baseline:f64,peak:f64,typical:f64,dt:f64,now:f64)->bool{
+        let rms=energy.rms;let raw=energy.bass.max(0.0);
+        let music=rms>=0.003&&rms.is_finite();
+        self.active=(self.active+dt*if music{1.0}else{-3.0}).clamp(0.0,20.0);
+        let ratio=raw/rms.max(raw).max(0.0008);
+        let power=raw*raw;
+        let share=power/(power+energy.mid.powi(2)+energy.treble.powi(2)).max(0.000000001);
+        let context=typical.max(peak*0.80).max(0.006);
+        let strong_ratio=if self.quiet>=2.0{0.85}else{1.25};
+        let drop=music&&self.active>=3.0&&self.quiet>=1.15&&now-self.last>=DROP_COOLDOWN
+            &&hit.is_some_and(|(confidence,impact)|confidence>=0.78&&impact>=0.70)
+            &&ratio>=0.55&&share>=0.50&&raw>=0.009
+            &&raw>=context*strong_ratio&&raw>=baseline.max(0.003)*2.0;
+        if drop{self.last=now;self.quiet=0.0;}
+        else if music&&ratio<=0.30&&raw<=(peak*0.35).max(0.008){
+            self.quiet=(self.quiet+dt).min(8.0);
+        }else if music{self.quiet=(self.quiet-dt*8.0).max(0.0);}
+        else{self.quiet=0.0;}
+        drop
+    }
+}
+
 // Exceptional bass is measured against recent actual peaks, not the
 // auto-normalized impact (which can saturate on ordinary kicks). A short
 // probe captures the peak after a real onset before comparing it with the
@@ -171,8 +202,8 @@ impl AccentDetector{
         impact
     }
 }
-pub struct Meter {pub reading:Reading,baseline:f64,previous:f64,last_onset:f64,reference:f64,last_adaptive:f64,bass_detector:BassDetector,accent_detectors:[AccentDetector;2],surge_detector:SurgeDetector}
-impl Default for Meter {fn default()->Self {Self{reading:Reading::default(),baseline:0.0,previous:0.0,last_onset:-10.0,reference:0.003,last_adaptive:-10.0,bass_detector:BassDetector::default(),accent_detectors:Default::default(),surge_detector:SurgeDetector::default()}}}
+pub struct Meter {pub reading:Reading,baseline:f64,previous:f64,last_onset:f64,reference:f64,last_adaptive:f64,bass_detector:BassDetector,accent_detectors:[AccentDetector;2],surge_detector:SurgeDetector,drop_detector:DropDetector}
+impl Default for Meter {fn default()->Self {Self{reading:Reading::default(),baseline:0.0,previous:0.0,last_onset:-10.0,reference:0.003,last_adaptive:-10.0,bass_detector:BassDetector::default(),accent_detectors:Default::default(),surge_detector:SurgeDetector::default(),drop_detector:DropDetector::default()}}}
 fn normalized(rms:f64,floor:f64,ceiling:f64)->f64 {
     if !rms.is_finite()||rms<=0.0{return 0.0} unit((20.0*rms.max(0.0000001).log10()-floor)/(ceiling-floor))
 }
@@ -200,11 +231,13 @@ impl Meter {
             self.reading.adaptive_serial=self.reading.adaptive_serial.wrapping_add(1);self.last_adaptive=now;
         }
         let bass_candidate=self.bass_detector.detect(energy,self.baseline,self.previous,adaptive,dt,now);
+        let drop=self.drop_detector.observe(energy,bass_candidate,self.baseline,
+            self.surge_detector.recent_peak,self.surge_detector.typical_hit,dt,now);
         if let Some((confidence,impact))=bass_candidate{
             self.reading.bass_hit_serial=self.reading.bass_hit_serial.wrapping_add(1);
-            self.reading.bass_hit_confidence=confidence;self.reading.bass_hit_impact=impact;
+            self.reading.bass_hit_confidence=confidence;self.reading.bass_hit_impact=impact;self.reading.bass_hit_drop=drop;
         }
-        if let Some((confidence,impact))=self.surge_detector.observe(energy,bass_candidate,self.baseline,self.previous,dt,now){
+        if let Some((confidence,impact))=self.surge_detector.observe(energy,if drop{None}else{bass_candidate},self.baseline,self.previous,dt,now){
             self.reading.surge_serial=self.reading.surge_serial.wrapping_add(1);
             self.reading.surge_confidence=confidence;self.reading.surge_impact=impact;
         }
@@ -605,14 +638,45 @@ impl SurgeField{
     }
 }
 
-pub struct Motion {surge:Option<Surge>,surge_seen:u64,last_surge:f64,next_surge_style:u8,pulses:Vec<Pulse>,bass_awakenings:Vec<BassAwakening>,accents:Vec<BandAccent>,accent_seen:[u64;2],energy_reach:EnergyReach,intelligence:Intelligence,seen:u64,adaptive_seen:u64,bass_hit_seen:u64,last_bass_wave:f64,bass:f64,mid:f64,treble:f64,
+// The beat-drop exception travels AWAY from both selected-edge corners,
+ // along the anchor edge toward its center and up the adjacent sides.
+ // Geometry is mirrored for Top/Bottom, so the origin always follows
+ // the chosen edge. It replaces (rather than duplicates) that hit's crest.
+#[derive(Clone,Copy,Debug)]
+struct CornerDrop{birth:f64,power:f64}
+#[derive(Clone,Copy,Debug)]
+struct CornerDropField{front:f32,opacity:f64,horizontal:f64,limit:f64,fade:f64,end:f64}
+impl CornerDrop{
+    fn lifetime(self)->f64{1.60}
+    fn field(self,now:f64,horizontal:f64,limit:f64,fade:f64,end:f64)->Option<CornerDropField>{
+        let age=now-self.birth;
+        if age<0.0||age>=self.lifetime(){return None}
+        let phase=unit(age/1.18);
+        let front=0.24*phase+0.76*phase*phase;
+        Some(CornerDropField{front:front as f32,
+            opacity:self.power*ease(age/0.055)*ease((self.lifetime()-age)/0.42),
+            horizontal,limit,fade,end})
+    }
+}
+impl CornerDropField{
+    fn value(self,s:f64)->f64{
+        let along=if s<0.0{-s/self.horizontal}else{s/self.end.max(1.0)};
+        let contour=if s<=0.0{1.0}else{
+            // Bright at the corner, progressively dimmer above the preference.
+            side_dissolve(s,self.limit,self.fade,self.end,0.34)
+        };
+        unit(awakening_shape(along as f32,self.front) as f64*self.opacity)*contour
+    }
+}
+
+pub struct Motion {corner_drop:Option<CornerDrop>,last_corner_drop:f64,surge:Option<Surge>,surge_seen:u64,last_surge:f64,next_surge_style:u8,pulses:Vec<Pulse>,bass_awakenings:Vec<BassAwakening>,accents:Vec<BandAccent>,accent_seen:[u64;2],energy_reach:EnergyReach,intelligence:Intelligence,seen:u64,adaptive_seen:u64,bass_hit_seen:u64,last_bass_wave:f64,bass:f64,mid:f64,treble:f64,
     activation:f64,awakening_start:Option<f64>,awakening_kind:AwakeningKind,next_awakening:AwakeningKind,now:f64,mix:f64,side_reach:f64,color_phase:f64,spread:f64,bloom:f64,reduced:bool,
     initialized:bool}
-impl Default for Motion{fn default()->Self{Self{surge:None,surge_seen:0,last_surge:-100.0,next_surge_style:0,pulses:vec![],bass_awakenings:vec![],accents:vec![],accent_seen:[0;2],energy_reach:EnergyReach::default(),intelligence:Intelligence::default(),seen:0,adaptive_seen:0,bass_hit_seen:0,last_bass_wave:-10.0,bass:0.0,mid:0.0,treble:0.0,
+impl Default for Motion{fn default()->Self{Self{corner_drop:None,last_corner_drop:-100.0,surge:None,surge_seen:0,last_surge:-100.0,next_surge_style:0,pulses:vec![],bass_awakenings:vec![],accents:vec![],accent_seen:[0;2],energy_reach:EnergyReach::default(),intelligence:Intelligence::default(),seen:0,adaptive_seen:0,bass_hit_seen:0,last_bass_wave:-10.0,bass:0.0,mid:0.0,treble:0.0,
     activation:0.0,awakening_start:None,awakening_kind:AwakeningKind::Perimeter,next_awakening:AwakeningKind::Perimeter,now:0.0,mix:0.0,side_reach:0.75,color_phase:0.0,spread:1.0,bloom:0.0,reduced:false,initialized:false}}}
 impl Motion{
     pub fn restart(&mut self){let next=self.next_awakening;let style=self.next_surge_style;*self=Self::default();self.next_awakening=next;self.next_surge_style=style;}
-    pub fn visible(&self)->bool {self.surge.is_some()||self.activation>=0.001||!self.pulses.is_empty()||!self.intelligence.waves.is_empty()||!self.bass_awakenings.is_empty()||!self.accents.is_empty()}
+    pub fn visible(&self)->bool {self.corner_drop.is_some()||self.surge.is_some()||self.activation>=0.001||!self.pulses.is_empty()||!self.intelligence.waves.is_empty()||!self.bass_awakenings.is_empty()||!self.accents.is_empty()}
     pub fn advance(&mut self,reading:Reading,dt:f64,intelligence:bool,settings:Settings,reduced:bool){
         let dt=dt.clamp(0.0,0.20);self.now+=dt;let now=self.now;
         let active=reading.active();let target=if active{1.0}else{0.0};self.reduced=reduced;
@@ -685,11 +749,18 @@ impl Motion{
             self.pulses.push(Pulse{birth:now,impact:if legacy_hit&&reading.serial!=0{reading.impact}else{impact}});
         }
         if reduced || !settings.bass_awakening || !intelligence{
-            self.bass_awakenings.clear();
+            self.bass_awakenings.clear();self.corner_drop=None;
         }else{
+            if self.corner_drop.is_some_and(|p|now-p.birth>=p.lifetime()){self.corner_drop=None;}
             if active&&time>=1.6{
                 if let Some(impact)=qualified{
-                    self.bass_awakenings.push(BassAwakening::new(now,impact,settings));
+                    let corner=reading.bass_hit_drop&&time>=3.2&&now-self.last_corner_drop>=DROP_COOLDOWN;
+                    if corner{
+                        let power=unit(impact*settings.gain()*(0.80+0.55*settings.responsiveness as f64/100.0));
+                        self.corner_drop=Some(CornerDrop{birth:now,power});self.last_corner_drop=now;
+                    }else{
+                        self.bass_awakenings.push(BassAwakening::new(now,impact,settings));
+                    }
                 }
             }
             self.bass_awakenings.retain(|p|now-p.birth<p.lifetime());
@@ -735,6 +806,8 @@ impl Motion{
         let bass_fade=preference_fade.max((preferred_limit*0.38).clamp(24.0,90.0+42.0*g.softness));
         let bass_fields:Vec<_>=self.bass_awakenings.iter().filter_map(|p|
             p.field(self.now,horizontal,length,preferred_limit,bass_fade,bass_end)).collect();
+        let corner_field=self.corner_drop.and_then(|p|p.field(self.now,horizontal,
+            preferred_limit.max(half+30.0).min(bass_end),bass_fade,bass_end));
         for i in 0..g.samples(){
             let s=g.coord(i);let d=s.abs();let from_center=(s+horizontal)/horizontal;
             let side_pos=(d/vertical).min(1.0);let enabled=if s>=0.0{side_enabled}else{across_enabled};
@@ -779,6 +852,7 @@ impl Motion{
                 if live_swells{
                     let along=(s+horizontal)/length;
                     beat=bass_fields.iter().map(|p|p.value(s,along)).fold(0.0,f64::max);
+                    if let Some(corner)=corner_field{beat=beat.max(corner.value(s));}
                     // Bounded headroom keeps overlapping crests from washing
                     // out to white; each crest opens only its local region.
                     adaptive+=(1.0-adaptive)*beat*0.80;
@@ -1409,6 +1483,59 @@ mod tests{
         r.surge_serial=3;step(&mut m,&mut r,false);
         assert_eq!(m.surge.unwrap().style,1);
         step(&mut m,&mut r,true);assert!(m.surge.is_none());
+    }
+
+    #[test]fn corner_drop_requires_a_bass_light_musical_break(){
+        let mut m=Meter::default();let mut t=0.0;
+        let rest=Energy{bass:0.006,mid:0.06,treble:0.035,rms:0.075};
+        let hit=Energy{bass:0.065,mid:0.025,treble:0.015,rms:0.075};
+        for _ in 0..20{
+            m.update(hit,0.02,t);t+=0.02;assert!(!m.reading.bass_hit_drop);
+            for _ in 0..24{m.update(rest,0.02,t);t+=0.02;}
+        }
+        for _ in 0..130{m.update(rest,0.02,t);t+=0.02;}
+        let before=m.reading.bass_hit_serial;
+        let drop=Energy{bass:0.12,mid:0.035,treble:0.015,rms:0.13};
+        m.update(drop,0.02,t);t+=0.02;
+        assert_eq!(m.reading.bass_hit_serial,before+1);assert!(m.reading.bass_hit_drop);
+        for _ in 0..6{m.update(drop,0.02,t);t+=0.02;}
+        assert_eq!(m.reading.surge_serial,0); // drop does not also start a perimeter surge
+        for _ in 0..140{m.update(Energy::default(),0.02,t);t+=0.02;}
+        m.update(drop,0.02,t);
+        assert!(!m.reading.bass_hit_drop);
+    }
+    #[test]fn corner_drop_replaces_center_wave_and_mirrors_selected_edge(){
+        let settings=Settings{side_reach:22,intensity:44,profile:2,..Settings::default()};
+        let g=Geometry::new(1920.0,1080.0,25.0,settings);
+        let mut m=Motion::default();
+        let mut r=Reading{rms:0.09,bass:0.7,mid:0.5,treble:0.3,bass_hit_confidence:0.95,bass_hit_impact:0.95,..Reading::default()};
+        let step=|m:&mut Motion,r:&mut Reading,reduced:bool|{
+            r.timestamp=Some(Instant::now());m.advance(*r,1.0/60.0,true,settings,reduced);
+        };
+        for _ in 0..600{step(&mut m,&mut r,false);}
+        let start=m.awakening_start;
+        r.bass_hit_serial=1;r.bass_hit_drop=true;step(&mut m,&mut r,false);
+        assert!(m.corner_drop.is_some()&&m.bass_awakenings.is_empty());
+        assert_eq!(m.awakening_start,start);
+        for _ in 0..7{step(&mut m,&mut r,false);}
+        let frame=m.frame(g,settings);
+        let index=(0..g.samples()).min_by(|&a,&b|g.coord(a).abs().total_cmp(&g.coord(b).abs())).unwrap();
+        assert!(frame.bass_bloom[index]>0.10);
+        assert_eq!(frame.bass_bloom[0],0.0);
+        let xy=g.radius-g.curve()/2.0_f64.sqrt();
+        let bottom=frame.pixel(g.sample(xy,g.height-xy));
+        let top_g=Geometry::new(g.width,g.height,25.0,Settings{top:true,..settings});
+        let top=m.frame(top_g,Settings{top:true,..settings}).pixel(top_g.sample(xy,xy));
+        assert_eq!(bottom,top);
+        let mut center=0.0_f32;
+        for _ in 0..90{
+            step(&mut m,&mut r,false);
+            center=center.max(m.frame(g,settings).bass_bloom[0]);
+        }
+        assert!(center>0.10);assert!(m.corner_drop.is_none());
+        r.bass_hit_serial=2;r.bass_hit_drop=false;step(&mut m,&mut r,false);
+        assert_eq!(m.bass_awakenings.len(),1);
+        step(&mut m,&mut r,true);assert!(m.corner_drop.is_none());
     }
 
 }

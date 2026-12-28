@@ -59,7 +59,7 @@ impl Setup{
         let reading=Reading{timestamp:Some(now),rms:0.1,bass:0.40+peak*0.46,
             adaptive_bass:0.43+peak*0.44,mid:0.38+0.14*(t*2.4).sin(),treble:0.26+0.12*(t*4.6).cos(),
             serial:(t/0.94) as u64+1,adaptive_serial:(t/0.94) as u64+1,impact:0.82,adaptive_impact:0.86,
-            bass_hit_serial:(t/0.94) as u64+1,bass_hit_impact:0.86,bass_hit_confidence:0.85,
+            bass_hit_serial:(t/0.94) as u64+1,bass_hit_impact:0.86,bass_hit_confidence:0.85,bass_hit_drop:beat>=5&&(beat-5)%24==0,
             accent_serial:[(t/0.72) as u64+1,(t/0.235) as u64+1],accent_impact:[0.66,0.52],
             surge_serial:if beat>=8{(beat-8)/20+1}else{0},surge_confidence:0.95,surge_impact:0.94};
         self.motion.advance(reading,dt,self.draft.style==Style::Intelligence,self.draft.harmonic,reduced);

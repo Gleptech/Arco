@@ -228,3 +228,20 @@ screen flash or a restart of the startup animation. The approved ordinary
 bass, mid/high, saturation, and six-second steady-state behavior is preserved.
 The onboarding preview simulates the rare event after several seconds.
 An approved source checkpoint remains on labs/harmonic-approved-baseline.
+
+## Corner-origin beat-drop exception
+
+A separate contextual gate detects a bass-light musical section of at least
+1.15 seconds (not silence) followed by a genuinely strong, bass-dominant
+onset. It also checks warmup, onset confidence, absolute bass, contrast to
+the pre-hit bass baseline and recent/typical peaks, and a 12-second cooldown.
+This is an audio-energy heuristic, not semantic beat-drop recognition.
+
+When the event passes the existing Bass hit threshold, that hit's normal
+center-origin crest is replaced by a corner-origin expansion. Both selected
+edge corners launch toward the edge center and up the sides, with a softened
+side overflow. Top/bottom placement mirrors the same geometry. The corner
+crest takes 1.18 s to travel plus a 420 ms release; no startup reset occurs.
+The same event cannot also schedule a perimeter surge. Other accepted bass
+hits keep their approved center-out motion. Bass activation wave and Reduce
+Motion retain their behavior. Onboarding demonstrates the exception visually.
