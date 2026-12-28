@@ -48,3 +48,15 @@ Tests cover filter separation, authentic bass onset detection, geometry joins,
 activation/release, premultiplied alpha, and saved options migration. CI runs the
 Windows tests and release build. Actual frame appearance, audio-device transitions,
 DPI, multi-monitor, fullscreen and overlay latency need visual testing on a PC.
+
+## Bass activation wave
+Harmonic Intelligence now reuses its startup crest and soft trailing echo for
+real adaptive bass onsets after the initial activation. A short 750–1020 ms
+accelerating contour sweep follows each hit, with a 180 ms release tail. Stronger
+hits brighten and move the crest faster. The existing maximum side reach bounds
+travel; responsiveness and personality scale the intensity. Multiple waves use
+a maximum rather than adding white light. Only the moving crest gets the inward
+feather, and the steady music visualizer is never reset. Windows reduced motion
+disables the traveling crest. Open Spectrum Flow > Bass activation wave
+(Intelligence) to toggle it independently; off restores the original broad bass
+bounce. Existing saved settings enable this new option by default.

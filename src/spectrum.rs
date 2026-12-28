@@ -16,6 +16,7 @@ const OPEN_PANEL:usize=221;
 const TOGGLE_AMBIENT:usize=222;
 const MAC_ASCENT:usize=223;
 const MAC_INTELLIGENCE:usize=224;
+const BASS_AWAKENING:usize=225;
 const BAND:usize=320;
 const BAND_STRIDE:usize=32;
 const BALANCE:usize=BAND+BAND_COUNT*BAND_STRIDE;
@@ -67,6 +68,8 @@ fn parse_options(text:&str)->Options{
         let mut read=|default:u8,min:u8,max:u8| it.next().and_then(|v|v.parse::<u8>().ok()).unwrap_or(default).clamp(min,max);
         h.inset=read(2,0,12);h.bloom=read(7,2,12);h.travel=read(2,0,2);h.intensity=read(40,0,100);
         h.profile=read(1,0,2);h.responsiveness=read(45,0,100);h.side_reach=read(75,0,100);h.diffusion=read(65,0,100);
+        // Old files have no trailing flag; enable the new effect by default.
+        h.bass_awakening=it.next()!=Some("false");
     }
     opts
 }
@@ -78,6 +81,7 @@ fn encode_options(opts:Options)->String{
     settings.push_str(&format!("ambient-dissolve-v3\n{}\n{}\n{}\n{}\n{}\n",opts.ambient,opts.writing,opts.brightness,opts.extension,opts.breath_speed));
     let h=opts.harmonic;
     settings.push_str(&format!("harmonic-mac-v1\n{}\n{}\n{}\n{}\n{}\n{}\n{}\n{}\n{}\n",h.top,h.inset,h.bloom,h.travel,h.intensity,h.profile,h.responsiveness,h.side_reach,h.diffusion));
+    settings.push_str(if h.bass_awakening{"true\n"}else{"false\n"});
     settings
 }
 pub fn load(){
@@ -365,6 +369,7 @@ pub unsafe fn menu(menu:HMENU){
     for (id,style) in [(MAC_INTELLIGENCE,Style::Intelligence),(MAC_ASCENT,Style::Ascent)]{
         AppendMenuW(popup,MF_STRING|if opts.style==style{MF_CHECKED}else{0},id,wide(style.label()).as_ptr());
     }
+    AppendMenuW(popup,MF_STRING|if opts.harmonic.bass_awakening{MF_CHECKED}else{0},BASS_AWAKENING,wide("Bass activation wave (Intelligence)").as_ptr());
     let mix=CreatePopupMenu();
     if !mix.is_null(){
         AppendMenuW(mix,MF_STRING,BALANCE,wide("Reset to balanced response").as_ptr());
@@ -381,7 +386,7 @@ pub unsafe fn menu(menu:HMENU){
 }
 fn band_command(id:usize)->Option<(usize,u8)>{let delta=id.checked_sub(BAND)?;let band=delta/BAND_STRIDE;let step=delta%BAND_STRIDE;
     (band<BAND_COUNT&&step<=20).then_some((band,(step*5) as u8))}
-pub fn handles(id:usize)->bool{id==OPEN_PANEL||id==TOGGLE||id==TOGGLE_AMBIENT||id==MAC_ASCENT||id==MAC_INTELLIGENCE||id==BALANCE||band_command(id).is_some()}
+pub fn handles(id:usize)->bool{id==OPEN_PANEL||id==TOGGLE||id==TOGGLE_AMBIENT||id==MAC_ASCENT||id==MAC_INTELLIGENCE||id==BASS_AWAKENING||id==BALANCE||band_command(id).is_some()}
 pub unsafe fn command(hwnd:HWND,id:usize){
     if id==OPEN_PANEL{open_panel(hwnd);return}
     let opts=change_options(|opts|{
@@ -389,6 +394,7 @@ pub unsafe fn command(hwnd:HWND,id:usize){
         else if id==TOGGLE_AMBIENT{opts.ambient=!opts.ambient}
         else if id==MAC_ASCENT{opts.style=Style::Ascent;opts.enabled=true;}
         else if id==MAC_INTELLIGENCE{opts.style=Style::Intelligence;opts.enabled=true;}
+        else if id==BASS_AWAKENING{opts.harmonic.bass_awakening=!opts.harmonic.bass_awakening;}
         else if id==BALANCE{opts.bands=BAND_DEFAULTS}
         else if let Some((band,value))=band_command(id){opts.bands[band]=value}
     });
@@ -410,7 +416,7 @@ mod options_tests{
         assert_eq!(result.bands,old.bands);
         assert_eq!((result.thickness,result.pulse,result.falloff,result.emphasis),(4,80,25,60));
         assert!(result.style==Style::Corner);
-        let opts=Options{style:Style::Intelligence,harmonic:HarmonicSettings{top:true,inset:4,bloom:10,profile:2,..HarmonicSettings::default()},..opts};
+        let opts=Options{style:Style::Intelligence,harmonic:HarmonicSettings{top:true,inset:4,bloom:10,profile:2,bass_awakening:false,..HarmonicSettings::default()},..opts};
         let result=parse_options(&encode_options(opts));
         assert!(result.style==Style::Intelligence);assert_eq!(result.harmonic,opts.harmonic);
     }
