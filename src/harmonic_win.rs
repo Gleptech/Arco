@@ -1,35 +1,21 @@
 // Native Windows backing-pixel adapter for the Mac Harmonic contour.
 use super::*;
-use crate::harmonic::{Geometry, Motion, Pixel, Reading, Settings};
+use crate::harmonic::{Geometry, Motion, Pixel, Reading, Settings, tile_rects};
 
-struct Tile{surface:Surface,lookup:Vec<Pixel>,section:usize}
+struct Tile{surface:Surface,lookup:Vec<Pixel>}
 struct Display{monitor:MonitorRect,geometry:Geometry,scale:f64,tiles:Vec<Tile>}
 impl Display{
     unsafe fn new(m:&MonitorRect,g:Geometry,scale:f64)->Self{
-        let radius=((g.radius*scale).round() as i32).min(m.width/2).min(m.height/2);
-        let margin=(g.far*scale).round() as i32;
-        let inset=(g.inset*scale).round() as i32;
-        let wide=((g.bloom+36.0)*scale).ceil() as i32;
-        let side_h=(m.height-radius-margin).max(0);
-        let side_y=if g.top{radius}else{margin};
-        let corner_y=if g.top{0}else{m.height-radius};
-        let across_y=if g.top{inset}else{m.height-inset-wide};
-        let rects=[
-            (inset,side_y,wide.min(m.width/2-inset),side_h),
-            ((m.width-inset-wide).max(m.width/2),side_y,wide.min(m.width/2-inset),side_h),
-            (0,corner_y,radius,radius),
-            (m.width-radius,corner_y,radius,radius),
-            (radius,across_y,(m.width-2*radius).max(0),wide),
-        ];
+        let rects=tile_rects(g,m.width,m.height,scale);
         let mut tiles=Vec::new();
-        for (section,(x,y,w,h)) in rects.into_iter().enumerate(){
+        for (x,y,w,h) in rects{
             if w<=0||h<=0||w as i64*h as i64>=1_500_000{continue}
             if let Some(surface)=Surface::new(m,x,y,w,h){
                 let mut lookup=Vec::with_capacity(w as usize*h as usize);
                 for row in 0..h{for col in 0..w{
                     lookup.push(g.sample((x as f64+col as f64+0.5)/scale,(y as f64+row as f64+0.5)/scale));
                 }}
-                tiles.push(Tile{surface,lookup,section});
+                tiles.push(Tile{surface,lookup});
             }
         }
         Self{monitor:m.clone(),geometry:g,scale,tiles}
@@ -38,7 +24,6 @@ impl Display{
         let frame=motion.frame(self.geometry,settings);
         for tile in &mut self.tiles {
             let s=&mut tile.surface;
-            if !frame.section_visible(self.geometry,tile.section){s.hide();continue}
             let pixels=std::slice::from_raw_parts_mut(s.bits,s.w as usize*s.h as usize*4);
             let mut visible=false;
             for (p,lookup) in pixels.chunks_exact_mut(4).zip(&tile.lookup){

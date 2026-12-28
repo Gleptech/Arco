@@ -87,8 +87,8 @@ impl Meter {
 
 #[derive(Clone,Copy,PartialEq,Eq,Debug)]
 pub struct Settings {pub top:bool,pub inset:u8,pub bloom:u8,pub travel:u8,pub intensity:u8,
-    pub profile:u8,pub responsiveness:u8,pub side_reach:u8,pub diffusion:u8,pub bass_awakening:bool}
-impl Default for Settings {fn default()->Self{Self{top:false,inset:2,bloom:7,travel:2,intensity:40,profile:1,responsiveness:45,side_reach:75,diffusion:65,bass_awakening:true}}}
+    pub profile:u8,pub responsiveness:u8,pub side_reach:u8,pub diffusion:u8,pub bass_awakening:bool,pub edge_dissolve:u8}
+impl Default for Settings {fn default()->Self{Self{top:false,inset:2,bloom:7,travel:2,intensity:40,profile:1,responsiveness:45,side_reach:75,diffusion:65,bass_awakening:true,edge_dissolve:75}}}
 impl Settings {
     fn gain(self)->f64{[0.78,1.0,1.18][self.profile.min(2) as usize]}
     fn brightness(self)->f64{[0.68,0.86,1.0][self.profile.min(2) as usize]}
@@ -168,15 +168,17 @@ impl Intelligence{
 // Coordinates are logical points (Windows DIP). The Windows compositor
 // samples this field at actual backing pixels, using premultiplied BGRA.
 #[derive(Clone,Copy,Debug,PartialEq)]
-pub struct Geometry {pub width:f64,pub height:f64,pub radius:f64,pub inset:f64,pub bloom:f64,pub top:bool,pub far:f64}
+pub struct Geometry {pub width:f64,pub height:f64,pub radius:f64,pub inset:f64,pub bloom:f64,pub top:bool,pub far:f64,pub softness:f64}
 #[derive(Clone,Copy,Default)]
 pub struct Pixel {index:usize,fraction:f32,opacity:f32,bleed:f32}
 impl Geometry{
     pub fn new(width:f64,height:f64,radius:f64,settings:Settings)->Self {
         let inset=settings.inset as f64;let bloom=settings.bloom as f64;
-        Self{width,height,inset,bloom,top:settings.top,radius:(radius.max(inset+bloom+1.0)).min(width/2.0).min(height/2.0),
+        Self{width,height,inset,bloom,top:settings.top,softness:settings.edge_dissolve as f64/100.0,radius:(radius.max(inset+bloom+1.0)).min(width/2.0).min(height/2.0),
             far:(height/3.0).min((if settings.top{18.0_f64}else{28.0_f64}).max(radius+5.0))}
     }
+    // The complete feather support is included in every backing surface.
+    pub fn feather(self)->f64{24.0+32.0*self.softness}
     fn center(self)->f64{self.inset+self.bloom/2.0}
     fn curve(self)->f64{(self.radius-self.center()).max(0.01)}
     pub fn half_arc(self)->f64{self.curve()*PI/4.0}
@@ -185,23 +187,47 @@ impl Geometry{
     pub fn samples(self)->usize{((self.horizontal()+self.vertical()).ceil() as usize+1).max(2)}
     pub fn coord(self,i:usize)->f64{-self.horizontal()+i as f64*(self.horizontal()+self.vertical())/(self.samples()-1) as f64}
     pub fn sample(self,x:f64,y:f64)->Pixel{
-        let x=x.min(self.width-x);let y=if self.top{y}else{self.height-y};let radius=self.radius;let extra=36.0;
+        let x=x.min(self.width-x);let y=if self.top{y}else{self.height-y};let radius=self.radius;
+        let support=self.inset+self.bloom+self.feather();
+        // One continuous contour field, including the inside of each corner.
+        // Both axes use the same nearest-edge distance; blend the deep corner
+        // coordinates instead of abruptly choosing a side over the anchor.
         let (inward,s)=if x<radius&&y<radius{
             let rx=radius-x;let ry=radius-y;
             (self.curve()-rx.hypot(ry),(PI/4.0-ry.atan2(rx))*self.curve())
-        }else if y>=radius&&x<=self.center()+self.bloom/2.0+extra{
+        }else if x>=radius&&y>=radius{
+            if x.min(y)>=support{return Pixel::default()}
+            let dx=x-radius;let dy=y-radius;
+            let blend=ease(dy/(dx+dy).max(0.000001));
+            (x.min(y)-self.center(),(-self.half_arc()-dx)*(1.0-blend)+(self.half_arc()+dy)*blend)
+        }else if y>=radius{
             (x-self.center(),self.half_arc()+y-radius)
-        }else if x>=radius&&y<=self.center()+self.bloom/2.0+extra{
+        }else{
             (y-self.center(),-self.half_arc()-(x-radius))
-        }else{return Pixel::default()};
-        let u=inward.abs()/(self.bloom/2.0);let profile=(1.0-u*u).max(0.0).powf(1.65);
-        let fade=(1.0-inward.max(0.0)/(self.bloom/2.0+extra)).max(0.0);
-        let ramp=unit((inward+self.bloom/2.0)/(self.bloom/2.0));
-        let bleed=fade*fade*ramp;
+        };
+        let half=self.bloom/2.0;
+        let u=inward.abs()/half;let profile=(1.0-u*u).max(0.0).powf(1.65);
+        // Smooth, Gaussian-like inward falloff with zero slope and alpha at
+        // its support boundary. No visible straight edge at a tile boundary.
+        let t=unit(inward.max(0.0)/(half+self.feather()));
+        let ramp=ease((inward+half)/half);
+        let bleed=(-2.4*t*t).exp()*(1.0-ease(t))*ramp;
         let loc=(s.clamp(-self.horizontal(),self.vertical())+self.horizontal())*(self.samples()-1) as f64/(self.horizontal()+self.vertical());
         let i=(loc.floor() as usize).min(self.samples()-2);
         Pixel{index:i,fraction:unit(loc-i as f64) as f32,opacity:profile as f32,bleed:bleed as f32}
     }
+}
+
+// Three strictly disjoint backing rectangles: one whole anchor band,
+// plus two side bands. The feather can be wider than the corner radius
+// without crossing or double-compositing any transparent windows.
+pub fn tile_rects(g:Geometry,w:i32,h:i32,scale:f64)->[(i32,i32,i32,i32);3]{
+    let depth=(((g.inset+g.bloom+g.feather()).max(g.radius)*scale).ceil() as i32).clamp(0,h);
+    let wide=(((g.inset+g.bloom+g.feather())*scale).ceil() as i32).clamp(0,w/2);
+    let margin=(g.far*scale).floor() as i32;
+    let side_h=(h-depth-margin).max(0);
+    let side_y=if g.top{depth}else{margin};
+    [(0,if g.top{0}else{h-depth},w,depth),(0,side_y,wide,side_h),(w-wide,side_y,wide,side_h)]
 }
 
 // The startup wave and each bass wave share this exact crest and soft echo.
@@ -288,7 +314,7 @@ impl Motion{
         let half=g.half_arc();let horizontal=g.horizontal();let vertical=g.vertical();
         let waves:Vec<Across>=if self.mix<0.999&&across_enabled&&!self.reduced {self.pulses.iter().filter_map(|p|p.across(self.now)).collect()}else{vec![]};
         let side_limit=half+(vertical-half).max(0.0)*self.side_reach;
-        let fade_length=(side_limit*0.24).clamp(12.0,55.0);
+        let fade_length=(side_limit*0.24).clamp(12.0,55.0+42.0*g.softness);
         let mut values=Vec::with_capacity(g.samples());let mut color=Vec::with_capacity(g.samples());
         let mut bass_bloom=Vec::with_capacity(g.samples());
         let length=horizontal+vertical;
@@ -341,31 +367,24 @@ impl Motion{
             color.push([0.72+0.28*t.cos(),0.58+0.26*(t+2.2).cos(),0.78+0.22*(t-2.1).cos()]);
         }
         Frame{values,color,bass_bloom,mix:if self.reduced{0.0}else{self.mix as f32},spread:self.spread as f32,
-            bloom:if self.reduced{0.0}else{(self.bloom*self.mix*strength) as f32},length:(horizontal+vertical) as f32}
+            bloom:if self.reduced{0.0}else{(self.bloom*self.mix*strength) as f32},length:(horizontal+vertical) as f32,softness:g.softness as f32}
     }
 }
-pub struct Frame{values:Vec<f32>,color:Vec<[f32;3]>,bass_bloom:Vec<f32>,mix:f32,spread:f32,bloom:f32,length:f32}
+pub struct Frame{values:Vec<f32>,color:Vec<[f32;3]>,bass_bloom:Vec<f32>,mix:f32,spread:f32,bloom:f32,length:f32,softness:f32}
 impl Frame{
-    pub fn section_visible(&self,g:Geometry,section:usize)->bool{
-        let half=g.half_arc();
-        self.values.iter().enumerate().any(|(i,&v)|{
-            let s=g.coord(i);
-            v>0.002 && match section{0|1=>s>half,2|3=>s>=-half&&s<=half,_=>s< -half}
-        })
-    }
     pub fn pixel(&self,p:Pixel)->[u8;4]{
         if p.opacity<=0.0&&p.bleed<=0.0{return [0;4]}
         let beat=self.bass_bloom[p.index]+(self.bass_bloom[p.index+1]-self.bass_bloom[p.index])*p.fraction;
-        if p.opacity<=0.0&&self.bloom<0.001&&beat<0.001{return [0;4]}
         let v=self.values[p.index]+(self.values[p.index+1]-self.values[p.index])*p.fraction;
         let flow=(v*2.0).clamp(0.0,1.0);
         let along=(p.index as f32+p.fraction)/(self.values.len()-1) as f32;
         let smooth=|x:f32|{let x=x.clamp(0.0,1.0);x*x*(3.0-2.0*x)};
         let front=(self.spread*1.3-along+0.12)/0.24;
         let awakening=awakening_shape(along,self.spread);
-        let reveal=smooth(front)*smooth((1.0-along)*self.length/100.0);
+        let reveal=smooth(front)*smooth((1.0-along)*self.length/(100.0+40.0*self.softness));
         let profile=p.opacity*(1.0-self.mix)+(p.opacity.powi(3)*(0.30-0.15*flow)+p.opacity.sqrt()*(0.70+0.15*flow))*self.mix;
-        let base=(v*profile+(p.bleed+(p.opacity+p.bleed*1.5)*awakening)*self.bloom*0.25)*reveal;
+        let veil=v*p.bleed*(1.0-p.opacity)*(0.055+0.18*self.softness);
+        let base=(v*profile+veil+(p.bleed+(p.opacity+p.bleed*1.5)*awakening)*self.bloom*0.25)*reveal;
         // The new inward feather is confined to the traveling crest, not
         // the whole edge. Composite with remaining alpha headroom.
         let local=(p.opacity*0.55+p.bleed*1.5)*beat*0.26*reveal;
@@ -442,6 +461,50 @@ mod tests{
         step(&mut m,&mut reading,settings,true);assert!(m.bass_awakenings.is_empty());
         reading.adaptive_serial=3;step(&mut m,&mut reading,Settings{bass_awakening:false,..settings},false);
         assert!(m.bass_awakenings.is_empty());
+    }
+
+    #[test] fn feather_tiles_are_disjoint_and_cover_the_corner(){
+        for scale in [1.0,1.25,1.5,2.0]{
+            for top in [true,false]{
+                let settings=Settings{top,..Settings::default()};
+                let g=Geometry::new(1920.0/scale,1080.0/scale,16.0,settings);
+                let tiles=tile_rects(g,1920,1080,scale);
+                for (i,&(x,y,w,h)) in tiles.iter().enumerate(){
+                    assert!(x>=0&&y>=0&&x+w<=1920&&y+h<=1080);
+                    for &(xx,yy,ww,hh) in &tiles[i+1..]{
+                        assert!(x+w<=xx||xx+ww<=x||y+h<=yy||yy+hh<=y);
+                    }
+                }
+                let (x,y,w,h)=tiles[0];
+                assert_eq!((x,w),(0,1920));
+                assert!(h as f64/scale>=g.radius);
+                assert_eq!(if top{y}else{y+h},if top{0}else{1080});
+                // Each point with nonzero feather support has a single tile.
+                for py in (0..1080).step_by(5){
+                    for px in (0..100).step_by(3){
+                        let p=g.sample((px as f64+0.5)/scale,(py as f64+0.5)/scale);
+                        let anchor_y=if top{py}else{1079-py};
+                        if anchor_y as f64/scale>=g.height-g.far-1.0{continue}
+                        if p.opacity>0.0||p.bleed>0.0{
+                            assert_eq!(tiles.iter().filter(|&&(x,y,w,h)|px>=x&&px<x+w&&py>=y&&py<y+h).count(),1);
+                        }
+                    }
+                }
+            }
+        }
+    }
+    #[test] fn feather_is_smooth_and_zero_at_outer_support(){
+        let g=Geometry::new(1920.0,1080.0,25.0,Settings{top:true,..Settings::default()});
+        let mut last=1.0;
+        for i in 0..=100{
+            let p=g.sample(960.0,g.center()+i as f64*(g.bloom/2.0+g.feather())/100.0);
+            assert!(p.bleed<=last+0.00001);last=p.bleed;
+        }
+        assert!(last<0.000001);
+        let a=g.sample(g.radius+20.0,g.radius+20.0-0.001);
+        let b=g.sample(g.radius+20.0,g.radius+20.0+0.001);
+        assert!((a.bleed-b.bleed).abs()<0.001);
+        assert!((a.index as f32+a.fraction-b.index as f32-b.fraction).abs()<0.02);
     }
 
 }

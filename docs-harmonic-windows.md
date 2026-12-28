@@ -60,3 +60,27 @@ feather, and the steady music visualizer is never reset. Windows reduced motion
 disables the traveling crest. Open Spectrum Flow > Bass activation wave
 (Intelligence) to toggle it independently; off restores the original broad bass
 bounce. Existing saved settings enable this new option by default.
+
+## Harmonic setup and continuous edge dissolve
+On the first foreground launch after this update, the three-step native setup
+opens automatically. It can always be reopened from the tray's Spectrum Flow
+> Harmonic setup. Choose a style, tune position/intensity/bloom/edge dissolve,
+replay the startup animation in a live visual-only preview, and choose whether
+to enable system-audio response and bass activation. Preview uses simulated
+scalar energy; it does not play sound or open a capture session. Finish applies
+the draft; Skip keeps existing preferences; closing the window allows setup on
+the next foreground launch. Hidden startup does not interrupt the desktop.
+Ambient and writing settings and the previous motion calibration are preserved.
+The first-run completion marker is separate from the Spectrum settings file.
+
+Harmonic's five overlapping backing surfaces are replaced by three disjoint
+surfaces whose support includes the complete feather, independent of corner
+radius and DPI. The underlying contour blends across deep corner joins rather
+than abruptly switching side/anchor coordinates. The glow has a smooth,
+zero-alpha inward tail and a soft longitudinal exit. Edge dissolve is an
+independent 0–100% control (default 75%) in setup and Spectrum Flow settings;
+Silk diffusion retains its earlier meaning and existing calibration. Music
+analysis, bass onset timing, startup timing, crest travel, responsiveness,
+placement and profile settings are unchanged. Existing settings files migrate
+without a reset. Geometry tests check non-overlap, backing-pixel coverage,
+smooth corner joins and feather termination.
