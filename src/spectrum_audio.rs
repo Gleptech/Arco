@@ -1,5 +1,6 @@
 // Windows GSMTC transport state + render-endpoint WASAPI loopback.
 // All COM/WinRT objects are confined to the worker MTA. No audio is stored.
+use super::harmonic::{Channel, Energy, Meter, Reading};
 use super::{AudioCom, NetworkGuid, CoCreateInstance};
 use super::spectrum_math::{BandFilter, BandCoefficients, BAND_COUNT};
 use std::{ffi::c_void, mem, ptr, sync::{Arc, atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering}}, thread, time::{Duration, Instant}};
@@ -97,7 +98,7 @@ unsafe fn device_id(device:&AudioCom)->Option<Vec<u16>>{
     CoTaskMemFree(p.cast());
     Some(id)
 }
-struct Loopback { client:AudioCom, capture:AudioCom, format:Format, filters:Vec<BandFilter>, coefficients:BandCoefficients, id:Vec<u16> }
+struct Loopback { client:AudioCom, capture:AudioCom, format:Format, filters:Vec<BandFilter>, coefficients:BandCoefficients, id:Vec<u16>, harmonic:Vec<Channel> }
 impl Drop for Loopback {
     fn drop(&mut self){unsafe{
         let stop:unsafe extern "system" fn(*mut c_void)->i32=mem::transmute(self.client.slot(11));
@@ -105,7 +106,7 @@ impl Drop for Loopback {
     }}
 }
 impl Loopback {
-    unsafe fn open(device:&AudioCom)->Option<Self>{
+    unsafe fn open(device:&AudioCom,harmonic:bool)->Option<Self>{
         let id=device_id(device)?;
         let activate:unsafe extern "system" fn(*mut c_void,*const NetworkGuid,u32,*mut c_void,*mut *mut c_void)->i32=mem::transmute(device.slot(3));
         let mut p=ptr::null_mut();
@@ -126,13 +127,14 @@ impl Loopback {
         if start(client.0)<0{return None}
         let filters=vec![BandFilter::default();format.channels];
         let coefficients=BandFilter::coefficients(format.rate);
-        Some(Self{client,capture,format,filters,coefficients,id})
+        let harmonic=if harmonic{vec![Channel::new(format.rate as f64);format.channels.min(2)]}else{vec![]};
+        Some(Self{client,capture,format,filters,coefficients,id,harmonic})
     }
-    unsafe fn read(&mut self)->Option<Option<(f32,[f32;BAND_COUNT])>>{
+    unsafe fn read(&mut self)->Option<Option<(f32,[f32;BAND_COUNT],Energy,f64)>>{
         let next:unsafe extern "system" fn(*mut c_void,*mut u32)->i32=mem::transmute(self.capture.slot(5));
         let get:unsafe extern "system" fn(*mut c_void,*mut *mut u8,*mut u32,*mut u32,*mut u64,*mut u64)->i32=mem::transmute(self.capture.slot(3));
         let release:unsafe extern "system" fn(*mut c_void,u32)->i32=mem::transmute(self.capture.slot(4));
-        let mut sum=0.0f64; let mut classic_bass=0.0f64; let mut bands=[0.0f64;BAND_COUNT]; let mut count=0u64;
+        let mut sum=0.0f64; let mut classic_bass=0.0f64; let mut bands=[0.0f64;BAND_COUNT]; let mut count=0u64; let mut harmonic=Energy::default();let mut harmonic_count=0u64;
         for _ in 0..64 {
             let mut packet=0;
             if next(self.capture.0,&mut packet)<0{return None}
@@ -150,11 +152,15 @@ impl Loopback {
                             Sample::I32=>ptr::read_unaligned(b.cast::<i32>()) as f32/2147483648.0,
                         }
                     };
+                    if let Some(channel)=self.harmonic.get_mut(c) {
+                        harmonic.add(channel.process(v as f64));harmonic_count+=1;
+                    }
                     let v=if v.is_finite(){v.clamp(-1.0,1.0)}else{0.0};
-                    let band=self.filters[c].sample(v,&self.coefficients);
-                    for j in 0..BAND_COUNT{bands[j]+=f64::from(band[j]*band[j]);}
-                    let low=self.filters[c].classic_low();
-                    classic_bass+=f64::from(low*low);
+                    if self.harmonic.is_empty(){
+                        let band=self.filters[c].sample(v,&self.coefficients);
+                        for j in 0..BAND_COUNT{bands[j]+=f64::from(band[j]*band[j]);}
+                        let low=self.filters[c].classic_low();classic_bass+=f64::from(low*low);
+                    }
                     sum+=f64::from(v*v);count+=1;
                 }
             }
@@ -165,12 +171,16 @@ impl Loopback {
         let band_rms=bands.map(|v|(v/count as f64).sqrt() as f32);
         let low=(classic_bass/count as f64).sqrt() as f32;
         // The render engine normalizes each raw RMS band independently.
-        Some(Some(((rms*1.5+low*2.5).clamp(0.,1.),band_rms)))
+        let duration=count as f64/self.format.channels as f64/self.format.rate as f64;
+        Some(Some(((rms*1.5+low*2.5).clamp(0.,1.),band_rms,harmonic.rms(harmonic_count.max(1) as f64),duration)))
     }
 }
 #[derive(Default)]
-pub struct Signal {pub playing:AtomicBool,pub level:AtomicU32, pub available:AtomicBool,bands:AtomicU64}
+pub struct Signal {pub playing:AtomicBool,pub level:AtomicU32, pub available:AtomicBool,bands:AtomicU64,harmonic:std::sync::Mutex<Reading>}
 impl Signal {
+    pub fn harmonic(&self)->Reading{self.harmonic.lock().map(|r|*r).unwrap_or_default()}
+    fn publish_harmonic(&self,reading:Reading){if let Ok(mut r)=self.harmonic.try_lock(){*r=reading;}}
+
     pub fn bands(&self)->[f32;BAND_COUNT]{
         let packed=self.bands.load(Ordering::Relaxed);
         // 10-bit square-root companding preserves quiet detail and allows
@@ -184,40 +194,41 @@ impl Signal {
         self.bands.store(packed,Ordering::Relaxed);
     }
 }
-pub struct Worker {pub signal:Arc<Signal>,stop:Arc<AtomicBool>,thread:Option<thread::JoinHandle<()>>}
+pub struct Worker {pub signal:Arc<Signal>,pub harmonic:bool,stop:Arc<AtomicBool>,thread:Option<thread::JoinHandle<()>>}
 impl Worker {
-    pub fn start()->Self{
+    pub fn start(harmonic:bool)->Self{
         let signal=Arc::new(Signal::default()); let stop=Arc::new(AtomicBool::new(false));
         let s=signal.clone();let quit=stop.clone();
         let thread=thread::spawn(move||unsafe{
             if RoInitialize(1)<0{return}
-            run(&s,&quit);
+            run(&s,&quit,harmonic);
             RoUninitialize();
         });
-        Self{signal,stop,thread:Some(thread)}
+        Self{signal,stop,thread:Some(thread),harmonic}
     }
 }
 impl Drop for Worker{
     fn drop(&mut self){self.stop.store(true,Ordering::Relaxed);if let Some(t)=self.thread.take(){let _=t.join();}}
 }
-unsafe fn run(signal:&Signal,stop:&AtomicBool){
+unsafe fn run(signal:&Signal,stop:&AtomicBool,harmonic:bool){
+    let origin=Instant::now();let mut meter=Meter::default();
     let mut sessions=None;let mut audio:Option<Loopback>=None;let mut enumerator=None;
     let mut last_media=Instant::now()-Duration::from_secs(4);
     let mut last_endpoint=last_media; let mut last_manager=last_media;
     let mut last_packet=last_media;
     while !stop.load(Ordering::Relaxed){
         let now=Instant::now();
-        if sessions.is_none() && now.duration_since(last_manager)>=Duration::from_secs(3){
+        if !harmonic && sessions.is_none() && now.duration_since(last_manager)>=Duration::from_secs(3){
             last_manager=now;sessions=manager(stop);
         }
-        if now.duration_since(last_media)>=Duration::from_millis(150){
+        if !harmonic && now.duration_since(last_media)>=Duration::from_millis(150){
             last_media=now;
             let result=sessions.as_ref().and_then(|m|playing(m));
             if result.is_none(){sessions=None;}
             signal.available.store(result.is_some(),Ordering::Relaxed);
             signal.playing.store(result.unwrap_or(false),Ordering::Relaxed);
         }
-        if signal.playing.load(Ordering::Relaxed){
+        if harmonic || signal.playing.load(Ordering::Relaxed){
             if now.duration_since(last_endpoint)>=Duration::from_secs(1){
                 last_endpoint=now;
                 if enumerator.is_none(){
@@ -227,25 +238,34 @@ unsafe fn run(signal:&Signal,stop:&AtomicBool){
                 let device=enumerator.as_ref().and_then(|e|default_device(e));
                 let id=device.as_ref().and_then(|d|device_id(d));
                 if audio.as_ref().map(|a|&a.id)!=id.as_ref() || audio.is_none(){
-                    audio=device.as_ref().and_then(|d|Loopback::open(d));
+                    audio=device.as_ref().and_then(|d|Loopback::open(d,harmonic));
                 }
             }
             // WASAPI may report no packet on individual polls. Hold the
             // previous sample briefly rather than invent zero-to-peak beats.
             match audio.as_mut().and_then(|a|a.read()) {
-                Some(Some((value,bands)))=>{
+                Some(Some((value,bands,energy,duration)))=>{
                     last_packet=Instant::now();
                     signal.publish(value,bands);
+                    if harmonic{
+                        meter.update(energy,duration,origin.elapsed().as_secs_f64());
+                        signal.publish_harmonic(meter.reading);
+                        signal.playing.store(meter.reading.active(),Ordering::Relaxed);
+                    }
                 }
                 Some(None) if last_packet.elapsed()<Duration::from_millis(80)=>{},
                 Some(None)=>signal.publish(0.,[0.;BAND_COUNT]),
-                None=>{audio=None;signal.publish(0.,[0.;BAND_COUNT]);}
+                None=>{audio=None;signal.publish(0.,[0.;BAND_COUNT]);if harmonic{meter.reading.rms=0.0;signal.publish_harmonic(meter.reading);}}
             }
         }else{
             audio=None;signal.publish(0.,[0.;BAND_COUNT]);
             last_endpoint=now-Duration::from_secs(1);
         }
-        thread::sleep(Duration::from_millis(if signal.playing.load(Ordering::Relaxed){15}else{100}));
+        if harmonic{
+            signal.available.store(audio.is_some(),Ordering::Relaxed);
+            signal.playing.store(signal.harmonic().active(),Ordering::Relaxed);
+        }
+        thread::sleep(Duration::from_millis(if harmonic || signal.playing.load(Ordering::Relaxed){15}else{100}));
     }
 }
 

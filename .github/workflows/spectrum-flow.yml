@@ -1,7 +1,7 @@
 name: Spectrum Flow Windows checks
 on:
   push:
-    branches: ['labs/spectrum-flow']
+    branches: ['labs/spectrum-flow', 'labs/harmonic-windows']
   workflow_dispatch:
 permissions:
   contents: read

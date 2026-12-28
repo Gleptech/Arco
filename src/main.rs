@@ -1,5 +1,6 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
+mod harmonic;
 mod spectrum;
 mod spectrum_audio;
 mod spectrum_math;
@@ -3219,6 +3220,8 @@ unsafe extern "system" fn settings_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LP
             0
         }
         WM_POWERBROADCAST => {
+            if wp==4{spectrum::sleep(hwnd,true);}
+            else if wp==7||wp==18{spectrum::sleep(hwnd,false);}
             poll_battery(hwnd);
             1
         }

@@ -1,0 +1,50 @@
+# Harmonic on Windows — experimental Mac-source port
+
+Based on the user-provided Arco-Mac-Source.zip, especially HarmonicAscent.swift and
+HarmonicAudio.swift. This branch starts from Windows Spectrum Flow commit 04d9c70.
+No main/public branch changes. Existing Polar Echo, Classic Polar, Rainbow, Ambient
+Breath, Writing glow, per-display rounded corners, and privacy features remain.
+ 
+## Run
+```powershell
+cd C:\Development\Arco-Spectrum
+git fetch origin
+git switch --track origin/labs/harmonic-windows
+cargo test --locked
+cargo build --locked --release
+Get-Process arco -ErrorAction SilentlyContinue | Stop-Process -Force
+.\target\release\arco.exe
+```
+
+Right-click Arco in the notification area, Spectrum Flow > Harmonic Intelligence
+or Harmonic Ascent. The shortcuts select the mode and enable music response.
+Open Spectrum Flow settings to change visual style, placement and parameters.
+Existing saved style is preserved; a new config starts with Intelligence selected,
+but the audio feature is disabled until explicitly enabled.
+
+Source defaults transferred from Mac: bottom placement, 2 logical px inset, 7
+logical px bloom, 40% intensity, Adaptive profile, 45% responsiveness, 75% side
+reach, 65% diffusion, Both bass travel. Top is selectable. The existing Windows
+corner radius is reused per monitor; Windows DPI determines scaling. The Mac
+source stores different top/bottom radii; Windows has one radius per display.
+ 
+Intelligence copies the source's current-audio swell, color phase, onset bounce,
+1.6 s quadratic activation front, 2.2 s inward bloom/echo, 200 ms activation and
+600 ms release time constants. Ascent copies the white, genuine bass-onset pulse
+fields and side/across modes. No fabricated rhythm. The user's archive actually
+evaluates a symmetrical signed-distance field for the activation, rather than an
+independent right-to-left sweep. The port follows the code, not older descriptions.
+
+Mac Core Audio is replaced by WASAPI default-render-endpoint loopback; the Mac
+modes gate on non-silent fresh PCM, rather than Windows media-session metadata.
+Other Windows modes keep the original media-session detection. No PCM is retained,
+stored, transmitted, or replayed. Old six-band controls are for the original modes.
+Windows settings preserve audio enablement across launches (as previously); Mac
+audio enablement is session-only. Disable Music response to release capture.
+Lock and sleep clear the visual state; Windows animation accessibility setting
+disables transient travel. Ambient Breath/typing resume when Mac music winds down.
+
+Tests cover filter separation, authentic bass onset detection, geometry joins,
+activation/release, premultiplied alpha, and saved options migration. CI runs the
+Windows tests and release build. Actual frame appearance, audio-device transitions,
+DPI, multi-monitor, fullscreen and overlay latency need visual testing on a PC.
