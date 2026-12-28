@@ -256,8 +256,8 @@ impl Meter {
 
 #[derive(Clone,Copy,PartialEq,Eq,Debug)]
 pub struct Settings {pub top:bool,pub inset:u8,pub bloom:u8,pub travel:u8,pub intensity:u8,
-    pub profile:u8,pub responsiveness:u8,pub side_reach:u8,pub diffusion:u8,pub bass_awakening:bool,pub edge_dissolve:u8,pub bass_threshold:u8,pub saturation:u8}
-impl Default for Settings {fn default()->Self{Self{top:false,inset:2,bloom:7,travel:2,intensity:40,profile:1,responsiveness:45,side_reach:75,diffusion:65,bass_awakening:true,edge_dissolve:75,bass_threshold:60,saturation:100}}}
+    pub profile:u8,pub responsiveness:u8,pub side_reach:u8,pub diffusion:u8,pub bass_awakening:bool,pub edge_dissolve:u8,pub bass_threshold:u8,pub saturation:u8,pub chromatic:u8}
+impl Default for Settings {fn default()->Self{Self{top:false,inset:2,bloom:7,travel:2,intensity:40,profile:1,responsiveness:45,side_reach:75,diffusion:65,bass_awakening:true,edge_dissolve:75,bass_threshold:60,saturation:100,chromatic:0}}}
 impl Settings {
     fn gain(self)->f64{[0.78,1.0,1.18][self.profile.min(2) as usize]}
     fn brightness(self)->f64{[0.68,0.86,1.0][self.profile.min(2) as usize]}
@@ -340,7 +340,7 @@ impl Intelligence{
 pub struct Geometry {pub width:f64,pub height:f64,pub radius:f64,pub inset:f64,pub bloom:f64,pub top:bool,pub far:f64,pub softness:f64}
 #[derive(Clone,Copy,Default)]
 pub struct Pixel {index:usize,fraction:f32,opacity:f32,bleed:f32,
-    loop_along:f32,loop_opacity:f32,loop_bleed:f32}
+    loop_along:f32,loop_opacity:f32,loop_bleed:f32,inward:f32,loop_inward:f32}
 impl Pixel{
     pub fn steady_index(self)->Option<usize>{
         (self.opacity>0.0||self.bleed>0.0).then_some(self.index)
@@ -366,7 +366,11 @@ impl Geometry{
         (2.0*self.horizontal()+2.0*self.half_arc()+(self.height-2.0*self.radius).max(0.0)).max(1.0)
     }
     fn loop_ratio(self)->f64{self.loop_length()/(self.horizontal()+self.vertical())}
+    #[cfg(test)]
     fn project(self,x:f64,y:f64)->Option<(f64,f64,f64)>{
+        self.project_field(x,y).map(|(s,p,b,_)|(s,p,b))
+    }
+    fn project_field(self,x:f64,y:f64)->Option<(f64,f64,f64,f64)>{
         let radius=self.radius;
         let support=self.inset+self.bloom+self.feather();
         let dx=x-radius;let dy=y-radius;
@@ -406,7 +410,7 @@ impl Geometry{
         let t=unit(inward.max(0.0)/(half+self.feather()));
         let ramp=ease((inward+half)/half);
         let bleed=(-2.4*t*t).exp()*(1.0-ease(t))*ramp;
-        Some((s,profile,bleed))
+        Some((s,profile,bleed,inward))
     }
     pub fn sample(self,x:f64,y:f64)->Pixel{
         let x=x.min(self.width-x);let y=if self.top{y}else{self.height-y};
@@ -414,11 +418,11 @@ impl Geometry{
         // Preserve the old anchor field and its physical opposite-edge margin.
         // Unlike that field, the transient can continue over the opposite corners.
         if y<self.height-self.far{
-            if let Some((s,profile,bleed))=self.project(x,y){
+            if let Some((s,profile,bleed,inward))=self.project_field(x,y){
                 let loc=(s.clamp(-self.horizontal(),self.vertical())+self.horizontal())*(self.samples()-1) as f64/(self.horizontal()+self.vertical());
                 let i=(loc.floor() as usize).min(self.samples()-2);
                 pixel.index=i;pixel.fraction=unit(loc-i as f64) as f32;
-                pixel.opacity=profile as f32;pixel.bleed=bleed as f32;
+                pixel.opacity=profile as f32;pixel.bleed=bleed as f32;pixel.inward=inward as f32;
             }
         }
         // Mirror the exact same rounded field about the side midpoint. The
@@ -426,11 +430,11 @@ impl Geometry{
         // each adjacent corner, along each side, around the opposite
         // corner and into the opposite center. No overlapping alpha layers.
         let opposite=y>self.height*0.5;let near_y=if opposite{self.height-y}else{y};
-        if let Some((s,profile,bleed))=self.project(x,near_y){
+        if let Some((s,profile,bleed,inward))=self.project_field(x,near_y){
             let d=self.horizontal()+s;
             let distance=if opposite{self.loop_length()-d}else{d};
             pixel.loop_along=(distance.clamp(0.0,self.loop_length())/(self.horizontal()+self.vertical())) as f32;
-            pixel.loop_opacity=profile as f32;pixel.loop_bleed=bleed as f32;
+            pixel.loop_opacity=profile as f32;pixel.loop_bleed=bleed as f32;pixel.loop_inward=inward as f32;
         }
         pixel
     }
@@ -882,11 +886,13 @@ impl Motion{
         Frame{values,color,bass_bloom,accent_bloom,surge:self.surge.and_then(|p|p.field(self.now,strength*self.mix*settings.brightness())),mix:if self.reduced{0.0}else{self.mix as f32},spread:self.spread as f32,
             loop_bloom:(envelope.bloom*self.mix*strength) as f32,loop_front:envelope.front as f32,
             loop_end:self.awakening_kind.target(g) as f32,loop_feather:self.awakening_kind.feather(g) as f32,
-            loop_ratio:g.loop_ratio() as f32,length:(horizontal+vertical) as f32,softness:g.softness as f32}
+            loop_ratio:g.loop_ratio() as f32,length:(horizontal+vertical) as f32,softness:g.softness as f32,
+            chromatic:if self.reduced{0.0}else{settings.chromatic.min(100) as f32/100.0*self.mix as f32},
+            chromatic_activity:(self.bass*0.36+self.mid*0.24+self.treble*0.30).clamp(0.0,1.0) as f32,chromatic_width:(g.bloom*0.5).max(1.0) as f32}
     }
 }
 pub struct Frame{surge:Option<SurgeField>,values:Vec<f32>,color:Vec<[f32;3]>,bass_bloom:Vec<f32>,accent_bloom:Vec<f32>,mix:f32,spread:f32,
-    loop_bloom:f32,loop_front:f32,loop_end:f32,loop_feather:f32,loop_ratio:f32,length:f32,softness:f32}
+    loop_bloom:f32,loop_front:f32,loop_end:f32,loop_feather:f32,loop_ratio:f32,length:f32,softness:f32,chromatic:f32,chromatic_activity:f32,chromatic_width:f32}
 impl Frame{
     // The opposite band is not rasterized every steady frame when it has
     // no remaining light. The same check also cheaply hides unused sides.
@@ -894,15 +900,35 @@ impl Frame{
         self.surge.is_some() || self.loop_bloom>0.0001 || (first_steady<self.values.len()&&
             (self.values[first_steady..].iter().any(|v|*v>0.0001)||self.bass_bloom[first_steady..].iter().any(|v|*v>0.0001)))
     }
+    // Optical channel separation in the glow itself, not the desktop.
+    // Preserve the original alpha and feather support exactly.
+    fn chromatic_pixel(&self,pixel:[u8;4],inward:f32,accent:f32)->[u8;4]{
+        let power=self.chromatic*(self.chromatic_activity+accent).clamp(0.0,1.0);
+        if power<=0.0001||pixel[3]==0{return pixel}
+        let x=(inward/self.chromatic_width).clamp(-8.0,8.0);
+        let offset=1.45*power;
+        let lobe=|d:f32|1.0/(1.0+d*d);
+        // BGRA: blue moves inward, red outward, green remains on the core.
+        let bands=[lobe(x-offset),lobe(x),lobe(x+offset)];
+        let peak=bands[0].max(bands[1]).max(bands[2]).max(0.0001);
+        let mut out=pixel;
+        let blend=(power*0.85).min(0.85);
+        for i in 0..3{
+            let target=pixel[3] as f32*(0.12+0.88*bands[i]/peak);
+            out[i]=(pixel[i] as f32*(1.0-blend)+target*blend).round().clamp(0.0,pixel[3] as f32) as u8;
+        }
+        out
+    }
     pub fn pixel(&self,p:Pixel)->[u8;4]{
         let base_present=p.opacity>0.0||p.bleed>0.0;
         let loop_present=(self.loop_bloom>0.0||self.surge.is_some())&&(p.loop_opacity>0.0||p.loop_bleed>0.0);
         if !base_present&&!loop_present{return [0;4]}
         let interp=|v:&[f32]|v[p.index]+(v[p.index+1]-v[p.index])*p.fraction;
         let smooth=|x:f32|{let x=x.clamp(0.0,1.0);x*x*(3.0-2.0*x)};
-        let mut base=0.0;let mut local=0.0;
+        let mut base=0.0;let mut local=0.0;let mut chromatic_accent=0.0;
         if base_present{
             let beat=interp(&self.bass_bloom);let v=interp(&self.values);
+            if self.chromatic>0.0{chromatic_accent=beat*3.8+interp(&self.accent_bloom)*2.8;}
             let flow=(v*2.0).clamp(0.0,1.0);
             let along=(p.index as f32+p.fraction)/(self.values.len()-1) as f32;
             let front=(self.spread*1.3-along+0.12)/0.24;
@@ -942,7 +968,7 @@ impl Frame{
             let c=|i:usize|{
                 let c=self.color[p.index][i]+(self.color[p.index+1][i]-self.color[p.index][i])*p.fraction;
                 (a as f32*(1.0-tint+tint*c)).round().clamp(0.0,a as f32) as u8};
-            return [c(2),c(1),c(0),a];
+            return self.chromatic_pixel([c(2),c(1),c(0),a],p.inward,chromatic_accent);
         }
         let loop_loc=(p.loop_along/self.loop_ratio).clamp(0.0,1.0)*(self.color.len()-1) as f32;
         let li=(loop_loc.floor() as usize).min(self.color.len()-2);
@@ -952,7 +978,7 @@ impl Frame{
             let ring=self.color[li][i]+(self.color[li+1][i]-self.color[li][i])*lf;
             let c=old*(1.0-share)+ring*share;
             (a as f32*(1.0-tint+tint*c)).round().clamp(0.0,a as f32) as u8};
-        [c(2),c(1),c(0),a] // Windows DIB BGRA
+        self.chromatic_pixel([c(2),c(1),c(0),a],p.inward*(1.0-share)+p.loop_inward*share,chromatic_accent+transient*2.8) // Windows DIB BGRA
     }
 }
 
@@ -1440,6 +1466,34 @@ mod tests{
             changed|=a!=c;
         }
         assert!(changed);
+    }
+
+    #[test]fn chromatic_resonance_preserves_alpha_and_respects_off(){
+        let settings=Settings::default();
+        let g=Geometry::new(1920.0,1080.0,25.0,settings);
+        let mut m=Motion::default();
+        for _ in 0..180{
+            m.advance(Reading{timestamp:Some(Instant::now()),rms:0.1,bass:0.8,mid:0.6,treble:0.5,..Reading::default()},1.0/60.0,true,settings,false);
+        }
+        let normal=m.frame(g,settings);
+        let active=m.frame(g,Settings{chromatic:100,..settings});
+        let mut changed=false;
+        for x in (0..1000).step_by(5){for d in 0..50{
+            let p=g.sample(x as f64,g.height-d as f64);
+            let a=normal.pixel(p);let b=active.pixel(p);
+            assert_eq!(a[3],b[3]);
+            assert!(b[..3].iter().all(|&v|v<=b[3]));
+            changed|=a!=b;
+        }}
+        assert!(changed);
+        let neutral=[100,100,100,128];
+        assert_eq!(normal.chromatic_pixel(neutral,3.0,1.0),neutral);
+        let outer=active.chromatic_pixel(neutral,-3.0,1.0);
+        let inner=active.chromatic_pixel(neutral,3.0,1.0);
+        assert!(outer[2]>outer[0]&&inner[0]>inner[2]);
+        m.reduced=true;
+        let reduced=m.frame(g,Settings{chromatic:100,..settings});
+        assert_eq!(reduced.chromatic_pixel(neutral,3.0,1.0),neutral);
     }
 
     #[test]fn startup_variations_keep_speed_and_cycle_only_on_activation(){
