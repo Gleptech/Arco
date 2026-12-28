@@ -177,3 +177,13 @@ opposite edge. There is no second discrete event, no threshold change
 and no change to the full-screen awakening, independent mids/highs,
 six-second sustained energy settle, or saved settings. Reduced Motion
 and the Bass activation wave option retain their existing behavior.
+
+## Color saturation
+
+Spectrum Flow's Harmonic controls now feature a live Saturation slider from
+0–200%. Zero produces a neutral grayscale glow; 100% retains the exact original
+palette and is the migration/reset default; higher values increase chroma with
+gamut clamping. The slider affects every Harmonic palette render, including
+the startup, bass and steady states, without changing the opacity envelope,
+intensity, geometry, movement or audio detection. The value is saved as an
+optional trailing field; existing configurations preserve all prior settings.

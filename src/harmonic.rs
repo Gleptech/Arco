@@ -5,6 +5,14 @@ use std::time::Instant;
 
 fn unit(v: f64) -> f64 { v.clamp(0.0, 1.0) }
 fn ease(v: f64) -> f64 { let t=unit(v); t*t*(3.0-2.0*t) }
+// Palette-only chroma control. Neutral 100 preserves the original colors
+// bit for bit; opacity, motion, and the premultiplied alpha field are unchanged.
+fn saturate(rgb:[f32;3],amount:u8)->[f32;3]{
+    if amount==100{return rgb}
+    let gray=rgb[0]*0.2126+rgb[1]*0.7152+rgb[2]*0.0722;
+    let gain=amount.min(200) as f32/100.0;
+    rgb.map(|c|(gray+(c-gray)*gain).clamp(0.0,1.0))
+}
 fn approach(old:f64,target:f64,dt:f64,tau:f64)->f64 { old+(target-old)*(1.0-(-dt/tau).exp()) }
 
 #[derive(Clone,Copy,Default,Debug)]
@@ -167,8 +175,8 @@ impl Meter {
 
 #[derive(Clone,Copy,PartialEq,Eq,Debug)]
 pub struct Settings {pub top:bool,pub inset:u8,pub bloom:u8,pub travel:u8,pub intensity:u8,
-    pub profile:u8,pub responsiveness:u8,pub side_reach:u8,pub diffusion:u8,pub bass_awakening:bool,pub edge_dissolve:u8,pub bass_threshold:u8}
-impl Default for Settings {fn default()->Self{Self{top:false,inset:2,bloom:7,travel:2,intensity:40,profile:1,responsiveness:45,side_reach:75,diffusion:65,bass_awakening:true,edge_dissolve:75,bass_threshold:60}}}
+    pub profile:u8,pub responsiveness:u8,pub side_reach:u8,pub diffusion:u8,pub bass_awakening:bool,pub edge_dissolve:u8,pub bass_threshold:u8,pub saturation:u8}
+impl Default for Settings {fn default()->Self{Self{top:false,inset:2,bloom:7,travel:2,intensity:40,profile:1,responsiveness:45,side_reach:75,diffusion:65,bass_awakening:true,edge_dissolve:75,bass_threshold:60,saturation:100}}}
 impl Settings {
     fn gain(self)->f64{[0.78,1.0,1.18][self.profile.min(2) as usize]}
     fn brightness(self)->f64{[0.68,0.86,1.0][self.profile.min(2) as usize]}
@@ -664,7 +672,7 @@ impl Motion{
             values.push((strength*(legacy*(1.0-self.mix)+adaptive*self.mix)).min(0.88) as f32);
             bass_bloom.push((beat*strength*self.mix*settings.brightness()) as f32);
             let t=i as f32/(g.samples()-1) as f32*9.42-self.color_phase as f32;
-            color.push([0.72+0.28*t.cos(),0.58+0.26*(t+2.2).cos(),0.78+0.22*(t-2.1).cos()]);
+            color.push(saturate([0.72+0.28*t.cos(),0.58+0.26*(t+2.2).cos(),0.78+0.22*(t-2.1).cos()],settings.saturation));
         }
         Frame{values,color,bass_bloom,mix:if self.reduced{0.0}else{self.mix as f32},spread:self.spread as f32,
             loop_bloom:(envelope.bloom*self.mix*strength) as f32,loop_front:envelope.front as f32,
@@ -1134,6 +1142,37 @@ mod tests{
         assert!(m.bass_awakenings.is_empty());
         assert_eq!(m.energy_reach.boost(),0.0); // isolated hit still cannot hold the side extension
         assert_eq!(settings.side_reach,15);
+    }
+
+    #[test]fn saturation_changes_only_palette_chroma(){
+        let rgb=[0.8,0.45,0.65];
+        assert_eq!(saturate(rgb,100),rgb);
+        let neutral=saturate(rgb,0);
+        assert_eq!(neutral[0],neutral[1]);assert_eq!(neutral[1],neutral[2]);
+        let vivid=saturate(rgb,200);
+        assert!(vivid[0]-vivid[1]>rgb[0]-rgb[1]);
+        let settings=Settings::default();
+        let g=Geometry::new(1920.0,1080.0,25.0,settings);
+        let mut m=Motion::default();
+        for _ in 0..180{
+            m.advance(Reading{timestamp:Some(Instant::now()),rms:0.1,bass:0.6,mid:0.4,treble:0.3,..Reading::default()},
+                1.0/60.0,true,settings,false);
+        }
+        let normal=m.frame(g,settings);
+        let gray=m.frame(g,Settings{saturation:0,..settings});
+        let vivid=m.frame(g,Settings{saturation:200,..settings});
+        assert_eq!(normal.values,gray.values);assert_eq!(normal.values,vivid.values);
+        assert_eq!(normal.bass_bloom,vivid.bass_bloom);
+        let mut changed=false;
+        for x in (10..1910).step_by(5){
+            let p=g.sample(x as f64,g.height-g.center());
+            let (a,b,c)=(normal.pixel(p),gray.pixel(p),vivid.pixel(p));
+            assert_eq!(a[3],b[3]);assert_eq!(a[3],c[3]);
+            assert_eq!(b[0],b[1]);assert_eq!(b[1],b[2]);
+            assert!(c[..3].iter().all(|v|*v<=c[3]));
+            changed|=a!=c;
+        }
+        assert!(changed);
     }
 
 }
