@@ -1,11 +1,90 @@
 // Native Windows backing-pixel adapter for the Mac Harmonic contour.
 use super::*;
-use crate::harmonic::{Geometry, Motion, Pixel, Reading, Settings, tile_rects};
+use crate::harmonic::{Geometry, Motion, Pixel, Reading, Settings, Frame, tile_rects};
 
 // Diagnostics-only helpers: retain the existing narrow raster tiles, then
 // either present them normally or copy their exact BGRA pixels into one DIB.
-struct Tile{surface:Surface,lookup:Vec<Pixel>,first_steady:usize,rendered:bool}
-struct Display{monitor:MonitorRect,geometry:Geometry,scale:f64,tiles:Vec<Tile>,unified:Option<Surface>}
+// Half-resolution-style sampling on a single global DIP-aligned grid.
+// Each strip has enough neighboring input for the same Gaussian convolution
+// at a join as if the whole monitor had been rendered into one image.
+const HALO_STEP:i32=3;
+type LinearPixel=[f32;4];
+fn gaussian_weights(sigma:f64)->Vec<f32>{
+    let r=(3.0*sigma).ceil().max(1.0) as i32;
+    let mut k:Vec<f32>=(-r..=r).map(|x|(-0.5*(x as f64/sigma).powi(2)).exp() as f32).collect();
+    let sum=k.iter().sum::<f32>();for v in &mut k{*v/=sum;}k
+}
+fn gaussian_passes(input:&[LinearPixel],temp:&mut [LinearPixel],out:&mut [LinearPixel],w:usize,h:usize,k:&[f32]){
+    let r=k.len()/2;
+    // Only valid, padded output cells are used by the reconstruction.
+    for y in 0..h{for x in r..w-r{
+        let mut v=[0.;4];
+        for (j,&a) in k.iter().enumerate(){
+            let p=input[y*w+x-r+j];
+            for c in 0..4{v[c]+=p[c]*a;}
+        }
+        temp[y*w+x]=v;
+    }}
+    for y in r..h-r{for x in r..w-r{
+        let mut v=[0.;4];
+        for (j,&a) in k.iter().enumerate(){
+            let p=temp[(y-r+j)*w+x];
+            for c in 0..4{v[c]+=p[c]*a;}
+        }
+        out[y*w+x]=v;
+    }}
+}
+fn mix_halo(core:[u8;4],blur:LinearPixel,sharp:f32)->[u8;4]{
+    if sharp>=1.0{return core}
+    let mut out=[0;4];
+    for c in 0..4{
+        out[c]=(core[c] as f32*sharp+blur[c]*(1.0-sharp)).round().clamp(0.0,255.0) as u8;
+    }
+    for c in 0..3{out[c]=out[c].min(out[3]);}out
+}
+struct HaloGrid{x0:i32,y0:i32,w:usize,h:usize,lookup:Vec<Pixel>,input:Vec<LinearPixel>,temp:Vec<LinearPixel>,out:Vec<LinearPixel>}
+impl HaloGrid{
+    fn new(g:Geometry,scale:f64,rect:(i32,i32,i32,i32),radius:i32,screen_w:i32,screen_h:i32)->Self{
+        let (x,y,w,h)=rect;
+        let x0=x.div_euclid(HALO_STEP)-radius-1;let y0=y.div_euclid(HALO_STEP)-radius-1;
+        let x1=(x+w-1).div_euclid(HALO_STEP)+radius+2;
+        let y1=(y+h-1).div_euclid(HALO_STEP)+radius+2;
+        let w=(x1-x0+1) as usize;let h=(y1-y0+1) as usize;
+        let mut lookup=Vec::with_capacity(w*h);
+        for gy in y0..=y1{for gx in x0..=x1{
+            let px=gx*HALO_STEP;let py=gy*HALO_STEP;
+            lookup.push(if px>=0&&px<screen_w&&py>=0&&py<screen_h{
+                g.sample((px as f64+0.5)/scale,(py as f64+0.5)/scale)
+            }else{Pixel::default()});
+        }}
+        Self{x0,y0,w,h,lookup,input:vec![[0.;4];w*h],temp:vec![[0.;4];w*h],out:vec![[0.;4];w*h]}
+    }
+    fn raster(&mut self,frame:&Frame,k:&[f32]){
+        for (p,&s) in self.input.iter_mut().zip(&self.lookup){*p=frame.pixel(s).map(|v|v as f32);}
+        gaussian_passes(&self.input,&mut self.temp,&mut self.out,self.w,self.h,k);
+    }
+    fn at(&self,x:i32,y:i32)->LinearPixel{
+        let gx=(x.div_euclid(HALO_STEP)-self.x0) as usize;
+        let gy=(y.div_euclid(HALO_STEP)-self.y0) as usize;
+        let fx=x.rem_euclid(HALO_STEP) as f32/HALO_STEP as f32;
+        let fy=y.rem_euclid(HALO_STEP) as f32/HALO_STEP as f32;
+        let i=gy*self.w+gx;
+        std::array::from_fn(|c|{
+            let a=self.out[i][c]*(1.0-fx)+self.out[i+1][c]*fx;
+            let b=self.out[i+self.w][c]*(1.0-fx)+self.out[i+self.w+1][c]*fx;
+            a*(1.0-fy)+b*fy
+        })
+    }
+}
+fn padded_tile_rects(g:Geometry,w:i32,h:i32,scale:f64,pad:i32)->[(i32,i32,i32,i32);4]{
+    let original=tile_rects(g,w,h,scale);
+    let depth=(original[0].3+pad).min(h/2);let wide=(original[1].2+pad).min(w/2);
+    let center=(w-2*wide).max(0);
+    [(wide,if g.top{0}else{h-depth},center,depth),(0,0,wide,h),
+        (w-wide,0,wide,h),(wide,if g.top{h-depth}else{0},center,depth)]
+}
+struct Tile{surface:Surface,lookup:Vec<Pixel>,first_steady:usize,rendered:bool,halo:HaloGrid}
+struct Display{monitor:MonitorRect,geometry:Geometry,scale:f64,tiles:Vec<Tile>,unified:Option<Surface>,kernel:Vec<f32>}
 unsafe fn present(s:&mut Surface,m:&MonitorRect,corner:HWND)->bool{
     let dst=POINT{x:m.left+s.x,y:m.top+s.y};let src=POINT{x:0,y:0};
     let size=SIZE{cx:s.w,cy:s.h};
@@ -45,7 +124,11 @@ fn alpha_bitmap(width:usize,height:usize,alpha:&[u8])->Vec<u8>{
 }
 impl Display{
     unsafe fn new(m:&MonitorRect,g:Geometry,scale:f64)->Self{
-        let rects=tile_rects(g,m.width,m.height,scale);
+        // 3.5–6.5 DIP sigma; transparency beyond the old feather is
+        // included in the backing surfaces, never abruptly clipped.
+        let kernel=gaussian_weights((3.5+3.0*g.softness)*scale/HALO_STEP as f64);
+        let kr=(kernel.len()/2) as i32;
+        let rects=padded_tile_rects(g,m.width,m.height,scale,(kr+2)*HALO_STEP);
         let mut tiles=Vec::new();
         for (x,y,w,h) in rects{
             if w<=0||h<=0||w as i64*h as i64>=1_500_000{continue}
@@ -54,11 +137,12 @@ impl Display{
                 for row in 0..h{for col in 0..w{
                     lookup.push(g.sample((x as f64+col as f64+0.5)/scale,(y as f64+row as f64+0.5)/scale));
                 }}
-                let first_steady=lookup.iter().filter_map(|p|p.steady_index()).min().unwrap_or(usize::MAX);
-                tiles.push(Tile{surface,lookup,first_steady,rendered:false});
+                let halo=HaloGrid::new(g,scale,(x,y,w,h),kr,m.width,m.height);
+                let first_steady=lookup.iter().chain(halo.lookup.iter()).filter_map(|p|p.steady_index()).min().unwrap_or(usize::MAX);
+                tiles.push(Tile{surface,lookup,first_steady,rendered:false,halo});
             }
         }
-        Self{monitor:m.clone(),geometry:g,scale,tiles,unified:None}
+        Self{monitor:m.clone(),geometry:g,scale,tiles,unified:None,kernel}
     }
     unsafe fn raster(&mut self,motion:&Motion,settings:Settings){
         let frame=motion.frame(self.geometry,settings);
@@ -67,8 +151,15 @@ impl Display{
             tile.rendered=false;
             if !frame.tile_visible(tile.first_steady){continue}
             let pixels=std::slice::from_raw_parts_mut(s.bits,s.w as usize*s.h as usize*4);
-            for (p,lookup) in pixels.chunks_exact_mut(4).zip(&tile.lookup){
-                let rgba=frame.pixel(*lookup);tile.rendered|=rgba[3]>0;p.copy_from_slice(&rgba);
+            tile.halo.raster(&frame,&self.kernel);
+            for (i,(p,lookup)) in pixels.chunks_exact_mut(4).zip(&tile.lookup).enumerate(){
+                let rgba=frame.pixel(*lookup);
+                let sharp=lookup.sharp_weight();
+                let result=if sharp>=1.0{rgba}else{
+                    let x=s.x+(i%s.w as usize) as i32;let y=s.y+(i/s.w as usize) as i32;
+                    mix_halo(rgba,tile.halo.at(x,y),sharp)
+                };
+                tile.rendered|=result[3]>0;p.copy_from_slice(&result);
             }
         }
     }
@@ -218,6 +309,38 @@ impl Renderer{
 #[cfg(test)]
 mod diagnostics_tests{
     use super::*;
+    #[test]fn continuous_blur_kernel_preserves_energy_and_core(){
+        let k=gaussian_weights(2.0);
+        assert!((k.iter().sum::<f32>()-1.0).abs()<1e-6);
+        assert_eq!(k,k.iter().rev().copied().collect::<Vec<_>>());
+        let w=41;let h=41;let mut src=vec![[0.;4];w*h];
+        src[20*w+20]=[40.,60.,80.,100.];
+        let mut tmp=vec![[0.;4];w*h];let mut out=tmp.clone();
+        gaussian_passes(&src,&mut tmp,&mut out,w,h,&k);
+        assert!((out.iter().map(|p|p[3]).sum::<f32>()-100.0).abs()<0.001);
+        assert!((out[20*w+18][3]-out[18*w+20][3]).abs()<1e-6);
+        assert_eq!(mix_halo([4,8,12,20],[90.,80.,70.,100.],1.),[4,8,12,20]);
+        assert_eq!(mix_halo([0;4],[5.,6.,7.,8.],0.),[5,6,7,8]);
+    }
+    #[test]fn continuous_blur_padded_tiles_share_identical_global_samples(){
+        let g=Geometry::new(1920.,1080.,28.,Settings::default());
+        let k=gaussian_weights(2.0);let r=(k.len()/2) as i32;
+        let mut a=HaloGrid::new(g,1.,(0,0,101,100),r,1920,1080);
+        let mut b=HaloGrid::new(g,1.,(101,0,100,100),r,1920,1080);
+        // Populate both padding areas from the exact same nonuniform field.
+        for t in [&mut a,&mut b]{
+            for y in 0..t.h{for x in 0..t.w{
+                let gx=t.x0+x as i32;let gy=t.y0+y as i32;
+                let v=((gx*gx+gy*gy).rem_euclid(81)) as f32;
+                t.input[y*t.w+x]=[v,v,v,v];
+            }}
+            gaussian_passes(&t.input,&mut t.temp,&mut t.out,t.w,t.h,&k);
+        }
+        for y in 5..95{
+            assert_eq!(a.at(100,y),b.at(100,y));
+            assert_eq!(a.at(101,y),b.at(101,y));
+        }
+    }
     #[test]fn diagnostic_bgra_blit_keeps_exact_pixels_and_bounds(){
         let mut dst=vec![0;4*3*4];
         let src=[1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,16];
