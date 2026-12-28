@@ -283,7 +283,7 @@ pub unsafe fn poll(hwnd:HWND){
         if s.wants_render()&&!before&&s.layers.is_empty(){s.last=Instant::now();}
     });
     if active(){start_motion_clock(hwnd);}
-    if options().style.harmonic(){invalidate_panel();}
+    if options().style.harmonic()&&!UI_MOVING.with(Cell::get){invalidate_panel();}
 }
 pub fn active()->bool{
     STATE.with(|s|{let s=s.borrow();!s.locked&&!s.sleeping&&(s.wants_render()||s.harmonic.visible()||s.layers.iter().any(|l|l.transition.progress>0.||l.transition.target))})
@@ -300,7 +300,8 @@ pub unsafe fn tick(){
                 // Breath resumes as soon as the Mac music release finishes.
                 if !s.layers.is_empty(){s.clear_light();}
                 let opts=s.opts;let reduced=s.reduced;
-                s.harmonic.tick(reading,opts.style==Style::Intelligence,opts.harmonic,reduced);
+                let interactive=UI_MOVING.with(Cell::get)||PANEL_DRAG.with(|p|p.get().is_some());
+                s.harmonic.tick(reading,opts.style==Style::Intelligence,opts.harmonic,reduced,interactive);
                 s.last=now;
                 return
             }
@@ -490,7 +491,9 @@ thread_local!{
     static PANEL_OWNER:Cell<HWND>=Cell::new(ptr::null_mut());
     static PANEL_FOCUS:Cell<usize>=const{Cell::new(0)};
     static PANEL_DRAG:Cell<Option<usize>>=const{Cell::new(None)};
+    static UI_MOVING:Cell<bool>=const{Cell::new(false)};
 }
+pub fn set_window_moving(moving:bool){UI_MOVING.with(|v|v.set(moving));}
 fn row_rect(i:usize)->DipRect{
     match i{
         0..=2=>DipRect::new(18,78+i as i32*37,484,34),
@@ -592,6 +595,8 @@ unsafe fn panel_xy(hwnd:HWND,lp:LPARAM)->(i32,i32){
 }
 unsafe extern "system" fn panel_proc(hwnd:HWND,msg:u32,wp:WPARAM,lp:LPARAM)->LRESULT{
     match msg{
+        windows_sys::Win32::UI::WindowsAndMessaging::WM_ENTERSIZEMOVE=>{set_window_moving(true);0}
+        windows_sys::Win32::UI::WindowsAndMessaging::WM_EXITSIZEMOVE=>{set_window_moving(false);0}
         WM_ERASEBKGND=>1,
         WM_PAINT=>{paint_panel(hwnd);0}
         WM_CLOSE=>{save(options());DestroyWindow(hwnd);0}
