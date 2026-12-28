@@ -28,7 +28,7 @@ impl Setup{
         Self{owner,draft,page:0,focus:NEXT,drag:None,motion:Motion::default(),last:Instant::now(),
             elapsed:0.0,geometry:None,lookup:Vec::new(),backdrop:Vec::new(),image:vec![0;(PW*PH*4) as usize]}
     }
-    fn replay(&mut self){self.motion=Motion::default();self.elapsed=0.0;self.last=Instant::now();}
+    fn replay(&mut self){self.motion.restart();self.elapsed=0.0;self.last=Instant::now();}
     fn prepare(&mut self){
         // The live renderer's actual geometry and alpha kernel, at preview
         // dimensions. The background is a purely visual dark wallpaper.

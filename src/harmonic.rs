@@ -110,18 +110,18 @@ impl Default for AccentDetector{
 impl AccentDetector{
     fn detect(&mut self,raw:f64,rms:f64,high:bool,dt:f64,now:f64)->Option<f64>{
         let raw=if rms>0.0008&&raw.is_finite(){raw.max(0.0)}else{0.0};
-        let floor=if high{0.0015}else{0.0030};
-        let interval=if high{0.075}else{0.16};
-        let ratio=if high{0.12}else{0.18};
-        if raw<=self.peak*0.72{self.armed=true;self.peak=0.0;}
+        let floor=if high{0.0012}else{0.0025};
+        let interval=if high{0.065}else{0.12};
+        let ratio=if high{0.08}else{0.13};
+        if raw<=self.peak*0.82{self.armed=true;self.peak=0.0;}
         let rise=raw/self.previous.max(floor*0.5);
         let novelty=raw/self.baseline.max(floor*0.5);
         let mut impact=None;
-        if raw>=floor&&raw>=rms*ratio&&rise>=1.16&&novelty>=1.22
-            &&now-self.last>=interval&&(self.armed||raw>self.peak*1.50){
+        if raw>=floor&&raw>=rms*ratio&&rise>=1.10&&novelty>=1.14
+            &&now-self.last>=interval&&(self.armed||raw>self.peak*1.30){
             self.peak=raw;self.armed=false;self.last=now;
             impact=Some(unit(0.65*normalized(raw,if high{-60.0}else{-56.0},if high{-17.0}else{-15.0})
-                +0.35*unit((novelty-1.22)/1.5)));
+                +0.35*unit((novelty-1.14)/1.5)));
         }
         if !self.armed{self.peak=self.peak.max(raw);}
         self.previous=raw;self.baseline=approach(self.baseline,raw,dt,if high{0.32}else{0.55});
@@ -377,12 +377,30 @@ const ORIGINAL_BLOOM:f64=2.2;
 const LOOP_RELEASE:f64=0.60;
 const SIDE_SETTLE:f64=6.0;
 
+// The startup remains one continuous mirrored contour. Vary only how far
+// its front travels on each genuine activation, never on individual beats.
+#[derive(Clone,Copy,Debug,PartialEq,Eq)]
+enum AwakeningKind{Perimeter,Midpoint,HighSides}
+impl AwakeningKind{
+    fn next(self)->Self{match self{Self::Perimeter=>Self::Midpoint,Self::Midpoint=>Self::HighSides,Self::HighSides=>Self::Perimeter}}
+    fn target(self,g:Geometry)->f64{
+        if self==Self::Perimeter{return g.loop_ratio()}
+        let fraction=if self==Self::Midpoint{0.46}else{0.78};
+        (g.horizontal()+g.half_arc()+(g.height-2.0*g.radius).max(0.0)*fraction)/(g.horizontal()+g.vertical())
+    }
+    fn feather(self,g:Geometry)->f64{
+        if self==Self::Perimeter{0.0}else{((g.height-2.0*g.radius).max(1.0)*0.15/(g.horizontal()+g.vertical())).max(0.001)}
+    }
+}
+
 #[derive(Clone,Copy,Debug)]
 struct AwakeningEnvelope{front:f64,bloom:f64,side_boost:f64}
 impl AwakeningEnvelope{
-    fn new(g:Geometry,age:Option<f64>,reduced:bool)->Self{
+    #[cfg(test)]
+    fn new(g:Geometry,age:Option<f64>,reduced:bool)->Self{Self::for_kind(g,age,reduced,AwakeningKind::Perimeter)}
+    fn for_kind(g:Geometry,age:Option<f64>,reduced:bool,kind:AwakeningKind)->Self{
         let Some(age)=age.filter(|_|!reduced) else{return Self{front:g.loop_ratio(),bloom:0.0,side_boost:0.0}};
-        let ratio=g.loop_ratio();
+        let ratio=kind.target(g);
         // Keep precisely the original quadratic front for every point on
         // the old path. Continue it, without a jump, through the far corners.
         let front=(age/ORIGINAL_SWEEP).powi(2).min(ratio);
@@ -437,18 +455,20 @@ impl EnergyReach{
 #[derive(Clone,Copy,Debug)]
 struct BandAccent{birth:f64,impact:f64,high:bool}
 impl BandAccent{
-    fn lifetime(self)->f64{if self.high{0.38}else{0.88}}
+    fn lifetime(self)->f64{if self.high{0.46}else{1.04}}
     fn level(self,now:f64,along:f64)->f64{
         let age=now-self.birth;let duration=self.lifetime();
         if age<0.0||age>=duration{return 0.0}
         let phase=ease(age/duration);
         let (front,width,attack,release)=if self.high{
-            (1.06-0.64*phase,0.085+0.045*phase,0.035,0.24)
+            (1.06-0.70*phase,0.105+0.060*phase,0.035,0.29)
         }else{
-            (0.18+0.92*phase,0.27+0.13*phase,0.12,0.42)
+            (0.18+0.92*phase,0.29+0.17*phase,0.11,0.48)
         };
         let lobe=(1.0-((along-front)/width).powi(2)).max(0.0).powi(2);
-        self.impact*lobe*ease(age/attack)*ease((duration-age)/release)
+        let echo_front=if self.high{front+0.18}else{front-0.30};
+        let echo=(1.0-((along-echo_front)/(width*0.83)).powi(2)).max(0.0).powi(2);
+        self.impact*unit(lobe+0.30*echo)*ease(age/attack)*ease((duration-age)/release)
     }
 }
 
@@ -504,11 +524,12 @@ impl BassAwakening{
 }
 
 pub struct Motion {pulses:Vec<Pulse>,bass_awakenings:Vec<BassAwakening>,accents:Vec<BandAccent>,accent_seen:[u64;2],energy_reach:EnergyReach,intelligence:Intelligence,seen:u64,adaptive_seen:u64,bass_hit_seen:u64,last_bass_wave:f64,bass:f64,mid:f64,treble:f64,
-    activation:f64,awakening_start:Option<f64>,now:f64,mix:f64,side_reach:f64,color_phase:f64,spread:f64,bloom:f64,reduced:bool,
+    activation:f64,awakening_start:Option<f64>,awakening_kind:AwakeningKind,next_awakening:AwakeningKind,now:f64,mix:f64,side_reach:f64,color_phase:f64,spread:f64,bloom:f64,reduced:bool,
     initialized:bool}
 impl Default for Motion{fn default()->Self{Self{pulses:vec![],bass_awakenings:vec![],accents:vec![],accent_seen:[0;2],energy_reach:EnergyReach::default(),intelligence:Intelligence::default(),seen:0,adaptive_seen:0,bass_hit_seen:0,last_bass_wave:-10.0,bass:0.0,mid:0.0,treble:0.0,
-    activation:0.0,awakening_start:None,now:0.0,mix:0.0,side_reach:0.75,color_phase:0.0,spread:1.0,bloom:0.0,reduced:false,initialized:false}}}
+    activation:0.0,awakening_start:None,awakening_kind:AwakeningKind::Perimeter,next_awakening:AwakeningKind::Perimeter,now:0.0,mix:0.0,side_reach:0.75,color_phase:0.0,spread:1.0,bloom:0.0,reduced:false,initialized:false}}}
 impl Motion{
+    pub fn restart(&mut self){let next=self.next_awakening;*self=Self::default();self.next_awakening=next;}
     pub fn visible(&self)->bool {self.activation>=0.001||!self.pulses.is_empty()||!self.intelligence.waves.is_empty()||!self.bass_awakenings.is_empty()||!self.accents.is_empty()}
     pub fn advance(&mut self,reading:Reading,dt:f64,intelligence:bool,settings:Settings,reduced:bool){
         let dt=dt.clamp(0.0,0.20);self.now+=dt;let now=self.now;
@@ -516,7 +537,13 @@ impl Motion{
         if !self.initialized{self.mix=if intelligence{1.0}else{0.0};self.side_reach=settings.side_reach as f64/100.0;self.initialized=true;}
         self.activation=if reduced{target}else{approach(self.activation,target,dt,if active{0.20}else{0.60})};
         if !active&&self.activation<0.03{self.awakening_start=None}
-        if active&&self.awakening_start.is_none(){self.awakening_start=Some(now)}
+        if active&&self.awakening_start.is_none(){
+            self.awakening_start=Some(now);
+            if intelligence&&!reduced{
+                self.awakening_kind=self.next_awakening;
+                self.next_awakening=self.next_awakening.next();
+            }else{self.awakening_kind=AwakeningKind::Perimeter;}
+        }
         let time=self.awakening_start.map(|t|(now-t).max(0.0)).unwrap_or(2.2);
         let progress=(time/1.6).min(1.0);
         self.spread=if reduced||!active{1.0}else{progress*progress};
@@ -586,7 +613,7 @@ impl Motion{
         let across_enabled=settings.travel!=0;let side_enabled=settings.travel!=1;
         let half=g.half_arc();let horizontal=g.horizontal();let vertical=g.vertical();
         let waves:Vec<Across>=if self.mix<0.999&&across_enabled&&!self.reduced {self.pulses.iter().filter_map(|p|p.across(self.now)).collect()}else{vec![]};
-        let envelope=AwakeningEnvelope::new(g,self.awakening_start.map(|t|(self.now-t).max(0.0)),self.reduced);
+        let envelope=AwakeningEnvelope::for_kind(g,self.awakening_start.map(|t|(self.now-t).max(0.0)),self.reduced,self.awakening_kind);
         let preferred_limit=half+(vertical-half).max(0.0)*self.side_reach;
         let side_limit=preferred_limit+(envelope.side_limit(g,self.side_reach)-preferred_limit)*self.mix;
         let fade_length=(side_limit*0.24).clamp(12.0,55.0+42.0*g.softness);
@@ -599,6 +626,7 @@ impl Motion{
         let energy_opacity=if energy_limit>preferred_limit+0.001{0.40*energy_boost*(1.0-envelope.side_boost)}else{0.0};
         let mut values=Vec::with_capacity(g.samples());let mut color=Vec::with_capacity(g.samples());
         let mut bass_bloom=Vec::with_capacity(g.samples());
+        let mut accent_bloom=Vec::with_capacity(g.samples());
         let length=horizontal+vertical;
         // The steady trace gets a modest residual feather. A strong bass
         // crest can overflow farther, toward the midpoint, while the tip
@@ -628,7 +656,7 @@ impl Motion{
             let allow=if enabled{1.0}else{1.0-ease(d/(half+10.0).max(1.0))};
             let local=(corner_bass*entry).max(detail*allow)*(if s>=0.0{far}else{1.0});
             let legacy=local.max(center_bass).max(across).max(side);
-            let mut adaptive=0.0;let mut beat=0.0;
+            let mut adaptive=0.0;let mut beat=0.0;let mut accent=0.0;
             if self.mix>0.001{
                 let old_exit=ease((side_limit-s)/settle_fade);
                 // Do not alter the full-perimeter startup: blend in this
@@ -664,23 +692,25 @@ impl Motion{
                         let i=a.high as usize;
                         levels[i]=levels[i].max(a.level(self.now,from_center));
                     }
-                    let accent=(0.18*levels[0]+0.12*levels[1]).min(0.24)*beat_exit;
+                    accent=(0.36*levels[0]+0.30*levels[1]).min(0.48)*beat_exit;
                     adaptive+=(1.0-adaptive)*accent;
                 }
                 adaptive*=settings.brightness();
             }
             values.push((strength*(legacy*(1.0-self.mix)+adaptive*self.mix)).min(0.88) as f32);
             bass_bloom.push((beat*strength*self.mix*settings.brightness()) as f32);
+            accent_bloom.push((accent*strength*self.mix*settings.brightness()) as f32);
             let t=i as f32/(g.samples()-1) as f32*9.42-self.color_phase as f32;
             color.push(saturate([0.72+0.28*t.cos(),0.58+0.26*(t+2.2).cos(),0.78+0.22*(t-2.1).cos()],settings.saturation));
         }
-        Frame{values,color,bass_bloom,mix:if self.reduced{0.0}else{self.mix as f32},spread:self.spread as f32,
+        Frame{values,color,bass_bloom,accent_bloom,mix:if self.reduced{0.0}else{self.mix as f32},spread:self.spread as f32,
             loop_bloom:(envelope.bloom*self.mix*strength) as f32,loop_front:envelope.front as f32,
+            loop_end:self.awakening_kind.target(g) as f32,loop_feather:self.awakening_kind.feather(g) as f32,
             loop_ratio:g.loop_ratio() as f32,length:(horizontal+vertical) as f32,softness:g.softness as f32}
     }
 }
-pub struct Frame{values:Vec<f32>,color:Vec<[f32;3]>,bass_bloom:Vec<f32>,mix:f32,spread:f32,
-    loop_bloom:f32,loop_front:f32,loop_ratio:f32,length:f32,softness:f32}
+pub struct Frame{values:Vec<f32>,color:Vec<[f32;3]>,bass_bloom:Vec<f32>,accent_bloom:Vec<f32>,mix:f32,spread:f32,
+    loop_bloom:f32,loop_front:f32,loop_end:f32,loop_feather:f32,loop_ratio:f32,length:f32,softness:f32}
 impl Frame{
     // The opposite band is not rasterized every steady frame when it has
     // no remaining light. The same check also cheaply hides unused sides.
@@ -705,7 +735,9 @@ impl Frame{
             let veil=v*p.bleed*(1.0-p.opacity)*(0.055+0.18*self.softness);
             base=(v*profile+veil)*reveal;
             // Same steady bass crest, same alpha headroom and timing.
-            local=(p.opacity*0.55+p.bleed*1.5)*beat*0.26*reveal;
+            let bass_local=(p.opacity*0.55+p.bleed*1.5)*beat*0.26;
+            let accent_local=(p.opacity*0.50+p.bleed*1.0)*interp(&self.accent_bloom)*0.38;
+            local=bass_local.max(accent_local)*reveal;
         }
         let mut transient=0.0;
         if loop_present{
@@ -713,7 +745,8 @@ impl Frame{
             let awakening=awakening_shape(p.loop_along,self.loop_front);
             // No fade at the opposite center; the fronts are one shared
             // field there and meet without double compositing or a seam.
-            transient=(p.loop_bleed+(p.loop_opacity+p.loop_bleed*1.5)*awakening)*self.loop_bloom*0.25*reveal;
+            let stop=if self.loop_feather>0.0{smooth((self.loop_end+self.loop_feather-p.loop_along)/self.loop_feather)}else{1.0};
+            transient=(p.loop_bleed+(p.loop_opacity+p.loop_bleed*1.5)*awakening)*self.loop_bloom*0.25*reveal*stop;
         }
         let joined=base+transient;
         let a=((joined+(1.0-joined.clamp(0.0,1.0))*local)*255.0).round().clamp(0.0,255.0) as u8;
@@ -1077,7 +1110,7 @@ mod tests{
         let accents=std::mem::take(&mut m.accents);
         let base=m.frame(g,settings).values;
         assert!(accented.iter().zip(&base).any(|(a,b)|a-b>0.015));
-        assert!(accented.iter().zip(&base).all(|(a,b)|a-b<=0.24&&a>=b));
+        assert!(accented.iter().zip(&base).all(|(a,b)|a-b<=0.48&&a>=b));
         m.accents=accents;
         r.accent_serial=[2,2];step(&mut m,&mut r,false);
         assert_eq!(m.accents.len(),4);
@@ -1173,6 +1206,48 @@ mod tests{
             changed|=a!=c;
         }
         assert!(changed);
+    }
+
+    #[test]fn startup_variations_keep_speed_and_cycle_only_on_activation(){
+        let settings=Settings{side_reach:22,..Settings::default()};
+        let g=Geometry::new(1920.0,1080.0,25.0,settings);
+        let mut m=Motion::default();
+        let r=Reading{rms:0.08,bass:0.5,mid:0.4,treble:0.3,..Reading::default()};
+        let step=|m:&mut Motion|m.advance(Reading{timestamp:Some(Instant::now()),..r},1.0/60.0,true,settings,false);
+        let mut previous=0.0;
+        for kind in [AwakeningKind::Midpoint,AwakeningKind::HighSides,AwakeningKind::Perimeter]{
+            let target=kind.target(g);
+            assert!(target>previous);previous=target;
+            let early=AwakeningEnvelope::for_kind(g,Some(0.8),false,kind);
+            assert!((early.front-0.25).abs()<0.000001);
+            let close=ORIGINAL_SWEEP*target.sqrt();
+            let crest=AwakeningEnvelope::for_kind(g,Some(close),false,kind);
+            assert!((crest.front-target).abs()<0.000001);
+            assert_eq!(crest.side_boost,1.0);
+            let end=AwakeningEnvelope::for_kind(g,Some(close+LOOP_RELEASE+SIDE_SETTLE+0.01),false,kind);
+            assert_eq!(end.bloom,0.0);assert_eq!(end.side_boost,0.0);
+        }
+        for kind in [AwakeningKind::Perimeter,AwakeningKind::Midpoint,AwakeningKind::HighSides,AwakeningKind::Perimeter]{
+            step(&mut m);assert_eq!(m.awakening_kind,kind);
+            for _ in 0..180{step(&mut m);assert_eq!(m.awakening_kind,kind);}
+            let opposite=g.sample(g.width/2.0,g.center());
+            m.now=m.awakening_start.unwrap()+ORIGINAL_SWEEP*kind.target(g).sqrt();
+            let a=m.frame(g,settings).pixel(opposite)[3];
+            if kind==AwakeningKind::Perimeter{assert!(a>0)}else{assert_eq!(a,0)}
+            for _ in 0..240{m.advance(Reading::default(),1.0/60.0,true,settings,false);}
+        }
+        m.restart();step(&mut m);assert_eq!(m.awakening_kind,AwakeningKind::Midpoint);
+    }
+    #[test]fn moderate_repeated_band_changes_get_accents_without_bass(){
+        let mut m=Meter::default();
+        // Softer, genuine changes in an otherwise active mix.
+        for i in 0..150{
+            let raised=i%15==0;let hat=i%6==0;
+            m.update(Energy{bass:0.0003,mid:if raised{0.025}else{0.019},
+                treble:if hat{0.015}else{0.010},rms:0.08},0.02,i as f64*0.02);
+        }
+        assert!(m.reading.accent_serial[0]>=8&&m.reading.accent_serial[1]>=15);
+        assert_eq!(m.reading.bass_hit_serial,0);
     }
 
 }

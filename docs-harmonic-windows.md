@@ -187,3 +187,22 @@ gamut clamping. The slider affects every Harmonic palette render, including
 the startup, bass and steady states, without changing the opacity envelope,
 intensity, geometry, movement or audio detection. The value is saved as an
 optional trailing field; existing configurations preserve all prior settings.
+
+## Expressive accents and variable awakening
+
+Intelligence now recognizes smaller genuine changes in its mid and treble
+bands, with independent shorter rearm intervals and spectral floors. Vocal
+swells are wider and last up to 1.04 s; high-frequency shimmers last up to
+460 ms, with a delicate local echo. The per-band maxima have stronger
+brightness headroom and their own bounded feather bloom, rather than
+adding multiple white flashes. Sustained notes cannot fabricate bass hits.
+The bass threshold, bass crest timing and side-overflow calibration remain.
+
+Successive non-reduced Intelligence activations cycle through the original
+full-perimeter awakening, a midpoint rise and a higher side sweep. Each
+retains the original quadratic contour travel speed; the two shorter
+variants dissolve at their own endpoint without lighting the opposite edge.
+The broad steady glow still settles toward the saved side reach over six
+seconds. The live renderer and onboarding replay preserve the next variant
+when their visual state resets. The first activation in a fresh process
+retains the original full-perimeter sweep. No settings are reset or added.

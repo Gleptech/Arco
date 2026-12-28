@@ -47,7 +47,7 @@ impl Display{
 pub(super) struct Renderer{motion:Motion,displays:Vec<Display>,last:Option<Instant>}
 impl Renderer{
     pub(super) fn visible(&self)->bool{self.motion.visible()}
-    pub(super) fn clear(&mut self){*self=Self::default()}
+    pub(super) fn clear(&mut self){self.motion.restart();self.displays.clear();self.last=None;}
     pub(super) unsafe fn raise(&self){for d in &self.displays{for t in &d.tiles{if t.surface.shown{raise_overlay(t.surface.hwnd);}}}}
     pub(super) unsafe fn tick(&mut self,reading:Reading,intelligence:bool,settings:Settings,reduced:bool){
         let now=Instant::now();
