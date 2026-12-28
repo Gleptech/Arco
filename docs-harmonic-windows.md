@@ -206,3 +206,25 @@ The broad steady glow still settles toward the saved side reach over six
 seconds. The live renderer and onboarding replay preserve the next variant
 when their visual state resets. The first activation in a fresh process
 retains the original full-perimeter sweep. No settings are reset or added.
+
+## Rare Resonance Surge
+
+Exceptional bass impacts can send a separate traveling splash around the
+entire rounded perimeter. This uses a strict second-stage detector, not
+a timer or normalized bass amplitude alone: the genuine bass onset is
+followed by a roughly 75 ms peak probe. Its measured bass must dominate
+the band mix, exceed the recent decaying peak by 23%, the typical onset
+peak by 55%, and the pre-hit baseline by 70%. A three-second audio warmup,
+minimum absolute energy and stronger onset confidence reject quiet leakage,
+ordinary repeated kicks and vocal/high-frequency peaks.
+
+The visual gate respects Bass hit threshold, Bass activation wave, and
+Reduced Motion, and enforces at least 14 seconds between surges. It rotates
+three moving crest/trail personalities (focused, broad, and echoed), with
+strength-dependent travel of approximately 1.55–1.85 s and soft release.
+Both fronts close on the opposite edge without seams. This is a local
+traveling accent using remaining alpha headroom, rather than a simultaneous
+screen flash or a restart of the startup animation. The approved ordinary
+bass, mid/high, saturation, and six-second steady-state behavior is preserved.
+The onboarding preview simulates the rare event after several seconds.
+An approved source checkpoint remains on labs/harmonic-approved-baseline.
