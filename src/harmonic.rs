@@ -170,7 +170,13 @@ impl Intelligence{
 #[derive(Clone,Copy,Debug,PartialEq)]
 pub struct Geometry {pub width:f64,pub height:f64,pub radius:f64,pub inset:f64,pub bloom:f64,pub top:bool,pub far:f64,pub softness:f64}
 #[derive(Clone,Copy,Default)]
-pub struct Pixel {index:usize,fraction:f32,opacity:f32,bleed:f32}
+pub struct Pixel {index:usize,fraction:f32,opacity:f32,bleed:f32,
+    loop_along:f32,loop_opacity:f32,loop_bleed:f32}
+impl Pixel{
+    pub fn steady_index(self)->Option<usize>{
+        (self.opacity>0.0||self.bleed>0.0).then_some(self.index)
+    }
+}
 impl Geometry{
     pub fn new(width:f64,height:f64,radius:f64,settings:Settings)->Self {
         let inset=settings.inset as f64;let bloom=settings.bloom as f64;
@@ -186,8 +192,13 @@ impl Geometry{
     pub fn vertical(self)->f64{(self.half_arc()+(self.height-self.radius-self.far).max(0.0)).max(1.0)}
     pub fn samples(self)->usize{((self.horizontal()+self.vertical()).ceil() as usize+1).max(2)}
     pub fn coord(self,i:usize)->f64{-self.horizontal()+i as f64*(self.horizontal()+self.vertical())/(self.samples()-1) as f64}
-    pub fn sample(self,x:f64,y:f64)->Pixel{
-        let x=x.min(self.width-x);let y=if self.top{y}else{self.height-y};let radius=self.radius;
+    // Half of the complete perimeter; each mirrored front owns exactly one half.
+    pub fn loop_length(self)->f64{
+        (2.0*self.horizontal()+2.0*self.half_arc()+(self.height-2.0*self.radius).max(0.0)).max(1.0)
+    }
+    fn loop_ratio(self)->f64{self.loop_length()/(self.horizontal()+self.vertical())}
+    fn project(self,x:f64,y:f64)->Option<(f64,f64,f64)>{
+        let radius=self.radius;
         let support=self.inset+self.bloom+self.feather();
         // One continuous contour field, including the inside of each corner.
         // Both axes use the same nearest-edge distance; blend the deep corner
@@ -196,7 +207,7 @@ impl Geometry{
             let rx=radius-x;let ry=radius-y;
             (self.curve()-rx.hypot(ry),(PI/4.0-ry.atan2(rx))*self.curve())
         }else if x>=radius&&y>=radius{
-            if x.min(y)>=support{return Pixel::default()}
+            if x.min(y)>=support{return None}
             let dx=x-radius;let dy=y-radius;
             let blend=ease(dy/(dx+dy).max(0.000001));
             (x.min(y)-self.center(),(-self.half_arc()-dx)*(1.0-blend)+(self.half_arc()+dy)*blend)
@@ -212,22 +223,57 @@ impl Geometry{
         let t=unit(inward.max(0.0)/(half+self.feather()));
         let ramp=ease((inward+half)/half);
         let bleed=(-2.4*t*t).exp()*(1.0-ease(t))*ramp;
-        let loc=(s.clamp(-self.horizontal(),self.vertical())+self.horizontal())*(self.samples()-1) as f64/(self.horizontal()+self.vertical());
-        let i=(loc.floor() as usize).min(self.samples()-2);
-        Pixel{index:i,fraction:unit(loc-i as f64) as f32,opacity:profile as f32,bleed:bleed as f32}
+        Some((s,profile,bleed))
+    }
+    pub fn sample(self,x:f64,y:f64)->Pixel{
+        let x=x.min(self.width-x);let y=if self.top{y}else{self.height-y};
+        let mut pixel=Pixel::default();
+        // Preserve the old anchor field and its physical opposite-edge margin.
+        // Unlike that field, the transient can continue over the opposite corners.
+        if y<self.height-self.far{
+            if let Some((s,profile,bleed))=self.project(x,y){
+                let loc=(s.clamp(-self.horizontal(),self.vertical())+self.horizontal())*(self.samples()-1) as f64/(self.horizontal()+self.vertical());
+                let i=(loc.floor() as usize).min(self.samples()-2);
+                pixel.index=i;pixel.fraction=unit(loc-i as f64) as f32;
+                pixel.opacity=profile as f32;pixel.bleed=bleed as f32;
+            }
+        }
+        // Mirror the exact same rounded field about the side midpoint. The
+        // contour distance is continuous from the chosen center, around
+        // each adjacent corner, along each side, around the opposite
+        // corner and into the opposite center. No overlapping alpha layers.
+        let opposite=y>self.height*0.5;let near_y=if opposite{self.height-y}else{y};
+        if let Some((mut s,profile,bleed))=self.project(x,near_y){
+            // In the deep corner, ease back to the true straight-edge
+            // projection well before the side midpoint. This keeps even the
+            // outer feather continuous when mirrored across the midpoint.
+            if x>=self.radius&&near_y>=self.radius{
+                let join=self.feather().max(1.0);
+                if near_y>=x{
+                    let w=ease((near_y-x)/join);
+                    s=s*(1.0-w)+(self.half_arc()+near_y-self.radius)*w;
+                }else{
+                    let w=ease((x-near_y)/join);
+                    s=s*(1.0-w)+(-self.half_arc()-(x-self.radius))*w;
+                }
+            }
+            let d=self.horizontal()+s;
+            let distance=if opposite{self.loop_length()-d}else{d};
+            pixel.loop_along=(distance.clamp(0.0,self.loop_length())/(self.horizontal()+self.vertical())) as f32;
+            pixel.loop_opacity=profile as f32;pixel.loop_bleed=bleed as f32;
+        }
+        pixel
     }
 }
 
-// Three strictly disjoint backing rectangles: one whole anchor band,
-// plus two side bands. The feather can be wider than the corner radius
-// without crossing or double-compositing any transparent windows.
-pub fn tile_rects(g:Geometry,w:i32,h:i32,scale:f64)->[(i32,i32,i32,i32);3]{
-    let depth=(((g.inset+g.bloom+g.feather()).max(g.radius)*scale).ceil() as i32).clamp(0,h);
+// Four disjoint backing rectangles cover a single rounded perimeter.
+// In steady state an entirely transparent opposite band can be hidden.
+pub fn tile_rects(g:Geometry,w:i32,h:i32,scale:f64)->[(i32,i32,i32,i32);4]{
+    let depth=(((g.inset+g.bloom+g.feather()).max(g.radius)*scale).ceil() as i32).clamp(0,h/2);
     let wide=(((g.inset+g.bloom+g.feather())*scale).ceil() as i32).clamp(0,w/2);
-    let margin=(g.far*scale).floor() as i32;
-    let side_h=(h-depth-margin).max(0);
-    let side_y=if g.top{depth}else{margin};
-    [(0,if g.top{0}else{h-depth},w,depth),(0,side_y,wide,side_h),(w-wide,side_y,wide,side_h)]
+    let side_h=(h-2*depth).max(0);
+    [(0,if g.top{0}else{h-depth},w,depth),(0,depth,wide,side_h),
+        (w-wide,depth,wide,side_h),(0,if g.top{h-depth}else{0},w,depth)]
 }
 
 // The startup wave and each bass wave share this exact crest and soft echo.
@@ -236,6 +282,39 @@ fn awakening_shape(along:f32,front:f32)->f32{
     let wave=(1.0-(along-front).abs()/0.13).max(0.0);
     let echo=(1.0-(along-(front-0.14).max(0.0)).abs()/0.16).max(0.0);
     smooth(wave)+0.35*smooth(echo)
+}
+
+const ORIGINAL_SWEEP:f64=1.6;
+const ORIGINAL_BLOOM:f64=2.2;
+const LOOP_RELEASE:f64=0.60;
+const SIDE_SETTLE:f64=3.0;
+
+#[derive(Clone,Copy,Debug)]
+struct AwakeningEnvelope{front:f64,bloom:f64,side_boost:f64}
+impl AwakeningEnvelope{
+    fn new(g:Geometry,age:Option<f64>,reduced:bool)->Self{
+        let Some(age)=age.filter(|_|!reduced) else{return Self{front:g.loop_ratio(),bloom:0.0,side_boost:0.0}};
+        let ratio=g.loop_ratio();
+        // Keep precisely the original quadratic front for every point on
+        // the old path. Continue it, without a jump, through the far corners.
+        let front=(age/ORIGINAL_SWEEP).powi(2).min(ratio);
+        let close=ORIGINAL_SWEEP*ratio.sqrt();
+        let end=close+LOOP_RELEASE;
+        let peak=ORIGINAL_BLOOM*0.5;
+        let bloom=if age<=peak{(PI*age/ORIGINAL_BLOOM).sin().max(0.0)}
+            else if age<end{(PI*0.5*unit((age-peak)/(end-peak).max(0.001))).cos().max(0.0)}
+            else{0.0};
+        Self{front,bloom,side_boost:1.0-ease((age-end)/SIDE_SETTLE)}
+    }
+    fn side_limit(self,g:Geometry,preference:f64)->f64{
+        let half=g.half_arc();let vertical=g.vertical();
+        let target=half+(vertical-half).max(0.0)*unit(preference);
+        // The temporary shoulder centers the fade at each physical side
+        // midpoint; a preference above the midpoint is never shortened.
+        let shoulder=((55.0+96.0*g.softness)*0.5).min((vertical-half).max(0.0)*0.18);
+        let mid=(half+(g.height*0.5-g.radius).max(0.0)+shoulder).min(vertical);
+        (target+(mid-target).max(0.0)*self.side_boost).min(vertical)
+    }
 }
 
 // A real adaptive bass onset launches a shortened copy of the awakening.
@@ -313,14 +392,19 @@ impl Motion{
         let across_enabled=settings.travel!=0;let side_enabled=settings.travel!=1;
         let half=g.half_arc();let horizontal=g.horizontal();let vertical=g.vertical();
         let waves:Vec<Across>=if self.mix<0.999&&across_enabled&&!self.reduced {self.pulses.iter().filter_map(|p|p.across(self.now)).collect()}else{vec![]};
-        let side_limit=half+(vertical-half).max(0.0)*self.side_reach;
+        let envelope=AwakeningEnvelope::new(g,self.awakening_start.map(|t|(self.now-t).max(0.0)),self.reduced);
+        let preferred_limit=half+(vertical-half).max(0.0)*self.side_reach;
+        let side_limit=preferred_limit+(envelope.side_limit(g,self.side_reach)-preferred_limit)*self.mix;
         let fade_length=(side_limit*0.24).clamp(12.0,55.0+42.0*g.softness);
+        // A wider soft shoulder retreats as the temporary extent returns.
+        let preference_fade=(preferred_limit*0.24).clamp(12.0,55.0+42.0*g.softness);
+        let settle_fade=fade_length+54.0*g.softness*envelope.side_boost*self.mix;
         let mut values=Vec::with_capacity(g.samples());let mut color=Vec::with_capacity(g.samples());
         let mut bass_bloom=Vec::with_capacity(g.samples());
         let length=horizontal+vertical;
         // Map the same normalized front along the continuous rounded path.
         // The existing maximum side reach is the wave's outer boundary.
-        let beat_reach=((horizontal+side_limit)/length).clamp(0.0,1.0);
+        let beat_reach=((horizontal+preferred_limit)/length).clamp(0.0,1.0);
         for i in 0..g.samples(){
             let s=g.coord(i);let d=s.abs();let from_center=(s+horizontal)/horizontal;
             let side_pos=(d/vertical).min(1.0);let enabled=if s>=0.0{side_enabled}else{across_enabled};
@@ -341,7 +425,8 @@ impl Motion{
             let legacy=local.max(center_bass).max(across).max(side);
             let mut adaptive=0.0;let mut beat=0.0;
             if self.mix>0.001{
-                let exit=ease((side_limit-s)/fade_length);
+                let exit=ease((side_limit-s)/settle_fade);
+                let beat_exit=ease((preferred_limit-s)/preference_fade);
                 // Current source uses a broad current-audio swell, not a trailing history.
                 let center=self.intelligence.sustain*0.16*(-((s+horizontal)/54.0).powi(2)).exp();
                 let trace=if self.reduced{0.0}else{(self.bass*0.45+self.mid*0.30+self.treble*0.20)*(0.8+0.2*(from_center*6.28-self.color_phase).cos())*exit};
@@ -354,7 +439,7 @@ impl Motion{
                 adaptive=if self.reduced{center.max(texture)}else{(center.max(texture)*0.55+trace*1.25+(self.bloom*0.55+broad_bounce)*exit).min(1.0)};
                 if live_swells{
                     let along=(s+horizontal)/length;
-                    beat=self.bass_awakenings.iter().map(|p|p.level(self.now,along,beat_reach)).fold(0.0,f64::max)*exit;
+                    beat=self.bass_awakenings.iter().map(|p|p.level(self.now,along,beat_reach)).fold(0.0,f64::max)*beat_exit;
                     // Bounded headroom keeps overlapping crests from washing
                     // out to white; each crest opens only its local region.
                     adaptive+=(1.0-adaptive)*beat*0.80;
@@ -367,30 +452,66 @@ impl Motion{
             color.push([0.72+0.28*t.cos(),0.58+0.26*(t+2.2).cos(),0.78+0.22*(t-2.1).cos()]);
         }
         Frame{values,color,bass_bloom,mix:if self.reduced{0.0}else{self.mix as f32},spread:self.spread as f32,
-            bloom:if self.reduced{0.0}else{(self.bloom*self.mix*strength) as f32},length:(horizontal+vertical) as f32,softness:g.softness as f32}
+            loop_bloom:(envelope.bloom*self.mix*strength) as f32,loop_front:envelope.front as f32,
+            loop_ratio:g.loop_ratio() as f32,length:(horizontal+vertical) as f32,softness:g.softness as f32}
     }
 }
-pub struct Frame{values:Vec<f32>,color:Vec<[f32;3]>,bass_bloom:Vec<f32>,mix:f32,spread:f32,bloom:f32,length:f32,softness:f32}
+pub struct Frame{values:Vec<f32>,color:Vec<[f32;3]>,bass_bloom:Vec<f32>,mix:f32,spread:f32,
+    loop_bloom:f32,loop_front:f32,loop_ratio:f32,length:f32,softness:f32}
 impl Frame{
+    // The opposite band is not rasterized every steady frame when it has
+    // no remaining light. The same check also cheaply hides unused sides.
+    pub fn tile_visible(&self,first_steady:usize)->bool{
+        self.loop_bloom>0.0001 || (first_steady<self.values.len()&&
+            (self.values[first_steady..].iter().any(|v|*v>0.0001)||self.bass_bloom[first_steady..].iter().any(|v|*v>0.0001)))
+    }
     pub fn pixel(&self,p:Pixel)->[u8;4]{
-        if p.opacity<=0.0&&p.bleed<=0.0{return [0;4]}
-        let beat=self.bass_bloom[p.index]+(self.bass_bloom[p.index+1]-self.bass_bloom[p.index])*p.fraction;
-        let v=self.values[p.index]+(self.values[p.index+1]-self.values[p.index])*p.fraction;
-        let flow=(v*2.0).clamp(0.0,1.0);
-        let along=(p.index as f32+p.fraction)/(self.values.len()-1) as f32;
+        let base_present=p.opacity>0.0||p.bleed>0.0;
+        let loop_present=self.loop_bloom>0.0&&(p.loop_opacity>0.0||p.loop_bleed>0.0);
+        if !base_present&&!loop_present{return [0;4]}
+        let interp=|v:&[f32]|v[p.index]+(v[p.index+1]-v[p.index])*p.fraction;
         let smooth=|x:f32|{let x=x.clamp(0.0,1.0);x*x*(3.0-2.0*x)};
-        let front=(self.spread*1.3-along+0.12)/0.24;
-        let awakening=awakening_shape(along,self.spread);
-        let reveal=smooth(front)*smooth((1.0-along)*self.length/(100.0+40.0*self.softness));
-        let profile=p.opacity*(1.0-self.mix)+(p.opacity.powi(3)*(0.30-0.15*flow)+p.opacity.sqrt()*(0.70+0.15*flow))*self.mix;
-        let veil=v*p.bleed*(1.0-p.opacity)*(0.055+0.18*self.softness);
-        let base=(v*profile+veil+(p.bleed+(p.opacity+p.bleed*1.5)*awakening)*self.bloom*0.25)*reveal;
-        // The new inward feather is confined to the traveling crest, not
-        // the whole edge. Composite with remaining alpha headroom.
-        let local=(p.opacity*0.55+p.bleed*1.5)*beat*0.26*reveal;
-        let a=((base+(1.0-base.clamp(0.0,1.0))*local)*255.0).round().clamp(0.0,255.0) as u8;
-        let tint=(self.mix*(0.35+0.55*(1.0-p.opacity))).clamp(0.0,1.0);
-        let c=|i:usize|{let c=self.color[p.index][i]+(self.color[p.index+1][i]-self.color[p.index][i])*p.fraction;
+        let mut base=0.0;let mut local=0.0;
+        if base_present{
+            let beat=interp(&self.bass_bloom);let v=interp(&self.values);
+            let flow=(v*2.0).clamp(0.0,1.0);
+            let along=(p.index as f32+p.fraction)/(self.values.len()-1) as f32;
+            let front=(self.spread*1.3-along+0.12)/0.24;
+            let reveal=smooth(front)*smooth((1.0-along)*self.length/(100.0+40.0*self.softness));
+            let profile=p.opacity*(1.0-self.mix)+(p.opacity.powi(3)*(0.30-0.15*flow)+p.opacity.sqrt()*(0.70+0.15*flow))*self.mix;
+            let veil=v*p.bleed*(1.0-p.opacity)*(0.055+0.18*self.softness);
+            base=(v*profile+veil)*reveal;
+            // Same steady bass crest, same alpha headroom and timing.
+            local=(p.opacity*0.55+p.bleed*1.5)*beat*0.26*reveal;
+        }
+        let mut transient=0.0;
+        if loop_present{
+            let reveal=smooth((self.loop_front*1.3-p.loop_along+0.12)/0.24);
+            let awakening=awakening_shape(p.loop_along,self.loop_front);
+            // No fade at the opposite center; the fronts are one shared
+            // field there and meet without double compositing or a seam.
+            transient=(p.loop_bleed+(p.loop_opacity+p.loop_bleed*1.5)*awakening)*self.loop_bloom*0.25*reveal;
+        }
+        let joined=base+transient;
+        let a=((joined+(1.0-joined.clamp(0.0,1.0))*local)*255.0).round().clamp(0.0,255.0) as u8;
+        if a==0{return [0;4]}
+        let share=(transient/(base+transient+local).max(0.000001)).clamp(0.0,1.0);
+        let opacity=p.opacity*(1.0-share)+p.loop_opacity*share;
+        let tint=(self.mix*(0.35+0.55*(1.0-opacity))).clamp(0.0,1.0);
+        if share<=0.0{
+            // Exactly the previous steady-state color interpolation.
+            let c=|i:usize|{
+                let c=self.color[p.index][i]+(self.color[p.index+1][i]-self.color[p.index][i])*p.fraction;
+                (a as f32*(1.0-tint+tint*c)).round().clamp(0.0,a as f32) as u8};
+            return [c(2),c(1),c(0),a];
+        }
+        let loop_loc=(p.loop_along/self.loop_ratio).clamp(0.0,1.0)*(self.color.len()-1) as f32;
+        let li=(loop_loc.floor() as usize).min(self.color.len()-2);
+        let lf=(loop_loc-li as f32).clamp(0.0,1.0);
+        let c=|i:usize|{
+            let old=self.color[p.index][i]+(self.color[p.index+1][i]-self.color[p.index][i])*p.fraction;
+            let ring=self.color[li][i]+(self.color[li+1][i]-self.color[li][i])*lf;
+            let c=old*(1.0-share)+ring*share;
             (a as f32*(1.0-tint+tint*c)).round().clamp(0.0,a as f32) as u8};
         [c(2),c(1),c(0),a] // Windows DIB BGRA
     }
@@ -479,13 +600,11 @@ mod tests{
                 assert_eq!((x,w),(0,1920));
                 assert!(h as f64/scale>=g.radius);
                 assert_eq!(if top{y}else{y+h},if top{0}else{1080});
-                // Each point with nonzero feather support has a single tile.
+                // Each point with nonzero feather support has a single tile, now including both anchor bands.
                 for py in (0..1080).step_by(5){
                     for px in (0..100).step_by(3){
                         let p=g.sample((px as f64+0.5)/scale,(py as f64+0.5)/scale);
-                        let anchor_y=if top{py}else{1079-py};
-                        if anchor_y as f64/scale>=g.height-g.far-1.0{continue}
-                        if p.opacity>0.0||p.bleed>0.0{
+                        if p.opacity>0.0||p.bleed>0.0||p.loop_opacity>0.0||p.loop_bleed>0.0{
                             assert_eq!(tiles.iter().filter(|&&(x,y,w,h)|px>=x&&px<x+w&&py>=y&&py<y+h).count(),1);
                         }
                     }
@@ -505,6 +624,72 @@ mod tests{
         let b=g.sample(g.radius+20.0,g.radius+20.0+0.001);
         assert!((a.bleed-b.bleed).abs()<0.001);
         assert!((a.index as f32+a.fraction-b.index as f32-b.fraction).abs()<0.02);
+    }
+
+    #[test]fn perimeter_connects_both_fronts_at_opposite_center(){
+        let settings=Settings{top:false,..Settings::default()};
+        let g=Geometry::new(1920.0,1080.0,25.0,settings);
+        let y=g.center();let start=g.sample(g.width*0.5,g.height-y);
+        let center=g.sample(g.width*0.5,y);
+        assert!(start.loop_along<0.001);
+        assert!((center.loop_along-g.loop_ratio() as f32).abs()<0.001);
+        assert!(center.loop_opacity>0.99&&center.opacity==0.0);
+        let left=g.sample(y,g.height*0.5-0.001);let right=g.sample(y,g.height*0.5+0.001);
+        assert!((left.loop_along-right.loop_along).abs()<0.0001);
+        let feather_a=g.sample(g.radius+6.0,g.height*0.5-0.001);
+        let feather_b=g.sample(g.radius+6.0,g.height*0.5+0.001);
+        assert!((feather_a.loop_along-feather_b.loop_along).abs()<0.0001);
+        let (mut m,reading)=(Motion::default(),Reading{rms:0.1,bass:0.65,adaptive_bass:0.65,mid:0.5,treble:0.3,..Reading::default()});
+        let advance=|m:&mut Motion|m.advance(Reading{timestamp:Some(Instant::now()),..reading},1.0/60.0,true,settings,false);
+        advance(&mut m);assert_eq!(m.frame(g,settings).pixel(center)[3],0);
+        let duration=ORIGINAL_SWEEP*g.loop_ratio().sqrt();
+        for _ in 0..(duration*60.0).ceil() as usize{advance(&mut m);}
+        let crest=m.frame(g,settings);let p=crest.pixel(center);
+        assert!(p[3]>20&&p[..3].iter().all(|&c|c<=p[3]));
+        let a=crest.pixel(g.sample(g.width*0.5-0.1,y));
+        let b=crest.pixel(g.sample(g.width*0.5+0.1,y));assert_eq!(a,b);
+        for _ in 0..240{advance(&mut m);}
+        assert_eq!(m.frame(g,settings).pixel(center),[0;4]);
+    }
+    #[test]fn midpoint_settles_smoothly_to_preferences(){
+        let settings=Settings{side_reach:22,..Settings::default()};
+        let g=Geometry::new(1920.0,1080.0,25.0,settings);
+        let close=ORIGINAL_SWEEP*g.loop_ratio().sqrt();
+        let end=close+LOOP_RELEASE;
+        let preferred=g.half_arc()+(g.vertical()-g.half_arc())*0.22;
+        let early=AwakeningEnvelope::new(g,Some(0.80),false);
+        assert!((early.front-0.25).abs()<1e-8); // original 1.6 s quadratic front
+        let hold=AwakeningEnvelope::new(g,Some(end),false);
+        assert!(hold.side_limit(g,0.22)>=g.half_arc()+g.height*0.5-g.radius);
+        let mut old=hold.side_limit(g,0.22);
+        for i in 1..=120{
+            let frame=AwakeningEnvelope::new(g,Some(end+SIDE_SETTLE*i as f64/120.0),false);
+            let limit=frame.side_limit(g,0.22);assert!(limit<=old+0.00001&&limit>=preferred-0.00001);old=limit;
+        }
+        assert!((old-preferred).abs()<0.00001);
+        let high=AwakeningEnvelope::new(g,Some(0.2),false).side_limit(g,0.85);
+        assert!((high-(g.half_arc()+(g.vertical()-g.half_arc())*0.85)).abs()<0.00001);
+        let reduced=AwakeningEnvelope::new(g,Some(0.4),true);
+        assert_eq!(reduced.bloom,0.0);assert_eq!(reduced.side_boost,0.0);
+        assert!((reduced.side_limit(g,0.22)-preferred).abs()<0.00001);
+    }
+
+    #[test]fn midpoint_glow_is_visible_then_returns_to_saved_reach(){
+        let settings=Settings{side_reach:22,intensity:44,profile:2,inset:0,bloom:5,edge_dissolve:100,..Settings::default()};
+        let g=Geometry::new(1920.0,1080.0,25.0,settings);
+        let mut m=Motion::default();
+        let advance=|m:&mut Motion|m.advance(Reading{timestamp:Some(Instant::now()),rms:0.1,bass:0.75,adaptive_bass:0.75,mid:0.5,treble:0.3,..Reading::default()},1.0/60.0,true,settings,false);
+        let close=ORIGINAL_SWEEP*g.loop_ratio().sqrt()+LOOP_RELEASE;
+        advance(&mut m);for _ in 0..(close*60.0).ceil() as usize{advance(&mut m);}
+        let mid=g.sample(g.center(),g.height*0.5);
+        let a=m.frame(g,settings).pixel(mid)[3];
+        assert!(a>12);
+        // Once the transient has finished, the original preference is
+        // reached smoothly and remains the same saved value.
+        for _ in 0..185{advance(&mut m);}
+        assert_eq!(m.frame(g,settings).pixel(mid)[3],0);
+        assert!((m.side_reach-0.22).abs()<0.000001);
+        assert_eq!(settings.side_reach,22);
     }
 
 }

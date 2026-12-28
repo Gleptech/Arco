@@ -84,3 +84,28 @@ analysis, bass onset timing, startup timing, crest travel, responsiveness,
 placement and profile settings are unchanged. Existing settings files migrate
 without a reset. Geometry tests check non-overlap, backing-pixel coverage,
 smooth corner joins and feather termination.
+
+## Perimeter awakening and side settle
+
+The original 1.6 s quadratic awakening is retained at its original travel
+rate along the old path. Rather than disappearing at the far-side margin,
+the two mirrored crests continue around the adjacent corners, up the sides,
+around the opposite corners, and meet in one soft glow at the opposite
+center. Bottom remains the origin when Bottom is selected; Top mirrors the
+same behavior. On a typical widescreen display the fronts meet at about
+two seconds; the full-perimeter bloom dissolves during a further 600 ms.
+There is no extra permanent top lighting or double-composited center.
+
+During the awakening, the broad music glow temporarily rises to the physical
+center of each side. When the perimeter bloom has finished, a wider feather
+eases downward over three seconds to the user's exact stored Maximum side
+reach. Preferences already higher than the midpoint are never shortened.
+The stored setting is not modified. Bass onset wave timing, responsiveness,
+colors, profile, and the bass crest's configured travel range are unchanged.
+After settling, the original steady rendering resumes. Reduced Motion
+bypasses the wraparound and temporary side extension. Onboarding's isolated
+visual preview uses the same kernel, including the new perimeter.
+Four disjoint backing rectangles cover the full rounded contour; unused
+opposite bands are hidden when no light remains. Tests check continuous
+midpoint geometry, a shared opposite-center crest, smooth retraction to
+22% and the absence of permanent opposite-edge light.

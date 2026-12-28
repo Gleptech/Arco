@@ -2,7 +2,7 @@
 use super::*;
 use crate::harmonic::{Geometry, Motion, Pixel, Reading, Settings, tile_rects};
 
-struct Tile{surface:Surface,lookup:Vec<Pixel>}
+struct Tile{surface:Surface,lookup:Vec<Pixel>,first_steady:usize}
 struct Display{monitor:MonitorRect,geometry:Geometry,scale:f64,tiles:Vec<Tile>}
 impl Display{
     unsafe fn new(m:&MonitorRect,g:Geometry,scale:f64)->Self{
@@ -15,7 +15,8 @@ impl Display{
                 for row in 0..h{for col in 0..w{
                     lookup.push(g.sample((x as f64+col as f64+0.5)/scale,(y as f64+row as f64+0.5)/scale));
                 }}
-                tiles.push(Tile{surface,lookup});
+                let first_steady=lookup.iter().filter_map(|p|p.steady_index()).min().unwrap_or(usize::MAX);
+                tiles.push(Tile{surface,lookup,first_steady});
             }
         }
         Self{monitor:m.clone(),geometry:g,scale,tiles}
@@ -24,6 +25,7 @@ impl Display{
         let frame=motion.frame(self.geometry,settings);
         for tile in &mut self.tiles {
             let s=&mut tile.surface;
+            if !frame.tile_visible(tile.first_steady){s.hide();continue}
             let pixels=std::slice::from_raw_parts_mut(s.bits,s.w as usize*s.h as usize*4);
             let mut visible=false;
             for (p,lookup) in pixels.chunks_exact_mut(4).zip(&tile.lookup){
