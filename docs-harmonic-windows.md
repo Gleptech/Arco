@@ -155,3 +155,25 @@ saved reach. They do not create bass events or bypass the Bass hit threshold.
 The original bass crest and full-perimeter awakening retain their speeds,
 colors and geometry. Other visual modes and saved settings are unchanged.
 The onboarding visual-only simulation demonstrates the same three bands.
+
+## Continuous bass overflow and silk shoulder
+
+The screen recording shows the wider side bloom terminating at a nearly
+horizontal seam while a thin edge remains visible above it. Harmonic
+Intelligence now blends its normal longitudinal falloff into a longer,
+low-opacity shoulder on the same contour. Maximum side reach remains the
+nominal steady brightness boundary, not an abrupt clipping plane. The
+residual steady feather is capped at 18% of the normal trace before its
+taper, including at very small reach preferences.
+
+An accepted bass onset retains the original quadratic front and its
+750–1020 ms travel to the nominal reach. The same front continues for
+420 ms into a strength-scaled outer shoulder toward the side midpoint
+(or a small additional feather if the preference already exceeds that
+point). The level beyond the saved reach is at most 34% of the crest
+before taper and temporal release. The contour and its temporal tail
+dissolve continuously, overlap by maximum, and cannot activate the
+opposite edge. There is no second discrete event, no threshold change
+and no change to the full-screen awakening, independent mids/highs,
+six-second sustained energy settle, or saved settings. Reduced Motion
+and the Bass activation wave option retain their existing behavior.

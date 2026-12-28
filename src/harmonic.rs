@@ -444,25 +444,54 @@ impl BandAccent{
     }
 }
 
-// A real adaptive bass onset launches a shortened copy of the awakening.
-// Its own lifetime means a following hit never resets an earlier wave.
+// The nominal reach is the beginning of the final feather rather than a
+// clipping boundary. The low-opacity outer shoulder has zero slope at its
+// ends; blending it with the core avoids a rectangular-looking bloom tip.
+fn side_dissolve(s:f64,limit:f64,fade:f64,end:f64,opacity:f64)->f64{
+    let core=ease((limit-s)/fade.max(1.0));
+    let outer=if end>limit{
+        opacity*ease((end-s)/(end-limit+0.48*fade).max(1.0))
+    }else{0.0};
+    core+(1.0-core)*outer
+}
+
+// A real bass onset launches the original crest. After the original travel
+// time its SAME front continues into a much dimmer, wider outer feather,
+// rather than hitting a fixed boundary and launching a second pulse.
+const BASS_OVERFLOW_TIME:f64=0.42;
 #[derive(Clone,Copy,Debug)]
 struct BassAwakening{birth:f64,power:f64,travel:f64}
+#[derive(Clone,Copy,Debug)]
+struct BassField{front:f32,opacity:f64,limit:f64,fade:f64,end:f64}
+impl BassField{
+    fn value(self,s:f64,along:f64)->f64{
+        let contour=side_dissolve(s,self.limit,self.fade,self.end,0.34);
+        unit(awakening_shape(along as f32,self.front) as f64*self.opacity)*contour
+    }
+}
 impl BassAwakening{
     fn new(birth:f64,impact:f64,settings:Settings)->Self{
         let power=unit(impact*settings.gain()*(0.65+0.65*settings.responsiveness as f64/100.0));
         Self{birth,power,travel:1.02-0.27*power}
     }
-    fn lifetime(self)->f64{self.travel+0.18}
-    fn level(self,now:f64,along:f64,reach:f64)->f64{
+    fn lifetime(self)->f64{self.travel+0.18+BASS_OVERFLOW_TIME}
+    fn field(self,now:f64,horizontal:f64,length:f64,limit:f64,fade:f64,max_end:f64)->Option<BassField>{
         let age=now-self.birth;
-        if age<0.0||age>=self.lifetime(){return 0.0}
+        if age<0.0||age>=self.lifetime(){return None}
+        let end=limit+(max_end-limit).max(0.0)*(0.45+0.55*self.power);
         let phase=unit(age/self.travel);
-        let front=reach*phase*phase; // original 1.6 s quadratic activation, time-compressed
+        let tail_age=(age-self.travel).max(0.0);
+        // Exactly the original quadratic travel up to the selected reach.
+        // The remaining distance is traveled with a decelerating continuation.
+        let tail_phase=1.0-(1.0-unit(tail_age/BASS_OVERFLOW_TIME)).powi(2);
+        let front=((horizontal+limit)*phase*phase+(end-limit)*0.82*tail_phase)/length;
         let attack=ease(age/0.055);
-        let release=ease((self.lifetime()-age)/0.30);
-        // A soft, local crest only; no reveal gate or global screen flash.
-        unit(awakening_shape(along as f32,front as f32) as f64*self.power*attack*release)
+        let release=if age<=self.travel{
+            ease((self.travel+0.18-age)/0.30)
+        }else{
+            ease(0.18/0.30)*ease((self.lifetime()-age)/(0.18+BASS_OVERFLOW_TIME))
+        };
+        Some(BassField{front:front as f32,opacity:self.power*attack*release,limit,fade,end})
     }
 }
 
@@ -563,9 +592,16 @@ impl Motion{
         let mut values=Vec::with_capacity(g.samples());let mut color=Vec::with_capacity(g.samples());
         let mut bass_bloom=Vec::with_capacity(g.samples());
         let length=horizontal+vertical;
-        // Map the same normalized front along the continuous rounded path.
-        // The existing maximum side reach is the wave's outer boundary.
-        let beat_reach=((horizontal+preferred_limit)/length).clamp(0.0,1.0);
+        // The steady trace gets a modest residual feather. A strong bass
+        // crest can overflow farther, toward the midpoint, while the tip
+        // fades to a fraction of the core intensity. A saved higher reach
+        // is never shortened, and no overflow enters the opposite edge.
+        let steady_end=(side_limit+24.0+52.0*g.softness).min(vertical);
+        let midpoint=AwakeningEnvelope{side_boost:1.0,..envelope}.side_limit(g,self.side_reach);
+        let bass_end=midpoint.max((preferred_limit+48.0+60.0*g.softness).min(vertical));
+        let bass_fade=preference_fade.max((preferred_limit*0.38).clamp(24.0,90.0+42.0*g.softness));
+        let bass_fields:Vec<_>=self.bass_awakenings.iter().filter_map(|p|
+            p.field(self.now,horizontal,length,preferred_limit,bass_fade,bass_end)).collect();
         for i in 0..g.samples(){
             let s=g.coord(i);let d=s.abs();let from_center=(s+horizontal)/horizontal;
             let side_pos=(d/vertical).min(1.0);let enabled=if s>=0.0{side_enabled}else{across_enabled};
@@ -586,7 +622,11 @@ impl Motion{
             let legacy=local.max(center_bass).max(across).max(side);
             let mut adaptive=0.0;let mut beat=0.0;
             if self.mix>0.001{
-                let exit=ease((side_limit-s)/settle_fade);
+                let old_exit=ease((side_limit-s)/settle_fade);
+                // Do not alter the full-perimeter startup: blend in this
+                // longer tail only as its temporary shoulder settles.
+                let feathered=side_dissolve(s,side_limit,settle_fade,steady_end,0.18);
+                let exit=old_exit+(feathered-old_exit)*(1.0-envelope.side_boost);
                 let beat_exit=ease((preferred_limit-s)/preference_fade);
                 // Current source uses a broad current-audio swell, not a trailing history.
                 let center=self.intelligence.sustain*0.16*(-((s+horizontal)/54.0).powi(2)).exp();
@@ -605,7 +645,7 @@ impl Motion{
                 adaptive=if self.reduced{center.max(texture)}else{(center.max(texture)*0.55+trace*1.25+(self.bloom*0.55+broad_bounce)*exit).min(1.0)};
                 if live_swells{
                     let along=(s+horizontal)/length;
-                    beat=self.bass_awakenings.iter().map(|p|p.level(self.now,along,beat_reach)).fold(0.0,f64::max)*beat_exit;
+                    beat=bass_fields.iter().map(|p|p.value(s,along)).fold(0.0,f64::max);
                     // Bounded headroom keeps overlapping crests from washing
                     // out to white; each crest opens only its local region.
                     adaptive+=(1.0-adaptive)*beat*0.80;
@@ -729,11 +769,12 @@ mod tests{
     }
     #[test] fn bass_awakening_crest_accelerates_and_dissolves(){
         let p=BassAwakening::new(0.0,1.0,Settings::default());
-        let peak=|age:f64| (0..=100).max_by(|a,b|
-            p.level(age,*a as f64/100.0,0.92).total_cmp(&p.level(age,*b as f64/100.0,0.92))).unwrap();
-        assert!(peak(p.travel*0.75)>peak(p.travel*0.35)+25);
-        assert_eq!(p.level(0.0,0.0,0.92),0.0);
-        assert_eq!(p.level(p.lifetime()+0.01,0.92,0.92),0.0);
+        let field=|age:f64|p.field(age,1000.0,2000.0,450.0,80.0,650.0).unwrap();
+        let a=field(0.35*p.travel);let b=field(0.75*p.travel);
+        assert!((a.front as f64-(1450.0/2000.0)*0.35_f64.powi(2)).abs()<0.000001);
+        assert!(b.front>a.front+0.25);
+        assert_eq!(field(0.0).opacity,0.0);
+        assert!(p.field(p.lifetime()+0.01,1000.0,2000.0,450.0,80.0,650.0).is_none());
     }
     #[test] fn bass_awakening_repeats_real_hits_without_restarting_activation(){
         let mut m=Motion::default();let settings=Settings::default();
@@ -967,7 +1008,7 @@ mod tests{
         let frame=m.frame(g,settings);let a=frame.pixel(mid)[3];
         assert!(a>3&&a<(frame.pixel(anchor)[3] as f64*0.40) as u8);
         assert_eq!(frame.pixel(opposite)[3],0);
-        assert_eq!(frame.bass_bloom[mid.index],0.0); // bass crest retains the original boundary
+        assert!(frame.bass_bloom[mid.index]<0.045); // only a faint overflow can reach this far
         let baseline=settings.side_reach;
         for _ in 0..120{step(&mut m,&mut r);}
         assert!(m.energy_reach.boost()>0.75&&m.energy_reach.boost()<1.0);
@@ -1034,6 +1075,65 @@ mod tests{
         assert_eq!(m.accents.len(),4);
         step(&mut m,&mut r,true);assert!(m.accents.is_empty());
         step(&mut m,&mut r,false);assert!(m.accents.is_empty()); // never replay an old event
+    }
+
+    #[test]fn soft_side_shoulder_has_no_cliff_at_the_old_reach(){
+        for limit in [12.0,36.0,80.0,230.0,750.0]{
+            let fade=(limit*0.38_f64).clamp(24.0,132.0);
+            let end=limit+100.0;
+            let v=|s:f64|side_dissolve(s,limit,fade,end,0.34);
+            assert!(v(limit)>0.10&&v(limit)<0.34);
+            assert!(v(limit+20.0)>0.0);
+            assert_eq!(v(end),0.0);
+            let eps=0.001;
+            assert!((v(limit-eps)-v(limit+eps)).abs()<0.0001);
+            assert!(v(end-eps)<0.000001);
+            let mut previous=1.0;
+            for i in 0..300{
+                let s=limit-fade+(fade+100.0)*i as f64/299.0;
+                let level=v(s);assert!(level<=previous+0.000001);previous=level;
+            }
+        }
+    }
+    #[test]fn single_bass_crest_continues_softly_past_the_preference(){
+        let settings=Settings{side_reach:15,intensity:44,profile:2,edge_dissolve:100,..Settings::default()};
+        let g=Geometry::new(1920.0,1080.0,25.0,settings);
+        let h=g.horizontal();let length=h+g.vertical();
+        let limit=g.half_arc()+(g.vertical()-g.half_arc())*0.15;
+        let max_end=AwakeningEnvelope{front:0.0,bloom:0.0,side_boost:1.0}.side_limit(g,0.15);
+        let p=BassAwakening::new(0.0,1.0,settings);
+        let f=|age:f64|p.field(age,h,length,limit,70.0,max_end).unwrap();
+        let before=f(p.travel-0.001);let at=f(p.travel);let after=f(p.travel+0.001);
+        assert!(before.front<at.front&&at.front<after.front);
+        assert!((before.opacity-after.opacity).abs()<0.006);
+        let beyond=f(p.travel+0.16);
+        assert!(beyond.front>at.front);
+        let position=limit+60.0;
+        let v=beyond.value(position,(h+position)/length);
+        assert!(v>0.04&&v<=0.34);
+        assert_eq!(beyond.value(beyond.end,(h+beyond.end)/length),0.0);
+        let late=f(p.lifetime()-0.001);
+        assert!(late.opacity<0.0001);
+        let mut m=Motion::default();
+        let step=|m:&mut Motion,serial:u64|{
+            m.advance(Reading{timestamp:Some(Instant::now()),rms:0.08,bass:0.65,mid:0.45,treble:0.3,
+                bass_hit_serial:serial,bass_hit_impact:1.0,bass_hit_confidence:0.95,..Reading::default()},
+                1.0/60.0,true,settings,false);
+        };
+        for _ in 0..600{step(&mut m,0);}
+        let sample=g.sample(g.center(),g.height-g.radius-(position-g.half_arc()));
+        let before=m.frame(g,settings).pixel(sample)[3];
+        step(&mut m,1);
+        let mut peak=before;
+        for _ in 0..100{
+            step(&mut m,1);let frame=m.frame(g,settings);
+            peak=peak.max(frame.pixel(sample)[3]);
+            assert_eq!(frame.pixel(g.sample(g.width/2.0,g.center()))[3],0);
+        }
+        assert!(peak>before+3);
+        assert!(m.bass_awakenings.is_empty());
+        assert_eq!(m.energy_reach.boost(),0.0); // isolated hit still cannot hold the side extension
+        assert_eq!(settings.side_reach,15);
     }
 
 }
