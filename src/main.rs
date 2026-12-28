@@ -3140,6 +3140,8 @@ unsafe fn activate(id: i32) {
 
 unsafe extern "system" fn settings_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
     match msg {
+        windows_sys::Win32::UI::WindowsAndMessaging::WM_ENTERSIZEMOVE => { spectrum::set_window_moving(true); 0 }
+        windows_sys::Win32::UI::WindowsAndMessaging::WM_EXITSIZEMOVE => { spectrum::set_window_moving(false); 0 }
         SESSION_CHANGE_MSG => {
             match wp {
                 SESSION_UNLOCK => { spectrum::lock(hwnd, false); begin_arrival(hwnd); },
