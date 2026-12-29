@@ -210,8 +210,8 @@ retains the original full-perimeter sweep. No settings are reset or added.
 ## Rare Resonance Surge
 
 Exceptional bass impacts trigger the original Secure Arrival rainbow around the
-entire rounded perimeter. Unlock no longer automatically launches this effect; the
-manual Secure Arrival preview remains available. This uses a strict second-stage detector, not
+entire rounded perimeter. Windows unlock continues to launch the same effect;
+the manual Secure Arrival preview remains available as well. This uses a strict second-stage detector, not
 a timer or normalized bass amplitude alone: the genuine bass onset is
 followed by a roughly 75 ms peak probe. Its measured bass must dominate
 the band mix, exceed the recent decaying peak by 23%, the typical onset

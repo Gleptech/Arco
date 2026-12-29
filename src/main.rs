@@ -50,7 +50,7 @@ const SHOW_SETTINGS_MSG: u32 = WM_APP + 2;
 const ZORDER_MSG: u32 = WM_APP + 3;
 const ZORDER_TIMER: usize = 50;
 
-// Secure Arrival preview; session notifications continue to protect audio capture.
+// Secure Arrival triggers on unlock and is also shared by the rare music-impact renderer.
 const SESSION_CHANGE_MSG: u32 = 0x02B1;
 const SESSION_LOCK: usize = 0x7;
 const SESSION_UNLOCK: usize = 0x8;
@@ -3104,7 +3104,7 @@ unsafe extern "system" fn settings_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LP
         windows_sys::Win32::UI::WindowsAndMessaging::WM_EXITSIZEMOVE => { spectrum::set_window_moving(false); 0 }
         SESSION_CHANGE_MSG => {
             match wp {
-                SESSION_UNLOCK => { spectrum::lock(hwnd, false); },
+                SESSION_UNLOCK => { spectrum::lock(hwnd, false); begin_arrival(hwnd); },
                 SESSION_LOCK => { spectrum::lock(hwnd, true); cancel_arrival(hwnd, true); },
                 _ => {}
             }
