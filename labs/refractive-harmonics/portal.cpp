@@ -1,0 +1,490 @@
+// Arco · Refractive Harmonics — isolated Windows optical experiment.
+// Screen frames stay GPU-local; audio is measured from the default render
+// endpoint, never from the microphone. No recording, network, or settings writes.
+#define NOMINMAX
+#define WIN32_LEAN_AND_MEAN
+#include <windows.h>
+#include <wtsapi32.h>
+#include <d3d11_4.h>
+#include <dxgi1_3.h>
+#include <dcomp.h>
+#include <d3dcompiler.h>
+#include <mmdeviceapi.h>
+#include <audioclient.h>
+#include <mmreg.h>
+#include <winrt/base.h>
+#include <winrt/Windows.Foundation.h>
+#include <winrt/Windows.Graphics.Capture.h>
+#include <winrt/Windows.Graphics.DirectX.Direct3D11.h>
+#include <windows.graphics.capture.interop.h>
+#include <windows.graphics.directx.direct3d11.interop.h>
+#include <algorithm>
+#include <array>
+#include <atomic>
+#include <chrono>
+#include <cmath>
+#include <cstdint>
+#include <cstring>
+#include <iostream>
+#include <memory>
+#include <stdexcept>
+#include <string>
+#include <thread>
+#include <vector>
+
+using winrt::com_ptr;
+using winrt::check_hresult;
+using namespace winrt::Windows::Graphics::Capture;
+using namespace winrt::Windows::Graphics::DirectX;
+using Clock = std::chrono::steady_clock;
+constexpr float PI = 3.14159265359f;
+constexpr int MAX_BAND = 64; // physical-pixel hard limit, including dissolve
+float clamp01(float v) { return std::clamp(v, 0.f, 1.f); }
+float smooth(float from, float to, float dt, float attack, float decay) {
+    return from + (to-from)*(1.f-std::exp(-dt/(to>from?attack:decay)));
+}
+
+struct Biquad {
+    float b0{},b1{},b2{},a1{},a2{},z1{},z2{};
+    Biquad() = default;
+    Biquad(float rate,float cutoff,bool high) {
+        const float w=2*PI*std::clamp(cutoff,10.f,rate*.45f)/rate;
+        const float c=std::cos(w), alpha=std::sin(w)/std::sqrt(2.f), norm=1/(1+alpha);
+        const float b=(high?1+c:1-c)*.5f;
+        b0=b*norm; b1=(high?-2:2)*b*norm; b2=b0;
+        a1=-2*c*norm; a2=(1-alpha)*norm;
+    }
+    float tick(float x) {
+        float y=b0*x+z1; z1=b1*x-a1*y+z2; z2=b2*x-a2*y; return y;
+    }
+};
+struct Band {
+    Biquad hi,lo;
+    Band(float rate,float lower,float upper):hi(rate,lower,true),lo(rate,upper,false){}
+    float tick(float x) {return lo.tick(hi.tick(x));}
+};
+struct Channel {
+    std::array<Band,3> bands;
+    explicit Channel(float r):bands{Band(r,30,180),Band(r,180,2500),Band(r,2500,12000)}{}
+};
+struct Energy {float bass{},mid{},high{},hit{};};
+
+class Audio {
+    com_ptr<IAudioClient> client;
+    com_ptr<IAudioCaptureClient> capture;
+    WAVEFORMATEX* format{};
+    std::vector<Channel> channels;
+    bool floating{}, started{};
+    int bits{}, bytes{};
+    std::array<float,3> peak{.075f,.045f,.025f}, env{};
+    float previousBass{}, baseline{}, impulse{}, sinceHit{1.f};
+public:
+    ~Audio(){if(started)client->Stop(); if(format)CoTaskMemFree(format);}
+    void start(){
+        com_ptr<IMMDeviceEnumerator> e;
+        check_hresult(CoCreateInstance(__uuidof(MMDeviceEnumerator),nullptr,CLSCTX_ALL,
+            __uuidof(IMMDeviceEnumerator),e.put_void()));
+        com_ptr<IMMDevice> endpoint;
+        check_hresult(e->GetDefaultAudioEndpoint(eRender,eConsole,endpoint.put()));
+        check_hresult(endpoint->Activate(__uuidof(IAudioClient),CLSCTX_ALL,nullptr,client.put_void()));
+        check_hresult(client->GetMixFormat(&format));
+        auto tag=format->wFormatTag;
+        if(tag==WAVE_FORMAT_EXTENSIBLE && format->cbSize>=22)
+            tag=static_cast<WORD>(reinterpret_cast<WAVEFORMATEXTENSIBLE*>(format)->SubFormat.Data1);
+        floating=tag==WAVE_FORMAT_IEEE_FLOAT;
+        bits=format->wBitsPerSample; bytes=bits/8;
+        if((!floating && tag!=WAVE_FORMAT_PCM) || (floating && bits!=32) ||
+            (!floating && bits!=16 && bits!=24 && bits!=32) || !format->nChannels ||
+            format->nBlockAlign < format->nChannels*bytes)
+            throw std::runtime_error("Unsupported WASAPI mix format");
+        for(unsigned i=0;i<format->nChannels;++i) channels.emplace_back(float(format->nSamplesPerSec));
+        check_hresult(client->Initialize(AUDCLNT_SHAREMODE_SHARED,AUDCLNT_STREAMFLAGS_LOOPBACK,
+            1000000,0,format,nullptr)); // 100 ms buffer, polled without blocking
+        check_hresult(client->GetService(__uuidof(IAudioCaptureClient),capture.put_void()));
+        check_hresult(client->Start()); started=true;
+    }
+    float sample(const BYTE* p) const {
+        if(floating){float v; std::memcpy(&v,p,4);return std::isfinite(v)?std::clamp(v,-1.f,1.f):0.f;}
+        if(bits==16){int16_t v;std::memcpy(&v,p,2);return v/32768.f;}
+        if(bits==24){int32_t v=p[0]|(p[1]<<8)|(p[2]<<16);if(v&0x800000)v-=0x1000000;return v/8388608.f;}
+        int32_t v;std::memcpy(&v,p,4);return v/2147483648.f;
+    }
+    Energy read(float dt) {
+        std::array<double,3> sum{}; unsigned count=0;
+        if(started){
+            UINT32 packet=0; check_hresult(capture->GetNextPacketSize(&packet));
+            // Cap work if the endpoint delivers a backlog.
+            for(int n=0;packet && n<32;++n){
+                BYTE* data=nullptr; UINT32 frames=0; DWORD flags=0;
+                check_hresult(capture->GetBuffer(&data,&frames,&flags,nullptr,nullptr));
+                bool silent=(flags&AUDCLNT_BUFFERFLAGS_SILENT)!=0 || !data;
+                for(UINT32 i=0;i<frames;++i)for(unsigned ch=0;ch<channels.size();++ch){
+                    float x=silent?0.f:sample(data+i*format->nBlockAlign+ch*bytes);
+                    for(int j=0;j<3;++j){float y=channels[ch].bands[j].tick(x);sum[j]+=double(y)*y;}
+                    ++count;
+                }
+                check_hresult(capture->ReleaseBuffer(frames));
+                check_hresult(capture->GetNextPacketSize(&packet));
+            }
+        }
+        constexpr std::array<float,3> floors{.075f,.045f,.025f};
+        for(int j=0;j<3;++j){
+            float raw=count?static_cast<float>(std::sqrt(sum[j]/count)):0.f;
+            peak[j]=std::max({floors[j],raw,peak[j]*std::exp(-dt/4.f)});
+            float target=clamp01((raw-.0006f)/peak[j]);
+            env[j]=smooth(env[j],target,dt,j==2?.018f:.035f,j==0?.24f:j==1?.18f:.09f);
+        }
+        sinceHit+=dt;
+        float rise=env[0]-previousBass;
+        if(env[0]>.26f && rise>.045f && env[0]>baseline+.10f && sinceHit>.20f){
+            impulse=std::max(impulse,clamp01(env[0]*.8f+rise*2.f)); sinceHit=0;
+        }
+        previousBass=env[0]; baseline=smooth(baseline,env[0],dt,.45f,.60f);
+        impulse*=std::exp(-dt/.29f);
+        return {env[0],env[1],env[2],impulse};
+    }
+};
+
+// One pixel shader samples the actual captured background. RGB separation is
+// separate texture sampling, not a rainbow overlay. The signed-distance mask
+// has exact zero outside the rounded edge band; the inward soft fade is C1.
+const char* SHADER=R"HLSL(
+cbuffer Params : register(b0) {
+    float2 size; float time; float depth;
+    float radius; float strength; float dispersion; float enabled;
+    float bass; float mid; float high; float hit;
+    float reduced; float preview; float pad1; float pad2;
+};
+Texture2D desktop : register(t0);
+SamplerState linearClamp : register(s0);
+struct VOut {float4 position:SV_Position;};
+VOut VS(uint id:SV_VertexID) {
+    VOut o; float2 v=float2((id<<1)&2,id&2);
+    o.position=float4(v*float2(2,-2)+float2(-1,1),0,1); return o;
+}
+float sdRound(float2 p,float2 halfSize,float r) {
+    float2 q=abs(p)-halfSize+r;
+    return min(max(q.x,q.y),0)+length(max(q,0))-r;
+}
+float3 spectrum(float t) {
+    return .58+.42*cos(6.2831853*(t+float3(0,.67,.33)));
+}
+float4 PS(VOut i):SV_Target {
+    float2 px=i.position.xy, halfSize=size*.5;
+    // Fast reject: the full-screen triangle does no texture sampling in center.
+    float2 border=min(px,size-px);
+    float4 base=0; [branch] if(preview>.5) base=float4(desktop.SampleLevel(linearClamp,px/size,0).rgb,1);
+    if(min(border.x,border.y)>64 || enabled<.001) return base;
+    float2 p=px-halfSize;
+    float r=min(radius,min(halfSize.x,halfSize.y)-1);
+    float sd=sdRound(p,halfSize,r), d=-sd;
+    if(d<-.75 || d>64) return base;
+    float2 q=abs(p)-halfSize+r;
+    float2 n=sign(p)*max(q,0);
+    if(dot(n,n)<.0001) n=(q.x>q.y)?float2(sign(p.x),0):float2(0,sign(p.y));
+    n=normalize(n+float2(1e-7,1e-7));
+    float2 tangent=float2(-n.y,n.x);
+    float phase=atan2(p.y/max(halfSize.y,1),p.x/max(halfSize.x,1));
+    float travel=lerp(time,0,reduced);
+    float wave=sin(phase*11-travel*3.1);
+    float drift=sin(phase*5+travel*1.45);
+    // Bass flexes the lens, mids undulate the surface, highs sharpen the glint.
+    float width=clamp(depth*(.85+.13*mid*wave+.10*mid*drift+
+        strength*(.28*bass+.48*hit)),4,60);
+    if(d>width) return base;
+    float u=saturate(d/width);
+    float fall=1-smoothstep(.26,1,u);
+    float edge=smoothstep(-.75,.85,d);
+    float bell=sin(3.14159265*u);
+    float bend=bell*(2.0+strength*(4.5+bass*8+hit*13+mid*wave*2));
+    float2 offset=(-n*bend+tangent*wave*mid*strength*3*bell);
+    float spread=dispersion*bell*(.55+strength*(high*2+hit*.6));
+    float2 uv=clamp((px+offset)/size,.5/size,1-.5/size);
+    float2 split=(n+.26*tangent)*spread/size;
+    float3 refracted=float3(desktop.SampleLevel(linearClamp,uv+split,0).r,
+                          desktop.SampleLevel(linearClamp,uv,0).g,
+                          desktop.SampleLevel(linearClamp,uv-split,0).b);
+    float glint=pow(saturate(.5+.5*sin(phase*18-travel*5.2)),12);
+    float rim=exp(-pow((u-.11)/.105,2));
+    float inner=exp(-pow((u-.33)/.15,2));
+    float3 hue=spectrum(phase*.28+travel*.13+mid*.16);
+    // Mostly optical glass; color accents are bounded, not additive white.
+    float reflect=saturate(.085+strength*(.10*mid+.23*hit+.30*high*glint));
+    float3 color=lerp(refracted,hue,dispersion*reflect*inner);
+    color=lerp(color,lerp(hue,float3(.91,.96,1),.32),rim*reflect);
+    float a=saturate(edge*fall*enabled*(.72+strength*(.13+bass*.10+hit*.04)));
+    if(preview>.5) return float4(lerp(base.rgb,saturate(color),a),1);
+    return float4(saturate(color)*a,a); // premultiplied for DirectComposition
+}
+)HLSL";
+com_ptr<ID3DBlob> compile(const char* entry,const char* target){
+    com_ptr<ID3DBlob> code,err;
+    HRESULT hr=D3DCompile(SHADER,std::strlen(SHADER),"portal.hlsl",nullptr,nullptr,
+        entry,target,D3DCOMPILE_ENABLE_STRICTNESS|D3DCOMPILE_OPTIMIZATION_LEVEL3,0,code.put(),err.put());
+    if(FAILED(hr) && err) std::cerr<<static_cast<const char*>(err->GetBufferPointer())<<"\n";
+    check_hresult(hr);return code;
+}
+struct alignas(16) Params {
+    float w,h,time,depth,radius,strength,dispersion,enabled;
+    float bass,mid,high,hit,reduced,preview,pad[2];
+};
+static_assert(sizeof(Params)==64);
+struct Options {
+    float depth=23,radius=26,strength=.82f,dispersion=.65f;
+    int fps=60; bool pulse=false,selftest=false,preview=false;
+};
+Options parse(int argc,char** argv){
+    Options o;
+    for(int i=1;i<argc;++i){
+        std::string s=argv[i];
+        auto value=[&](){if(++i>=argc)throw std::runtime_error("Missing option value");float v=std::stof(argv[i]);if(!std::isfinite(v))throw std::runtime_error("Nonfinite option");return v;};
+        if(s=="--depth")o.depth=std::clamp(value(),5.f,44.f);
+        else if(s=="--radius")o.radius=std::clamp(value(),1.f,48.f);
+        else if(s=="--strength")o.strength=clamp01(value());
+        else if(s=="--dispersion")o.dispersion=clamp01(value());
+        else if(s=="--fps")o.fps=static_cast<int>(std::clamp(value(),30.f,144.f));
+        else if(s=="--pulse")o.pulse=true;
+        else if(s=="--self-test")o.selftest=true;
+        else if(s=="--preview")o.preview=true;
+        else throw std::runtime_error("Unknown option: "+s);
+    } return o;
+}
+bool running=true, pulseMode=false, visible=true;
+LRESULT CALLBACK proc(HWND hwnd,UINT msg,WPARAM wp,LPARAM lp){
+    switch(msg){
+        case WM_NCHITTEST:return HTTRANSPARENT;
+        case WM_MOUSEACTIVATE:return MA_NOACTIVATE;
+        case WM_HOTKEY:
+            if(wp==1) running=false;
+            if(wp==2){pulseMode=!pulseMode;std::cout<<(pulseMode?"Synthetic pulse mode\n":"Live audio mode\n");}
+            if(wp==3)visible=!visible;
+            return 0;
+        case WM_DISPLAYCHANGE: case WM_CLOSE: case WM_DESTROY: running=false;return 0;
+        case WM_WTSSESSION_CHANGE:if(wp==WTS_SESSION_LOCK)running=false;return 0;
+        case WM_POWERBROADCAST:if(wp==PBT_APMSUSPEND)running=false;return TRUE;
+    }
+    return DefWindowProcW(hwnd,msg,wp,lp);
+}
+struct Window {
+    HWND hwnd{};
+    ~Window(){if(hwnd){ShowWindow(hwnd,SW_HIDE);for(int i=1;i<=3;++i)UnregisterHotKey(hwnd,i);WTSUnRegisterSessionNotification(hwnd);DestroyWindow(hwnd);}}
+    void create(RECT rect,bool preview){
+        WNDCLASSW wc{};wc.lpfnWndProc=proc;wc.hInstance=GetModuleHandleW(nullptr);wc.lpszClassName=L"ArcoRefractiveLab";
+        if(!RegisterClassW(&wc))winrt::throw_last_error();
+        int w=rect.right-rect.left,h=rect.bottom-rect.top;
+        hwnd=CreateWindowExW(WS_EX_TOPMOST|WS_EX_TOOLWINDOW|WS_EX_NOACTIVATE|WS_EX_TRANSPARENT|WS_EX_NOREDIRECTIONBITMAP,
+            wc.lpszClassName,L"Arco Refractive Harmonics",WS_POPUP,rect.left,rect.top,w,h,
+            nullptr,nullptr,wc.hInstance,nullptr);
+        if(!hwnd)winrt::throw_last_error();
+        // Region excludes center from hit testing even on builds where
+        // WS_EX_TRANSPARENT is only a paint-order hint.
+        if(!preview){
+        HRGN ring=CreateRectRgn(0,0,w,h),inner=CreateRectRgn(MAX_BAND,MAX_BAND,w-MAX_BAND,h-MAX_BAND);
+        if(!ring||!inner||CombineRgn(ring,ring,inner,RGN_DIFF)==ERROR){
+            if(ring)DeleteObject(ring);if(inner)DeleteObject(inner);throw std::runtime_error("Edge window region failed");
+        }
+        DeleteObject(inner);if(!SetWindowRgn(hwnd,ring,FALSE)){DeleteObject(ring);winrt::throw_last_error();}
+        }
+        if(!RegisterHotKey(hwnd,1,MOD_CONTROL|MOD_ALT|MOD_NOREPEAT,VK_F12))
+            throw std::runtime_error("Emergency exit shortcut unavailable; stop before showing overlay.");
+        if(!RegisterHotKey(hwnd,2,MOD_CONTROL|MOD_ALT|MOD_NOREPEAT,VK_F11))
+            std::cerr<<"Pulse toggle hotkey unavailable. Use --pulse when launching.\n";
+        if(!RegisterHotKey(hwnd,3,MOD_CONTROL|MOD_ALT|MOD_NOREPEAT,VK_F10))
+            std::cerr<<"Hide hotkey unavailable. Exit with Ctrl+Alt+F12.\n";
+        if(!WTSRegisterSessionNotification(hwnd,NOTIFY_FOR_THIS_SESSION))
+            throw std::runtime_error("Could not register lock notification.");
+    }
+    void exclude(){
+        // Called after the composition visual is established, before capture.
+        if(!SetWindowDisplayAffinity(hwnd,WDA_EXCLUDEFROMCAPTURE))
+            throw std::runtime_error("Windows rejected overlay capture exclusion. Lab stopped to prevent recursive refraction; use --preview.");
+        DWORD affinity=0;
+        if(GetWindowDisplayAffinity(hwnd,&affinity)&&affinity!=WDA_EXCLUDEFROMCAPTURE)
+            throw std::runtime_error("Overlay capture exclusion unavailable; Windows 10 2004+ required.");
+    }
+};
+struct Renderer {
+    com_ptr<ID3D11Device> dev;com_ptr<ID3D11DeviceContext> ctx;
+    com_ptr<IDXGIDevice> dxgi;com_ptr<IDXGISwapChain1> swap;
+    com_ptr<IDCompositionDevice> comp;com_ptr<IDCompositionTarget> target;com_ptr<IDCompositionVisual> visual;
+    com_ptr<ID3D11RenderTargetView> rtv;com_ptr<ID3D11Texture2D> texture;
+    com_ptr<ID3D11ShaderResourceView> srv;
+    com_ptr<ID3D11VertexShader> vs;com_ptr<ID3D11PixelShader> ps;
+    com_ptr<ID3D11Buffer> constants;com_ptr<ID3D11SamplerState> sampler;
+    unsigned w{},h{};
+    void start(HWND hwnd,unsigned width,unsigned height){
+        w=width;h=height;D3D_FEATURE_LEVEL level{};
+        check_hresult(D3D11CreateDevice(nullptr,D3D_DRIVER_TYPE_HARDWARE,nullptr,D3D11_CREATE_DEVICE_BGRA_SUPPORT,
+            nullptr,0,D3D11_SDK_VERSION,dev.put(),&level,ctx.put()));
+        auto multi=ctx.as<ID3D11Multithread>();multi->SetMultithreadProtected(TRUE);
+        dxgi=dev.as<IDXGIDevice>();
+        com_ptr<IDXGIAdapter> adapter;check_hresult(dxgi->GetAdapter(adapter.put()));
+        com_ptr<IDXGIFactory2> factory;check_hresult(adapter->GetParent(__uuidof(IDXGIFactory2),factory.put_void()));
+        DXGI_SWAP_CHAIN_DESC1 desc{};desc.Width=w;desc.Height=h;desc.Format=DXGI_FORMAT_B8G8R8A8_UNORM;
+        desc.SampleDesc.Count=1;desc.BufferUsage=DXGI_USAGE_RENDER_TARGET_OUTPUT;desc.BufferCount=2;
+        desc.Scaling=DXGI_SCALING_STRETCH;desc.SwapEffect=DXGI_SWAP_EFFECT_FLIP_SEQUENTIAL;
+        desc.AlphaMode=DXGI_ALPHA_MODE_PREMULTIPLIED;
+        check_hresult(factory->CreateSwapChainForComposition(dev.get(),&desc,nullptr,swap.put()));
+        check_hresult(DCompositionCreateDevice(dxgi.get(),__uuidof(IDCompositionDevice),comp.put_void()));
+        check_hresult(comp->CreateTargetForHwnd(hwnd,TRUE,target.put()));
+        check_hresult(comp->CreateVisual(visual.put()));
+        check_hresult(visual->SetContent(swap.get()));
+        check_hresult(target->SetRoot(visual.get()));check_hresult(comp->Commit());
+        com_ptr<ID3D11Texture2D> back;check_hresult(swap->GetBuffer(0,__uuidof(ID3D11Texture2D),back.put_void()));
+        check_hresult(dev->CreateRenderTargetView(back.get(),nullptr,rtv.put()));
+        D3D11_TEXTURE2D_DESC tex{};tex.Width=w;tex.Height=h;tex.MipLevels=1;tex.ArraySize=1;
+        tex.Format=DXGI_FORMAT_B8G8R8A8_UNORM;tex.SampleDesc.Count=1;tex.Usage=D3D11_USAGE_DEFAULT;
+        tex.BindFlags=D3D11_BIND_SHADER_RESOURCE;
+        check_hresult(dev->CreateTexture2D(&tex,nullptr,texture.put()));
+        check_hresult(dev->CreateShaderResourceView(texture.get(),nullptr,srv.put()));
+        auto v=compile("VS","vs_5_0"),p=compile("PS","ps_5_0");
+        check_hresult(dev->CreateVertexShader(v->GetBufferPointer(),v->GetBufferSize(),nullptr,vs.put()));
+        check_hresult(dev->CreatePixelShader(p->GetBufferPointer(),p->GetBufferSize(),nullptr,ps.put()));
+        D3D11_BUFFER_DESC cb{};cb.ByteWidth=sizeof(Params);cb.Usage=D3D11_USAGE_DEFAULT;cb.BindFlags=D3D11_BIND_CONSTANT_BUFFER;
+        check_hresult(dev->CreateBuffer(&cb,nullptr,constants.put()));
+        D3D11_SAMPLER_DESC sd{};sd.Filter=D3D11_FILTER_MIN_MAG_MIP_LINEAR;
+        sd.AddressU=sd.AddressV=sd.AddressW=D3D11_TEXTURE_ADDRESS_CLAMP;sd.ComparisonFunc=D3D11_COMPARISON_NEVER;sd.MaxLOD=D3D11_FLOAT32_MAX;
+        check_hresult(dev->CreateSamplerState(&sd,sampler.put()));
+    }
+    void copy(const Direct3D11CaptureFrame& frame){
+        auto access=frame.Surface().as<::Windows::Graphics::DirectX::Direct3D11::IDirect3DDxgiInterfaceAccess>();
+        com_ptr<ID3D11Texture2D> src;check_hresult(access->GetInterface(__uuidof(ID3D11Texture2D),src.put_void()));
+        D3D11_TEXTURE2D_DESC d{};src->GetDesc(&d);
+        if(d.Width!=w || d.Height!=h || frame.ContentSize().Width!=int(w) || frame.ContentSize().Height!=int(h))
+            throw std::runtime_error("Capture size changed; restart experiment.");
+        // Unbind before writing the SRV's resource. GPU-to-GPU, never mapped.
+        ID3D11ShaderResourceView* nil=nullptr;ctx->PSSetShaderResources(0,1,&nil);
+        ctx->CopyResource(texture.get(),src.get());
+    }
+    void pattern(){
+        // High-contrast architectural grid, generated once; no desktop capture.
+        std::vector<uint32_t> pixels(size_t(w)*h);
+        for(unsigned y=0;y<h;++y)for(unsigned x=0;x<w;++x){
+            float a=float(x)/w,b=float(y)/h;
+            float wave=std::sin(a*11.f+b*8.f);
+            int r=int(30+75*a+30*wave),g=int(45+70*(1-b)+20*wave),bl=int(80+100*b+25*wave);
+            if(x%32<2 || y%32<2){r+=62;g+=62;bl+=62;}
+            if((x/96+y/96)%2==0){r+=15;g+=15;bl+=15;}
+            pixels[size_t(y)*w+x]=0xff000000u|(uint32_t(std::clamp(r,0,255))<<16)|
+                (uint32_t(std::clamp(g,0,255))<<8)|uint32_t(std::clamp(bl,0,255));
+        }
+        ctx->UpdateSubresource(texture.get(),0,nullptr,pixels.data(),w*4,0);
+    }
+    void draw(const Params& p){
+        const float clear[]={0,0,0,0};ctx->ClearRenderTargetView(rtv.get(),clear);
+        D3D11_VIEWPORT vp{0,0,float(w),float(h),0,1};ctx->RSSetViewports(1,&vp);
+        ID3D11RenderTargetView* rt=rtv.get();ctx->OMSetRenderTargets(1,&rt,nullptr);
+        ctx->IASetPrimitiveTopology(D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+        ctx->VSSetShader(vs.get(),nullptr,0);ctx->PSSetShader(ps.get(),nullptr,0);
+        ctx->UpdateSubresource(constants.get(),0,nullptr,&p,0,0);
+        ID3D11Buffer* cb=constants.get();ctx->PSSetConstantBuffers(0,1,&cb);
+        ID3D11ShaderResourceView* s=srv.get();ctx->PSSetShaderResources(0,1,&s);
+        ID3D11SamplerState* ss=sampler.get();ctx->PSSetSamplers(0,1,&ss);
+        ctx->Draw(3,0);
+        // Present can be paced by compositor; no forced CPU readback.
+        check_hresult(swap->Present(1,0));
+    }
+};
+Energy simulated(float t){
+    float phase=std::fmod(t*1.45f,1.f);
+    float hit=std::pow(1-phase,5.f);
+    return {.26f+.66f*hit,.45f+.28f*std::sin(t*2.3f),.24f+.65f*std::pow(std::max(0.f,std::sin(t*13)),12.f),hit};
+}
+void test(){
+    auto v=compile("VS","vs_5_0"),p=compile("PS","ps_5_0");
+    for(int band=0;band<3;++band){
+        Channel c(48000);std::array<double,3> power{};
+        float freq=std::array<float,3>{75,700,8000}[band];
+        for(int i=0;i<48000;++i){float x=.4f*std::sin(2*PI*freq*i/48000);
+            for(int j=0;j<3;++j){float y=c.bands[j].tick(x);if(i>4800)power[j]+=double(y)*y;}}
+        for(int j=0;j<3;++j)if(j!=band&&power[band]<power[j]*4)throw std::runtime_error("Band separation test failed");
+    }
+    if(smooth(0,1,.05f,.02f,.2f)<=smooth(1,0,.05f,.02f,.2f))
+        throw std::runtime_error("Envelope test failed");
+    std::cout<<"PASS: both HLSL shaders compile; three frequency bands separate; envelopes respond.\n";
+}
+int run(const Options& o){
+    if(!o.preview&&!GraphicsCaptureSession::IsSupported())throw std::runtime_error("Windows Graphics Capture not supported. Try --preview.");
+    SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
+    HMONITOR monitor=MonitorFromPoint(POINT{0,0},MONITOR_DEFAULTTOPRIMARY);
+    MONITORINFO mi{sizeof(mi)};if(!GetMonitorInfoW(monitor,&mi))winrt::throw_last_error();
+    auto rect=mi.rcMonitor;unsigned w=rect.right-rect.left,h=rect.bottom-rect.top;
+    if(o.preview){
+        unsigned pw=std::min(1000u,w*8/10),ph=std::min(600u,h*8/10);
+        rect.left+=(w-pw)/2;rect.top+=(h-ph)/2;w=pw;h=ph;
+        rect.right=rect.left+w;rect.bottom=rect.top+h;
+    }
+    if(w<2*MAX_BAND+1||h<2*MAX_BAND+1)throw std::runtime_error("Display too small.");
+    Window window;window.create(rect,o.preview);
+    Renderer renderer;renderer.start(window.hwnd,w,h);
+    GraphicsCaptureItem item{nullptr};
+    Direct3D11CaptureFramePool pool{nullptr};
+    GraphicsCaptureSession session{nullptr};
+    winrt::event_token token{};
+    auto closed=std::make_shared<std::atomic<bool>>(false);
+    if(!o.preview){
+    window.exclude();
+    auto interop=winrt::get_activation_factory<GraphicsCaptureItem,IGraphicsCaptureItemInterop>();
+    check_hresult(interop->CreateForMonitor(monitor,winrt::guid_of<GraphicsCaptureItem>(),winrt::put_abi(item)));
+    auto sz=item.Size();
+    if(sz.Width!=int(w)||sz.Height!=int(h))throw std::runtime_error("Display capture size mismatch.");
+    com_ptr<::IInspectable> inspect;
+    check_hresult(CreateDirect3D11DeviceFromDXGIDevice(renderer.dxgi.get(),inspect.put()));
+    auto device=inspect.as<Direct3D11::IDirect3DDevice>();
+    pool=Direct3D11CaptureFramePool::CreateFreeThreaded(device,DirectXPixelFormat::B8G8R8A8UIntNormalized,2,sz);
+    session=pool.CreateCaptureSession(item);
+    // Do not capture the cursor: it remains rendered by Windows above the effect.
+    session.IsCursorCaptureEnabled(false);
+    token=item.Closed([closed](auto&&,auto&&){closed->store(true);});
+    }else renderer.pattern();
+    Audio audio;bool audioOk=true;
+    try{audio.start();}catch(...){audioOk=false;std::cerr<<"WASAPI unavailable. Use Ctrl+Alt+F11 for pulse mode.\n";}
+    std::cout<<"Arco Refractive Harmonics | "<<w<<"x"<<h<<" | "<<o.fps<<" fps cap\n"
+        <<"Ctrl+Alt+F12: exit | Ctrl+Alt+F11: live/pulse | Ctrl+Alt+F10: hide/show\n"
+        <<(o.preview?"Recordable grid preview; no desktop capture.\n":"Primary display only. Capture is GPU-local.\n");
+    pulseMode=o.pulse;if(session)session.StartCapture();
+    auto start=Clock::now(),last=start;bool haveFrame=o.preview,shown=false;
+    float activation=0;BOOL motion=TRUE;SystemParametersInfoW(SPI_GETCLIENTAREAANIMATION,0,&motion,0);
+    while(running&&!closed->load()){
+        auto begin=Clock::now();
+        MSG msg;while(PeekMessageW(&msg,nullptr,0,0,PM_REMOVE)){
+            if(msg.message==WM_QUIT)running=false;TranslateMessage(&msg);DispatchMessageW(&msg);
+        }
+        if(!running)break;
+        Direct3D11CaptureFrame latest{nullptr};
+        // Drain at most two frames; keep only newest.
+        if(pool)for(int i=0;i<2;++i){auto f=pool.TryGetNextFrame();if(!f)break;if(latest)latest.Close();latest=std::move(f);}
+        if(latest){renderer.copy(latest);latest.Close();haveFrame=true;}
+        if(!haveFrame&&begin-start>std::chrono::seconds(5))throw std::runtime_error("No desktop frames received.");
+        // A static desktop may not issue frames. On activity, use newest texture.
+        float dt=std::clamp(std::chrono::duration<float>(begin-last).count(),.001f,.1f);last=begin;
+        float t=std::chrono::duration<float>(begin-start).count();
+        Energy e{};
+        if(audioOk){try{e=audio.read(dt);}catch(...){audioOk=false;std::cerr<<"Audio endpoint changed; restart for live mode.\n";}}
+        if(pulseMode)e=simulated(t);
+        activation=smooth(activation,visible?1.f:0.f,dt,.18f,.15f);
+        if(haveFrame){
+            Params p{float(w),float(h),t,o.depth,o.radius,o.strength,o.dispersion,activation,
+                e.bass,e.mid,e.high,e.hit,motion?0.f:1.f,o.preview?1.f:0.f,{0,0}};
+            renderer.draw(p);
+            if(!shown&&visible){ShowWindow(window.hwnd,SW_SHOWNOACTIVATE);
+                SetWindowPos(window.hwnd,HWND_TOPMOST,0,0,0,0,SWP_NOMOVE|SWP_NOSIZE|SWP_NOACTIVATE|SWP_SHOWWINDOW);
+                shown=true;
+            }
+            if(shown&&!visible&&activation<.005f){ShowWindow(window.hwnd,SW_HIDE);shown=false;}
+        }
+        std::this_thread::sleep_until(begin+std::chrono::duration_cast<Clock::duration>(std::chrono::duration<double>(1.0/o.fps)));
+    }
+    ShowWindow(window.hwnd,SW_HIDE);if(item)item.Closed(token);if(session)session.Close();if(pool)pool.Close();
+    return 0;
+}
+int main(int argc,char** argv){
+    try{
+        auto o=parse(argc,argv);
+        if(o.selftest){test();return 0;}
+        winrt::init_apartment(winrt::apartment_type::multi_threaded);
+        return run(o);
+    }catch(const winrt::hresult_error& e){
+        std::cerr<<"Windows error 0x"<<std::hex<<static_cast<uint32_t>(e.code().value)<<": "<<winrt::to_string(e.message())<<"\n";return 1;
+    }catch(const std::exception& e){std::cerr<<e.what()<<"\n";return 1;}
+}

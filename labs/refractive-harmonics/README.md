@@ -1,0 +1,70 @@
+# Arco · Refractive Harmonics
+
+A deliberately separate, native Windows GPU prototype based on the latest
+Harmonics bass-explosion experiment. It does **not** modify the Rust executable,
+Arco settings, or the public release.
+
+## Try the portal
+
+Windows 11 (or Windows 10 2004+), current Windows SDK/C++ Build Tools, and a
+D3D11 GPU are required. Start in the repository root with PowerShell:
+
+```powershell
+.\labs\refractive-harmonics\build.cmd
+if ($LASTEXITCODE -ne 0) { throw "Portal build failed" }
+Get-Process arco -ErrorAction SilentlyContinue | Stop-Process
+.\labs\refractive-harmonics\out\arco-portal.exe
+```
+
+Play music through the default output device. Put a textured wallpaper or a
+browser/document with visible lines near the screen edge; move it slowly and
+watch the glass bend the *real* pixels. The default is 23 px glass depth, a
+26 px corner radius, and a 60 fps target. The center is not composited.
+
+- **Ctrl+Alt+F12**: exit immediately.
+- **Ctrl+Alt+F11**: toggle actual output-audio response / simulated pulses.
+- **Ctrl+Alt+F10**: hide or show the overlay (useful if an edge blocks input).
+- In the console, Ctrl+C or Task Manager can also terminate the process.
+
+Optional more expressive lens:
+```powershell
+.\labs\refractive-harmonics\out\arco-portal.exe --depth 34 --radius 32 --strength 1 --dispersion 0.8
+```
+
+To record/test without capturing a real desktop:
+```powershell
+.\labs\refractive-harmonics\out\arco-portal.exe --preview --pulse --depth 34
+```
+This displays a smaller procedural grid; the same shader refracts the grid at
+its perimeter. Live system audio also works with `--preview` alone.
+`--fps 30` caps rendering for an older GPU; `--fps 120` or `--fps 144`
+requests higher rates subject to the display and compositor.
+
+## Pipeline
+
+Windows Graphics Capture → GPU texture → HLSL rounded edge signed-distance
+mask → Direct3D 11 premultiplied-alpha swap chain → DirectComposition.
+WASAPI loopback computes independent 30–180 Hz, 180–2500 Hz and 2500–12000 Hz
+envelopes; bass affects optical displacement and depth, mids affect the surface
+undulation, highs control channel split and traveling specular accents.
+The glass has exact zero alpha past its bounded edge mask, not a full-screen tint.
+No captured frames or audio samples are saved or transmitted. The cursor is
+excluded from the capture. No microphone is opened.
+
+## Lab limitations
+
+- One primary SDR display only. No HDR calibration, no exclusive-fullscreen
+  support, no automatic monitor/device changes; exit and restart on changes.
+- The live overlay is explicitly excluded from screen capture to prevent
+  recursive refraction. OBS display capture may therefore omit it. The
+  recordable grid preview is the alternative.
+- Windows may show its own capture indicator/border. It is not hidden by this lab.
+- Edge click-through is best effort with DirectComposition. The central area
+  is physically removed from the window region; use the hide shortcut if
+  clicks close to the bezel/taskbar are blocked.
+- If capture exclusion is rejected, the lab exits before starting capture.
+  If you see recursive visuals, use the exit shortcut and report them.
+- Self-test compiles both HLSL shader stages and checks three-band filter
+  isolation and envelope response; it does not claim to validate visual
+  compositing, real hardware latency, GPU load, or the capture exclusion on
+  the user's Windows machine.

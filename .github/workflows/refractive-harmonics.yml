@@ -1,0 +1,19 @@
+name: Refractive Harmonics Windows experiment
+on:
+  push:
+    branches: ['labs/refractive-harmonics']
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  optical-prototype:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Build and test HLSL and audio bands
+        shell: cmd
+        run: labs\refractive-harmonics\build.cmd
+      - uses: actions/upload-artifact@v4
+        with:
+          name: arco-refractive-harmonics
+          path: labs/refractive-harmonics/out/arco-portal.exe
