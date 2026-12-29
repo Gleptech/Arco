@@ -246,3 +246,13 @@ respecting the configured threshold and 14-second cooldown) instead triggers
 the full-perimeter Secure Arrival spectrum. Other accepted bass hits keep their
 approved center-out motion. Bass activation wave and Reduce
 Motion retain their behavior. Onboarding demonstrates the exception visually.
+
+## Counterflow bass response
+
+Harmonic Intelligence's ordinary qualified bass impacts now create independent
+inward and outward currents on a single signed contour. They alternate direction
+on real hits and bias strength from stereo balance. Overlap uses existing bounded
+headroom and soft side reach; the signed contour meets continuously at the anchor
+center. Startup, Secure Arrival on unlock, rare full-border explosions, and
+mid/high accents remain independent. The full-border palette is cyclic and a
+regression checks adjacent pixels at bottom center and the angular wrap seam.

@@ -84,4 +84,18 @@ mod tests{
         Flash::new(0.0,1.0).unwrap().over(sample,&mut p);
         assert_eq!(p,original);assert!(Flash::new(0.5,0.0).is_none());
     }
+    #[test]fn full_spectrum_has_no_bottom_center_or_wrap_seam(){
+        for (w,h) in [(1920.,1080.),(3440.,1440.),(1280.,1024.)]{
+            for age in [0.12,0.5,0.9,1.4]{
+                let flash=Flash::new(age,1.0).unwrap();
+                for (x1,y1,x2,y2) in [(w/2.-0.5,h-1.,w/2.+0.5,h-1.),(1.,h/2.-0.5,1.,h/2.+0.5)]{
+                    let mut left=[0;4];let mut right=[0;4];
+                    flash.over(Sample::new(x1,y1,w,h,25.).unwrap(),&mut left);
+                    flash.over(Sample::new(x2,y2,w,h,25.).unwrap(),&mut right);
+                    assert!(left.iter().zip(right).all(|(l,r)|l.abs_diff(r)<=2));
+                }
+            }
+        }
+    }
+
 }
