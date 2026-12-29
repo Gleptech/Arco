@@ -618,52 +618,25 @@ fn continuous_side_dissolve(s:f64,limit:f64,fade:f64,end:f64,opacity:f64)->f64{
 // rather than hitting a fixed boundary and launching a second pulse.
 const BASS_OVERFLOW_TIME:f64=0.42;
 #[derive(Clone,Copy,Debug)]
-struct BassAwakening{birth:f64,power:f64,travel:f64,orientation:f64,pan:f64}
-// A single signed path runs through the selected edge center. Both currents
-// are evaluated on it, so the left and right pixels meet at identical energy.
+struct BassAwakening{birth:f64,power:f64,travel:f64}
 #[derive(Clone,Copy,Debug)]
-struct CounterField{inward:f64,outward:f64,width:f64,power:f64,inward_gain:f64,outward_gain:f64,limit:f64,fade:f64,end:f64,horizontal:f64}
-impl CounterField{
-    fn value(self,s:f64,side:f64)->f64{
-        let signed=side*(s+self.horizontal);
-        let crest=|front:f64,width:f64|(-0.5*((signed-front)/width.max(1.0)).powi(2)).exp();
-        let a=self.inward_gain*crest(self.inward,self.width);
-        let b=self.outward_gain*crest(self.outward,self.width*1.35);
-        self.power*(a+b-a*b)*side_dissolve(s,self.limit,self.fade,self.end,0.34)
-    }
-}
-#[derive(Clone,Copy,Debug)]
-struct BassField{front:f32,opacity:f64,limit:f64,fade:f64,end:f64}
+struct BassField{front:f32,opacity:f64,limit:f64,fade:f64,end:f64,corner:f64}
 impl BassField{
     fn value(self,s:f64,along:f64)->f64{
         let contour=side_dissolve(s,self.limit,self.fade,self.end,0.34);
-        unit(awakening_shape(along as f32,self.front) as f64*self.opacity)*contour
+        // The crest starts transparent at the center and progressively
+        // emerges to its full configured intensity at the physical corner.
+        // The same smooth gain is applied on each half of the contour.
+        let emergence=ease(along/self.corner.max(0.000001));
+        unit(awakening_shape(along as f32,self.front) as f64*self.opacity)*contour*emergence
     }
 }
 impl BassAwakening{
     fn new(birth:f64,impact:f64,settings:Settings)->Self{
         let power=unit(impact*settings.gain()*(0.65+0.65*settings.responsiveness as f64/100.0));
-        Self{birth,power,travel:1.02-0.27*power,orientation:1.0,pan:0.0}
-    }
-    fn oriented(mut self,serial:u64,pan:f64)->Self{
-        self.orientation=if serial%2==1{1.0}else{-1.0};
-        self.pan=if pan.is_finite(){pan.clamp(-1.0,1.0)}else{0.0};self
+        Self{birth,power,travel:1.02-0.27*power}
     }
     fn lifetime(self)->f64{self.travel+0.18+BASS_OVERFLOW_TIME}
-    fn counter(self,now:f64,horizontal:f64,limit:f64,fade:f64,max_end:f64)->Option<CounterField>{
-        let age=now-self.birth;
-        if age<0.0||age>=self.lifetime(){return None}
-        let end=limit+(max_end-limit).max(0.0)*(0.45+0.55*self.power);
-        let t=unit(age/self.travel);
-        let tail=1.0-(1.0-unit((age-self.travel)/BASS_OVERFLOW_TIME)).powi(2);
-        let power=self.power*ease(age/0.07)*ease((self.lifetime()-age)/0.46);
-        let inward=self.orientation*(horizontal*(0.96-1.16*ease(t)));
-        let outward=-self.orientation*(horizontal*0.52+(horizontal*0.48+limit)*ease(t)+(end-limit)*0.80*tail);
-        let width=horizontal*(0.105+0.08*t+0.05*tail);
-        let inward_gain=(0.86+0.14*self.orientation*self.pan).clamp(0.65,1.0);
-        let outward_gain=(0.76-0.14*self.orientation*self.pan).clamp(0.62,0.90);
-        Some(CounterField{inward,outward,width,power,inward_gain,outward_gain,limit,fade,end,horizontal})
-    }
     fn field(self,now:f64,horizontal:f64,length:f64,limit:f64,fade:f64,max_end:f64)->Option<BassField>{
         let age=now-self.birth;
         if age<0.0||age>=self.lifetime(){return None}
@@ -680,7 +653,7 @@ impl BassAwakening{
         }else{
             ease(0.18/0.30)*ease((self.lifetime()-age)/(0.18+BASS_OVERFLOW_TIME))
         };
-        Some(BassField{front:front as f32,opacity:self.power*attack*release,limit,fade,end})
+        Some(BassField{front:front as f32,opacity:self.power*attack*release,limit,fade,end,corner:horizontal/length.max(0.000001)})
     }
 }
 
@@ -848,7 +821,7 @@ impl Motion{
                         let power=unit(impact*settings.gain()*(0.80+0.55*settings.responsiveness as f64/100.0));
                         self.corner_drop=Some(CornerDrop{birth:now,power});self.last_corner_drop=now;
                     }else{
-                        self.bass_awakenings.push(BassAwakening::new(now,impact,settings).oriented(reading.bass_hit_serial,reading.stereo_balance));
+                        self.bass_awakenings.push(BassAwakening::new(now,impact,settings));
                     }
                 }
             }
@@ -883,8 +856,8 @@ impl Motion{
         let energy_opacity=if energy_limit>preferred_limit+0.001{0.40*energy_boost*(1.0-envelope.side_boost)}else{0.0};
         let mut values=Vec::with_capacity(g.samples());let mut color=Vec::with_capacity(g.samples());
         let mut bass_bloom=Vec::with_capacity(g.samples());
-        let mut right_values=Vec::with_capacity(g.samples());let mut right_bass=Vec::with_capacity(g.samples());
         let mut accent_bloom=Vec::with_capacity(g.samples());
+        let length=horizontal+vertical;
         let phrase_weight=self.phrase.weight*self.mix;
         let phrase_gain=1.0+phrase_weight*(-0.13+0.19*self.phrase.fast+0.20*self.phrase.tension);
         // The steady trace gets a modest residual feather. A strong bass
@@ -896,7 +869,7 @@ impl Motion{
         let bass_end=midpoint.max((preferred_limit+48.0+60.0*g.softness).min(vertical));
         let bass_fade=preference_fade.max((preferred_limit*0.38).clamp(24.0,90.0+42.0*g.softness));
         let bass_fields:Vec<_>=self.bass_awakenings.iter().filter_map(|p|
-            p.counter(self.now,horizontal,preferred_limit,bass_fade,bass_end)).collect();
+            p.field(self.now,horizontal,length,preferred_limit,bass_fade,bass_end)).collect();
         let corner_field=self.corner_drop.and_then(|p|p.field(self.now,horizontal,
             preferred_limit.max(half+30.0).min(bass_end),bass_fade,bass_end));
         for i in 0..g.samples(){
@@ -917,7 +890,7 @@ impl Motion{
             let allow=if enabled{1.0}else{1.0-ease(d/(half+10.0).max(1.0))};
             let local=(corner_bass*entry).max(detail*allow)*(if s>=0.0{far}else{1.0});
             let legacy=local.max(center_bass).max(across).max(side);
-            let mut adaptive=0.0;let mut beat=0.0;let mut right_beat=0.0;let mut accent=0.0;
+            let mut adaptive=0.0;let mut beat=0.0;let mut accent=0.0;
             if self.mix>0.001{
                 let old_exit=ease((side_limit-s)/settle_fade);
                 // Do not alter the full-perimeter startup: blend in this
@@ -941,19 +914,17 @@ impl Motion{
                 let broad_bounce=if live_swells{if self.spread<1.0{bounce*0.35}else{0.0}}else{bounce*0.35};
                 adaptive=if self.reduced{center.max(texture)}else{(center.max(texture)*0.55+trace*1.25+(self.bloom*0.55+broad_bounce)*exit).min(1.0)};
                 if live_swells{
-                    let side_beat=|side:f64|{
-                        let (mut strongest,mut next)=(0.0_f64,0.0_f64);
-                        for p in &bass_fields{
-                            let v=p.value(s,side);
-                            if v>strongest{next=strongest;strongest=v;}else{next=next.max(v);}
-                        }
-                        let mut crest=self.phrase.carry(strongest,next);
-                        if let Some(corner)=corner_field{crest=crest.max(corner.value(s));}
-                        crest
-                    };
-                    beat=side_beat(-1.0);right_beat=side_beat(1.0);
-                    // Bass is composited independently below, using the same
-                    // bounded headroom for both currents.
+                    let along=(s+horizontal)/length;
+                    let (mut strongest,mut next)=(0.0_f64,0.0_f64);
+                    for p in &bass_fields{
+                        let v=p.value(s,along);
+                        if v>strongest{next=strongest;strongest=v;}else{next=next.max(v);}
+                    }
+                    beat=self.phrase.carry(strongest,next);
+                    if let Some(corner)=corner_field{beat=beat.max(corner.value(s));}
+                    // Bounded headroom keeps overlapping crests from washing
+                    // out to white; each crest opens only its local region.
+                    adaptive+=(1.0-adaptive)*beat*0.80;
                 }
                 if !self.reduced&&!self.accents.is_empty(){
                     let mut levels=[0.0_f64;2];
@@ -964,14 +935,10 @@ impl Motion{
                     accent=(0.36*levels[0]+0.30*levels[1]).min(0.48)*beat_exit;
                     adaptive+=(1.0-adaptive)*accent;
                 }
+                adaptive*=settings.brightness();
             }
-            let side_value=|b:f64|{
-                let level=(adaptive+(1.0-adaptive)*b*0.80)*settings.brightness();
-                (strength*(legacy*(1.0-self.mix)+level*self.mix)).min(0.88) as f32
-            };
-            values.push(side_value(beat));right_values.push(side_value(right_beat));
+            values.push((strength*(legacy*(1.0-self.mix)+adaptive*self.mix)).min(0.88) as f32);
             bass_bloom.push((beat*strength*self.mix*settings.brightness()) as f32);
-            right_bass.push((right_beat*strength*self.mix*settings.brightness()) as f32);
             accent_bloom.push((accent*strength*self.mix*settings.brightness()) as f32);
             let u=i as f32/(g.samples()-1) as f32;
             let shape=phrase_weight as f32;
@@ -981,7 +948,7 @@ impl Motion{
                 +shape*(self.phrase.tone as f32*0.48+(u-0.5)*self.phrase.tension as f32*0.8);
             color.push(saturate([0.72+0.28*t.cos(),0.58+0.26*(t+2.2).cos(),0.78+0.22*(t-2.1).cos()],settings.saturation));
         }
-        Frame{stereo:(self.phrase.pan*phrase_weight*0.16) as f32,values,right_values,color,bass_bloom,right_bass,accent_bloom,surge:self.surge.and_then(|p|p.field(self.now,(settings.intensity as f64/40.0).min(1.0)*self.mix)),mix:if self.reduced{0.0}else{self.mix as f32},spread:self.spread as f32,
+        Frame{stereo:(self.phrase.pan*phrase_weight*0.16) as f32,values,color,bass_bloom,accent_bloom,surge:self.surge.and_then(|p|p.field(self.now,(settings.intensity as f64/40.0).min(1.0)*self.mix)),mix:if self.reduced{0.0}else{self.mix as f32},spread:self.spread as f32,
             loop_bloom:(envelope.bloom*self.mix*strength) as f32,loop_front:envelope.front as f32,
             loop_end:self.awakening_kind.target(g) as f32,loop_feather:self.awakening_kind.feather(g) as f32,
             loop_ratio:g.loop_ratio() as f32,length:(horizontal+vertical) as f32,softness:g.softness as f32,
@@ -989,7 +956,7 @@ impl Motion{
             chromatic_activity:(self.bass*0.36+self.mid*0.24+self.treble*0.30).clamp(0.0,1.0) as f32,chromatic_width:(g.bloom*0.5).max(1.0) as f32}
     }
 }
-pub struct Frame{stereo:f32,surge:Option<crate::arrival::Flash>,values:Vec<f32>,right_values:Vec<f32>,color:Vec<[f32;3]>,bass_bloom:Vec<f32>,right_bass:Vec<f32>,accent_bloom:Vec<f32>,mix:f32,spread:f32,
+pub struct Frame{stereo:f32,surge:Option<crate::arrival::Flash>,values:Vec<f32>,color:Vec<[f32;3]>,bass_bloom:Vec<f32>,accent_bloom:Vec<f32>,mix:f32,spread:f32,
     loop_bloom:f32,loop_front:f32,loop_end:f32,loop_feather:f32,loop_ratio:f32,length:f32,softness:f32,chromatic:f32,chromatic_activity:f32,chromatic_width:f32}
 impl Frame{
     pub(crate) fn arrival(&self)->Option<crate::arrival::Flash>{self.surge}
@@ -997,7 +964,7 @@ impl Frame{
     // no remaining light. The same check also cheaply hides unused sides.
     pub fn tile_visible(&self,first_steady:usize)->bool{
         self.surge.is_some() || self.loop_bloom>0.0001 || (first_steady<self.values.len()&&
-            (self.values[first_steady..].iter().any(|v|*v>0.0001)||self.right_values[first_steady..].iter().any(|v|*v>0.0001)||self.bass_bloom[first_steady..].iter().any(|v|*v>0.0001)||self.right_bass[first_steady..].iter().any(|v|*v>0.0001)))
+            (self.values[first_steady..].iter().any(|v|*v>0.0001)||self.bass_bloom[first_steady..].iter().any(|v|*v>0.0001)))
     }
     // Optical channel separation in the glow itself, not the desktop.
     // Preserve the original alpha and feather support exactly.
@@ -1026,7 +993,7 @@ impl Frame{
         let smooth=|x:f32|{let x=x.clamp(0.0,1.0);x*x*(3.0-2.0*x)};
         let mut base=0.0;let mut local=0.0;let mut chromatic_accent=0.0;
         if base_present{
-            let (beat,v)=if p.stereo>0.0{(interp(&self.right_bass),interp(&self.right_values))}else{(interp(&self.bass_bloom),interp(&self.values))};
+            let beat=interp(&self.bass_bloom);let v=interp(&self.values);
             if self.chromatic>0.0{chromatic_accent=beat*3.8+interp(&self.accent_bloom)*2.8;}
             let flow=(v*2.0).clamp(0.0,1.0);
             let along=(p.index as f32+p.fraction)/(self.values.len()-1) as f32;
@@ -1824,16 +1791,30 @@ mod tests{
         r.bass_hit_serial=2;step(&mut m,&mut r,false);assert!(m.surge.is_none());
     }
 
-    #[test]fn counterflow_is_asymmetric_and_continuous_at_anchor_center(){
-        let settings=Settings::default();let h=950.0;
-        let p=BassAwakening::new(0.0,1.0,settings).oriented(1,0.2);
-        let field=p.counter(0.42,h,350.0,80.0,510.0).unwrap();
-        assert!((field.value(-h+300.0,-1.0)-field.value(-h+300.0,1.0)).abs()>0.02);
-        assert_eq!(field.value(-h,-1.0),field.value(-h,1.0));
-        assert!((field.value(-h+0.5,-1.0)-field.value(-h+0.5,1.0)).abs()<0.01);
-        assert_eq!(field.value(510.0,-1.0),0.0);
-        let next=BassAwakening::new(0.0,1.0,settings).oriented(2,0.0).counter(0.42,h,350.0,80.0,510.0).unwrap();
-        assert!(field.inward*next.inward<0.0&&field.outward*next.outward<0.0);
+    #[test]fn center_out_bass_emerges_to_full_corner_strength(){
+        let settings=Settings::default();
+        let horizontal=950.0;let length=1600.0;let limit=450.0;
+        let p=BassAwakening::new(0.0,1.0,settings);
+        let corner=horizontal/length;
+        let age=p.travel*(horizontal/(horizontal+limit)).sqrt();
+        let field=p.field(age,horizontal,length,limit,80.0,550.0).unwrap();
+        assert_eq!(field.value(-horizontal,0.0),0.0);
+        // At its corner arrival, the gain is 100% and the previous
+        // contour intensity is preserved, including the side feather.
+        let original=unit(awakening_shape(corner as f32,field.front) as f64*field.opacity)
+            *side_dissolve(0.0,field.limit,field.fade,field.end,0.34);
+        assert!((field.value(0.0,corner)-original).abs()<0.000001);
+        assert!(original>0.20);
+        let mut prior=0.0;
+        for i in 0..=100{
+            let f=i as f64/100.0;
+            let gain=ease(f);
+            assert!(gain>=prior);prior=gain;
+        }
+        assert_eq!(prior,1.0);
+        // Early center-adjacent launch should be barely visible.
+        let early=p.field(0.14,horizontal,length,limit,80.0,550.0).unwrap();
+        assert!(early.value(-horizontal+30.0,30.0/length)<0.01);
     }
 
 }
