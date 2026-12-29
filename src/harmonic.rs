@@ -1150,7 +1150,8 @@ mod tests{
         assert_eq!(m.bass_awakenings.len(),1);assert_eq!(m.spread,1.0);
         let g=Geometry::new(1920.0,1080.0,25.0,settings);
         let frame=m.frame(g,settings);
-        assert!(frame.bass_bloom.iter().any(|v|*v>0.05));
+        assert!(frame.bass_bloom.iter().any(|v|*v>0.005));
+        assert_eq!(frame.bass_bloom[0],0.0); // transparent launch, not an immediate bright pulse
         assert!(frame.bass_bloom[g.samples()-1]<0.001);
         reading.adaptive_serial=2;reading.bass_hit_serial=2;step(&mut m,&mut reading,settings,false);
         assert_eq!(m.bass_awakenings.len(),2);assert_eq!(m.bass_awakenings[0].birth,birth);
@@ -1793,7 +1794,7 @@ mod tests{
 
     #[test]fn center_out_bass_emerges_to_full_corner_strength(){
         let settings=Settings::default();
-        let horizontal=950.0;let length=1600.0;let limit=450.0;
+        let horizontal=950.0_f64;let length=1600.0_f64;let limit=450.0_f64;
         let p=BassAwakening::new(0.0,1.0,settings);
         let corner=horizontal/length;
         let age=p.travel*(horizontal/(horizontal+limit)).sqrt();
