@@ -1,5 +1,6 @@
 // Arco · Refractive Harmonics — isolated Windows optical experiment.
-// Screen frames stay GPU-local; audio is measured from the default render
+// Desktop capture stays GPU-local; composed edge strips are copied transiently
+// to native click-through windows. Audio is measured from the default render
 // endpoint, never from the microphone. No recording, network, or settings writes.
 #define NOMINMAX
 #define WIN32_LEAN_AND_MEAN
@@ -7,7 +8,7 @@
 #include <wtsapi32.h>
 #include <d3d11_4.h>
 #include <dxgi1_3.h>
-#include <dcomp.h>
+#include <dwmapi.h>
 #include <d3dcompiler.h>
 #include <mmdeviceapi.h>
 #include <audioclient.h>
@@ -148,7 +149,7 @@ public:
 
 // One pixel shader samples the actual captured background. RGB separation is
 // separate texture sampling, not a rainbow overlay. The signed-distance mask
-// has exact zero outside the rounded edge band; the inward soft fade is C1.
+// is transparent outside the rounded edge band; the inward soft fade is C1.
 const char* SHADER=R"HLSL(
 cbuffer Params : register(b0) {
     float2 size; float time; float depth;
@@ -174,7 +175,12 @@ float4 PS(VOut i):SV_Target {
     float2 px=i.position.xy, halfSize=size*.5;
     // Secondary hard guard. Live rendering also scissors to edge strips.
     float2 border=min(px,size-px);
-    float4 base=0; [branch] if(preview>.5) base=float4(desktop.SampleLevel(linearClamp,px/size,0).rgb,1);
+    // Native color-keyed windows need flattened RGB. Use the exact key for
+    // pixels outside the optical mask; precompose the smooth falloff over
+    // the original desktop at pixels inside it.
+    const float3 key=float3(1.0/255.0,0,1.0/255.0);
+    float4 base=float4(key,1);
+    [branch] if(preview>.5) base=float4(desktop.SampleLevel(linearClamp,px/size,0).rgb,1);
     if(min(border.x,border.y)>64 || enabled<.001) return base;
     float2 p=px-halfSize;
     float r=min(radius,min(halfSize.x,halfSize.y)-1);
@@ -215,7 +221,12 @@ float4 PS(VOut i):SV_Target {
     color=lerp(color,lerp(hue,float3(.91,.96,1),.32),rim*reflect);
     float a=saturate(edge*fall*enabled*(.72+strength*(.13+bass*.10+hit*.04)));
     if(preview>.5) return float4(lerp(base.rgb,saturate(color),a),1);
-    return float4(saturate(color)*a,a); // premultiplied for DirectComposition
+    if(a<.006) return base;
+    float3 original=desktop.SampleLevel(linearClamp,px/size,0).rgb;
+    float3 result=lerp(original,saturate(color),a);
+    // Avoid punching an accidental hole if a real pixel quantizes to the key.
+    if(all(abs(result-key)<.501/255.0)) result.r=3.0/255.0;
+    return float4(result,1);
 }
 )HLSL";
 com_ptr<ID3DBlob> compile(const char* entry,const char* target){
@@ -292,20 +303,13 @@ struct Window {
     void create(RECT rect,bool preview){
         WNDCLASSW wc{};wc.lpfnWndProc=proc;wc.hInstance=GetModuleHandleW(nullptr);wc.lpszClassName=L"ArcoRefractiveLab";
         if(!RegisterClassW(&wc))winrt::throw_last_error();
-        int w=rect.right-rect.left,h=rect.bottom-rect.top;
-        hwnd=CreateWindowExW(WS_EX_TOPMOST|WS_EX_TOOLWINDOW|WS_EX_NOACTIVATE|WS_EX_TRANSPARENT|WS_EX_NOREDIRECTIONBITMAP,
-            wc.lpszClassName,L"Arco Refractive Harmonics",WS_POPUP,rect.left,rect.top,w,h,
+        // Hidden control window receives hotkeys, WTS and display changes,
+        // never participates in hit testing or desktop capture.
+        (void)rect;(void)preview;
+        hwnd=CreateWindowExW(WS_EX_TOOLWINDOW|WS_EX_NOACTIVATE,
+            wc.lpszClassName,L"Arco Refractive Harmonics control",WS_POPUP,0,0,1,1,
             nullptr,nullptr,wc.hInstance,nullptr);
         if(!hwnd)winrt::throw_last_error();
-        // Region excludes center from hit testing even on builds where
-        // WS_EX_TRANSPARENT is only a paint-order hint.
-        if(!preview){
-        HRGN ring=CreateRectRgn(0,0,w,h),inner=CreateRectRgn(MAX_BAND,MAX_BAND,w-MAX_BAND,h-MAX_BAND);
-        if(!ring||!inner||CombineRgn(ring,ring,inner,RGN_DIFF)==ERROR){
-            if(ring)DeleteObject(ring);if(inner)DeleteObject(inner);throw std::runtime_error("Edge window region failed");
-        }
-        DeleteObject(inner);if(!SetWindowRgn(hwnd,ring,FALSE)){DeleteObject(ring);winrt::throw_last_error();}
-        }
         // F12 is reserved by Windows for the debugger, even with modifiers.
         exitLabel=bind_shortcut(hwnd,1,{
             {CTRL_ALT,VK_F9,"Ctrl+Alt+F9"},
@@ -330,49 +334,166 @@ struct Window {
         if(!WTSRegisterSessionNotification(hwnd,NOTIFY_FOR_THIS_SESSION))
             throw std::runtime_error("Could not register lock notification.");
     }
+};
+constexpr COLORREF EDGE_KEY=RGB(1,0,1);
+constexpr uint32_t EDGE_BGRA=0xff010001u;
+struct EdgeSurface {
+    HWND hwnd{};
+    D3D11_RECT rect{};
+    int w{},h{};
+    std::vector<uint32_t> pixels;
+    BITMAPINFO bitmap{};
+    bool paintFailed=false;
+    ~EdgeSurface(){if(hwnd)DestroyWindow(hwnd);}
+    static LRESULT CALLBACK message(HWND hwnd,UINT msg,WPARAM wp,LPARAM lp){
+        auto self=reinterpret_cast<EdgeSurface*>(GetWindowLongPtrW(hwnd,GWLP_USERDATA));
+        if(msg==WM_NCCREATE){
+            self=static_cast<EdgeSurface*>(reinterpret_cast<CREATESTRUCTW*>(lp)->lpCreateParams);
+            SetWindowLongPtrW(hwnd,GWLP_USERDATA,reinterpret_cast<LONG_PTR>(self));
+        }
+        if(msg==WM_NCHITTEST)return HTTRANSPARENT;
+        if(msg==WM_MOUSEACTIVATE)return MA_NOACTIVATE;
+        if(msg==WM_ERASEBKGND)return 1;
+        if(msg==WM_PAINT&&self){
+            PAINTSTRUCT ps{};HDC dc=BeginPaint(hwnd,&ps);
+            if(dc){
+                int rows=SetDIBitsToDevice(dc,0,0,self->w,self->h,0,0,0,self->h,
+                    self->pixels.data(),&self->bitmap,DIB_RGB_COLORS);
+                if(rows==0 && !IsRectEmpty(&ps.rcPaint))self->paintFailed=true;
+                EndPaint(hwnd,&ps);
+            }
+            return 0;
+        }
+        return DefWindowProcW(hwnd,msg,wp,lp);
+    }
+    void create(const RECT& monitor,D3D11_RECT bounds,bool preview){
+        rect=bounds;w=rect.right-rect.left;h=rect.bottom-rect.top;
+        pixels.assign(size_t(w)*h,EDGE_BGRA);
+        bitmap.bmiHeader.biSize=sizeof(BITMAPINFOHEADER);
+        bitmap.bmiHeader.biWidth=w;bitmap.bmiHeader.biHeight=-h;
+        bitmap.bmiHeader.biPlanes=1;bitmap.bmiHeader.biBitCount=32;bitmap.bmiHeader.biCompression=BI_RGB;
+        // Native OS hit testing passes *all* input through when BOTH styles
+        // are set. No low-level input hooks, forwarding or cursor workarounds.
+        hwnd=CreateWindowExW(WS_EX_TOPMOST|WS_EX_TOOLWINDOW|WS_EX_NOACTIVATE|
+            WS_EX_LAYERED|WS_EX_TRANSPARENT,L"ArcoRefractiveEdge",L"Arco Refractive Edge",
+            WS_POPUP,monitor.left+rect.left,monitor.top+rect.top,w,h,nullptr,nullptr,
+            GetModuleHandleW(nullptr),this);
+        if(!hwnd)winrt::throw_last_error();
+        // Color key + regular redirected painting, not UpdateLayeredWindow:
+        // per-pixel-alpha ULW can conflict with WDA_EXCLUDEFROMCAPTURE.
+        if(!SetLayeredWindowAttributes(hwnd,EDGE_KEY,255,LWA_COLORKEY|LWA_ALPHA))winrt::throw_last_error();
+        const auto styles=GetWindowLongPtrW(hwnd,GWL_EXSTYLE);
+        if((styles&(WS_EX_LAYERED|WS_EX_TRANSPARENT))!=(WS_EX_LAYERED|WS_EX_TRANSPARENT))
+            throw std::runtime_error("Click-through window styles not set; overlay not shown.");
+        (void)preview;
+    }
+    void paint(){
+        InvalidateRect(hwnd,nullptr,FALSE);
+        if(IsWindowVisible(hwnd))UpdateWindow(hwnd);
+        if(paintFailed)throw std::runtime_error("Edge window paint failed.");
+    }
+    void show(){
+        SetWindowPos(hwnd,HWND_TOPMOST,0,0,0,0,
+            SWP_NOMOVE|SWP_NOSIZE|SWP_NOACTIVATE|SWP_SHOWWINDOW);
+        paint();
+    }
+    void hide()noexcept{if(hwnd)ShowWindow(hwnd,SW_HIDE);}
     void exclude(){
-        // Called after the composition visual is established, before capture.
-        if(!SetWindowDisplayAffinity(hwnd,WDA_EXCLUDEFROMCAPTURE))
-            throw std::runtime_error("Windows rejected overlay capture exclusion. Lab stopped to prevent recursive refraction; use --preview.");
+        if(!SetWindowDisplayAffinity(hwnd,WDA_EXCLUDEFROMCAPTURE)){
+            std::cerr<<"Capture exclusion error: "<<GetLastError()<<"\n";
+            throw std::runtime_error("Windows rejected click-through surface capture exclusion. Lab stopped; try --preview.");
+        }
         DWORD affinity=0;
-        if(GetWindowDisplayAffinity(hwnd,&affinity)&&affinity!=WDA_EXCLUDEFROMCAPTURE)
-            throw std::runtime_error("Overlay capture exclusion unavailable; Windows 10 2004+ required.");
+        if(!GetWindowDisplayAffinity(hwnd,&affinity)||affinity!=WDA_EXCLUDEFROMCAPTURE)
+            throw std::runtime_error("Could not verify capture exclusion. Lab stopped; try --preview.");
+    }
+};
+struct EdgeWindows {
+    std::vector<std::unique_ptr<EdgeSurface>> surfaces;
+    bool shown=false;
+    ~EdgeWindows(){hide();}
+    void create(RECT monitor,bool preview){
+        WNDCLASSW wc{};wc.lpfnWndProc=EdgeSurface::message;wc.hInstance=GetModuleHandleW(nullptr);
+        wc.lpszClassName=L"ArcoRefractiveEdge";
+        if(!RegisterClassW(&wc))winrt::throw_last_error();
+        const LONG w=monitor.right-monitor.left,h=monitor.bottom-monitor.top;
+        const std::array<D3D11_RECT,4> rects={{{0,0,w,MAX_BAND},{0,h-MAX_BAND,w,h},
+            {0,MAX_BAND,MAX_BAND,h-MAX_BAND},{w-MAX_BAND,MAX_BAND,w,h-MAX_BAND}}};
+        auto add=[&](D3D11_RECT r){
+            auto surface=std::make_unique<EdgeSurface>();surface->create(monitor,r,preview);
+            surfaces.push_back(std::move(surface));
+        };
+        if(preview)add({0,0,w,h});else for(auto r:rects)add(r);
+    }
+    void show(){for(auto& s:surfaces)s->show();shown=true;}
+    void hide()noexcept{for(auto& s:surfaces)s->hide();shown=false;}
+    void exclude(){
+        // Show fully color-keyed (invisible) windows first so DWM creates their
+        // redirection surfaces; verify every exclusion before starting WGC.
+        show();
+        check_hresult(DwmFlush());
+        for(auto& s:surfaces)s->exclude();
+        check_hresult(DwmFlush());
+    }
+    void verify_hit_test(){
+        // Sanity check after real content is first painted, not just on the
+        // initial fully transparent surface. Windows' layered hit testing is
+        // authoritative; this is an extra fail-safe check.
+        for(auto& s:surfaces){
+            RECT r{};if(!GetWindowRect(s->hwnd,&r))winrt::throw_last_error();
+            // Pick a genuinely drawn pixel along the strip's middle
+            // cross-section rather than a keyed-out pixel near its inner edge.
+            const bool horizontal=s->w>s->h;
+            int x=s->w/2,y=s->h/2;
+            bool found=false;
+            for(int k=0;k<(horizontal?s->h:s->w);++k){
+                if(horizontal)y=k;else x=k;
+                if((s->pixels[size_t(y)*s->w+x]&0xffffffu)!=(EDGE_BGRA&0xffffffu)){
+                    found=true;break;
+                }
+            }
+            if(!found)continue;
+            POINT pt{r.left+x,r.top+y};
+            HWND hit=WindowFromPoint(pt);
+            for(auto& own:surfaces)if(hit==own->hwnd){
+                hide();throw std::runtime_error("Click-through self-check failed; overlay hidden.");
+            }
+        }
     }
 };
 struct Renderer {
     com_ptr<ID3D11Device> dev;com_ptr<ID3D11DeviceContext> ctx;
-    com_ptr<IDXGIDevice> dxgi;com_ptr<IDXGISwapChain1> swap;
-    com_ptr<IDCompositionDevice> comp;com_ptr<IDCompositionTarget> target;com_ptr<IDCompositionVisual> visual;
-    com_ptr<ID3D11RenderTargetView> rtv;com_ptr<ID3D11Texture2D> texture;
+    com_ptr<IDXGIDevice> dxgi;
+    com_ptr<ID3D11RenderTargetView> rtv;com_ptr<ID3D11Texture2D> texture,output;
+    std::vector<com_ptr<ID3D11Texture2D>> staging;
+    com_ptr<ID3D11Query> ready;
+    bool pending=false;
     com_ptr<ID3D11ShaderResourceView> srv;
     com_ptr<ID3D11VertexShader> vs;com_ptr<ID3D11PixelShader> ps;
     com_ptr<ID3D11Buffer> constants;com_ptr<ID3D11SamplerState> sampler;com_ptr<ID3D11RasterizerState> raster;
     unsigned w{},h{};
-    void start(HWND hwnd,unsigned width,unsigned height){
+    void start(unsigned width,unsigned height,const EdgeWindows& edges){
         w=width;h=height;D3D_FEATURE_LEVEL level{};
         check_hresult(D3D11CreateDevice(nullptr,D3D_DRIVER_TYPE_HARDWARE,nullptr,D3D11_CREATE_DEVICE_BGRA_SUPPORT,
             nullptr,0,D3D11_SDK_VERSION,dev.put(),&level,ctx.put()));
         auto multi=ctx.as<ID3D11Multithread>();multi->SetMultithreadProtected(TRUE);
         dxgi=dev.as<IDXGIDevice>();
-        com_ptr<IDXGIAdapter> adapter;check_hresult(dxgi->GetAdapter(adapter.put()));
-        com_ptr<IDXGIFactory2> factory;check_hresult(adapter->GetParent(__uuidof(IDXGIFactory2),factory.put_void()));
-        DXGI_SWAP_CHAIN_DESC1 desc{};desc.Width=w;desc.Height=h;desc.Format=DXGI_FORMAT_B8G8R8A8_UNORM;
-        desc.SampleDesc.Count=1;desc.BufferUsage=DXGI_USAGE_RENDER_TARGET_OUTPUT;desc.BufferCount=2;
-        desc.Scaling=DXGI_SCALING_STRETCH;desc.SwapEffect=DXGI_SWAP_EFFECT_FLIP_SEQUENTIAL;
-        desc.AlphaMode=DXGI_ALPHA_MODE_PREMULTIPLIED;
-        check_hresult(factory->CreateSwapChainForComposition(dev.get(),&desc,nullptr,swap.put()));
-        check_hresult(DCompositionCreateDevice(dxgi.get(),__uuidof(IDCompositionDevice),comp.put_void()));
-        check_hresult(comp->CreateTargetForHwnd(hwnd,TRUE,target.put()));
-        check_hresult(comp->CreateVisual(visual.put()));
-        check_hresult(visual->SetContent(swap.get()));
-        check_hresult(target->SetRoot(visual.get()));check_hresult(comp->Commit());
-        com_ptr<ID3D11Texture2D> back;check_hresult(swap->GetBuffer(0,__uuidof(ID3D11Texture2D),back.put_void()));
-        check_hresult(dev->CreateRenderTargetView(back.get(),nullptr,rtv.put()));
         D3D11_TEXTURE2D_DESC tex{};tex.Width=w;tex.Height=h;tex.MipLevels=1;tex.ArraySize=1;
         tex.Format=DXGI_FORMAT_B8G8R8A8_UNORM;tex.SampleDesc.Count=1;tex.Usage=D3D11_USAGE_DEFAULT;
         tex.BindFlags=D3D11_BIND_SHADER_RESOURCE;
         check_hresult(dev->CreateTexture2D(&tex,nullptr,texture.put()));
         check_hresult(dev->CreateShaderResourceView(texture.get(),nullptr,srv.put()));
+        auto renderDesc=tex;renderDesc.BindFlags=D3D11_BIND_RENDER_TARGET;
+        check_hresult(dev->CreateTexture2D(&renderDesc,nullptr,output.put()));
+        check_hresult(dev->CreateRenderTargetView(output.get(),nullptr,rtv.put()));
+        for(const auto& s:edges.surfaces){
+            auto readDesc=tex;readDesc.Width=s->w;readDesc.Height=s->h;
+            readDesc.Usage=D3D11_USAGE_STAGING;readDesc.BindFlags=0;readDesc.CPUAccessFlags=D3D11_CPU_ACCESS_READ;
+            com_ptr<ID3D11Texture2D> st;check_hresult(dev->CreateTexture2D(&readDesc,nullptr,st.put()));
+            staging.push_back(std::move(st));
+        }
+        D3D11_QUERY_DESC q{D3D11_QUERY_EVENT,0};
+        check_hresult(dev->CreateQuery(&q,ready.put()));
         auto v=compile("VS","vs_5_0"),p=compile("PS","ps_5_0");
         check_hresult(dev->CreateVertexShader(v->GetBufferPointer(),v->GetBufferSize(),nullptr,vs.put()));
         check_hresult(dev->CreatePixelShader(p->GetBufferPointer(),p->GetBufferSize(),nullptr,ps.put()));
@@ -409,8 +530,29 @@ struct Renderer {
         }
         ctx->UpdateSubresource(texture.get(),0,nullptr,pixels.data(),w*4,0);
     }
-    void draw(const Params& p){
-        const float clear[]={0,0,0,0};ctx->ClearRenderTargetView(rtv.get(),clear);
+    bool present(EdgeWindows& edges){
+        if(!pending)return false;
+        HRESULT hr=ctx->GetData(ready.get(),nullptr,0,D3D11_ASYNC_GETDATA_DONOTFLUSH);
+        if(hr==S_FALSE)return false;
+        check_hresult(hr);
+        for(size_t i=0;i<staging.size();++i){
+            auto& s=*edges.surfaces[i];
+            D3D11_MAPPED_SUBRESOURCE m{};
+            check_hresult(ctx->Map(staging[i].get(),0,D3D11_MAP_READ,0,&m));
+            for(int y=0;y<s.h;++y)
+                std::memcpy(s.pixels.data()+size_t(y)*s.w,
+                    static_cast<const BYTE*>(m.pData)+size_t(y)*m.RowPitch,size_t(s.w)*4);
+            ctx->Unmap(staging[i].get(),0);
+        }
+        for(auto& s:edges.surfaces)s->paint();
+        pending=false;
+        return true;
+    }
+    void draw(const Params& p,const EdgeWindows& edges){
+        // Drop a render when the previous GPU transfer hasn't completed.
+        // Never stall the UI or grow an unbounded queue.
+        if(pending)return;
+        const float clear[]={1.f/255.f,0,1.f/255.f,1};ctx->ClearRenderTargetView(rtv.get(),clear);
         D3D11_VIEWPORT vp{0,0,float(w),float(h),0,1};ctx->RSSetViewports(1,&vp);
         ID3D11RenderTargetView* rt=rtv.get();ctx->OMSetRenderTargets(1,&rt,nullptr);
         ctx->IASetPrimitiveTopology(D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
@@ -420,17 +562,19 @@ struct Renderer {
         ID3D11ShaderResourceView* s=srv.get();ctx->PSSetShaderResources(0,1,&s);
         ID3D11SamplerState* ss=sampler.get();ctx->PSSetSamplers(0,1,&ss);
         ctx->RSSetState(raster.get());
-        const LONG W=static_cast<LONG>(w),H=static_cast<LONG>(h);
-        if(p.preview>.5f){
-            const D3D11_RECT rect{0,0,W,H};ctx->RSSetScissorRects(1,&rect);ctx->Draw(3,0);
-        }else{
-            // Four non-overlapping GPU scissor strips; center never executes PS.
-            const D3D11_RECT rects[]={{0,0,W,MAX_BAND},{0,H-MAX_BAND,W,H},
-                {0,MAX_BAND,MAX_BAND,H-MAX_BAND},{W-MAX_BAND,MAX_BAND,W,H-MAX_BAND}};
-            for(const auto& rect:rects){ctx->RSSetScissorRects(1,&rect);ctx->Draw(3,0);}
+        for(const auto& s:edges.surfaces){
+            ctx->RSSetScissorRects(1,&s->rect);ctx->Draw(3,0);
         }
-        // Present can be paced by compositor; no forced CPU readback.
-        check_hresult(swap->Present(1,0));
+        // Read back only the four composed edge strips (not the desktop
+        // capture or center), asynchronously. The color-key output is already
+        // composited in the shader, so GDI performs no optical math.
+        ctx->OMSetRenderTargets(0,nullptr,nullptr);
+        for(size_t i=0;i<staging.size();++i){
+            const auto& r=edges.surfaces[i]->rect;
+            D3D11_BOX box{UINT(r.left),UINT(r.top),0,UINT(r.right),UINT(r.bottom),1};
+            ctx->CopySubresourceRegion(staging[i].get(),0,0,0,0,output.get(),0,&box);
+        }
+        ctx->End(ready.get());ctx->Flush();pending=true;
     }
 };
 Energy simulated(float t){
@@ -465,14 +609,15 @@ int run(const Options& o){
     }
     if(w<2*MAX_BAND+1||h<2*MAX_BAND+1)throw std::runtime_error("Display too small.");
     Window window;window.create(rect,o.preview);
-    Renderer renderer;renderer.start(window.hwnd,w,h);
+    EdgeWindows edges;edges.create(rect,o.preview);
+    Renderer renderer;renderer.start(w,h,edges);
     GraphicsCaptureItem item{nullptr};
     Direct3D11CaptureFramePool pool{nullptr};
     GraphicsCaptureSession session{nullptr};
     winrt::event_token token{};
     auto closed=std::make_shared<std::atomic<bool>>(false);
     if(!o.preview){
-    window.exclude();
+    edges.exclude();
     auto interop=winrt::get_activation_factory<GraphicsCaptureItem,IGraphicsCaptureItemInterop>();
     check_hresult(interop->CreateForMonitor(monitor,winrt::guid_of<GraphicsCaptureItem>(),winrt::put_abi(item)));
     auto sz=item.Size();
@@ -491,9 +636,9 @@ int run(const Options& o){
     std::cout<<"Arco Refractive Harmonics | "<<w<<"x"<<h<<" | "<<o.fps<<" fps cap\n"
         <<window.exitLabel<<": exit | "<<window.pulseLabel<<": live/pulse | "<<window.hideLabel<<": hide/show\n"
         <<"Ctrl+C in the launching console also stops the lab.\n"
-        <<(o.preview?"Recordable grid preview; no desktop capture.\n":"Primary display only. Capture is GPU-local.\n");
+        <<(o.preview?"Recordable grid preview; no desktop capture.\n":"Primary display only. Native click-through edge surfaces; capture stays GPU-local.\n");
     pulseMode=o.pulse;if(session)session.StartCapture();
-    auto start=Clock::now(),last=start;bool haveFrame=o.preview,shown=false;
+    auto start=Clock::now(),last=start;bool haveFrame=o.preview,checkedInput=false;
     float activation=0;BOOL motion=TRUE;SystemParametersInfoW(SPI_GETCLIENTAREAANIMATION,0,&motion,0);
     while(running&&!closed->load()){
         auto begin=Clock::now();
@@ -516,16 +661,18 @@ int run(const Options& o){
         if(haveFrame){
             Params p{float(w),float(h),t,o.depth,o.radius,o.strength,o.dispersion,activation,
                 e.bass,e.mid,e.high,e.hit,motion?0.f:1.f,o.preview?1.f:0.f,{0,0}};
-            renderer.draw(p);
-            if(!shown&&visible){ShowWindow(window.hwnd,SW_SHOWNOACTIVATE);
-                SetWindowPos(window.hwnd,HWND_TOPMOST,0,0,0,0,SWP_NOMOVE|SWP_NOSIZE|SWP_NOACTIVATE|SWP_SHOWWINDOW);
-                shown=true;
+            bool presented=renderer.present(edges);
+            if(presented&&visible&&!edges.shown)edges.show();
+            if(presented&&edges.shown&&!checkedInput&&!o.preview&&activation>.15f){
+                edges.verify_hit_test();checkedInput=true;
+                std::cout<<"Click-through surface self-check passed.\n";
             }
-            if(shown&&!visible&&activation<.005f){ShowWindow(window.hwnd,SW_HIDE);shown=false;}
+            if(edges.shown&&!visible&&activation<.005f)edges.hide();
+            renderer.draw(p,edges);
         }
         std::this_thread::sleep_until(begin+std::chrono::duration_cast<Clock::duration>(std::chrono::duration<double>(1.0/o.fps)));
     }
-    ShowWindow(window.hwnd,SW_HIDE);if(item)item.Closed(token);if(session)session.Close();if(pool)pool.Close();
+    edges.hide();if(item)item.Closed(token);if(session)session.Close();if(pool)pool.Close();
     return 0;
 }
 int main(int argc,char** argv){

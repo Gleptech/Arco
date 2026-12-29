@@ -19,7 +19,7 @@ Get-Process arco -ErrorAction SilentlyContinue | Stop-Process
 Play music through the default output device. Put a textured wallpaper or a
 browser/document with visible lines near the screen edge; move it slowly and
 watch the glass bend the *real* pixels. The default is 23 px glass depth, a
-26 px corner radius, and a 60 fps target. The center is not composited.
+26 px corner radius, and a 60 fps target. The center is not composited. Input should pass through every visible edge.
 
 - **Ctrl+Alt+F9**: exit (if occupied, the app tries alternative shortcuts and prints the one it registered).
 - **Ctrl+Alt+F11**: toggle actual output-audio response / simulated pulses.
@@ -43,12 +43,17 @@ requests higher rates subject to the display and compositor.
 ## Pipeline
 
 Windows Graphics Capture → GPU texture → HLSL rounded edge signed-distance
-mask → Direct3D 11 premultiplied-alpha swap chain → DirectComposition.
+mask → GPU-flattened color-keyed edge strips → native layered windows.
+The four visible windows use WS_EX_LAYERED + WS_EX_TRANSPARENT for OS-level
+mouse pass-through, including the corners and taskbar. The GPU shader still
+composes the optical distortion; only the rendered narrow strips are read back
+asynchronously for Windows presentation. No full-screen readback, mouse hooks,
+or input forwarding.
 WASAPI loopback computes independent 30–180 Hz, 180–2500 Hz and 2500–12000 Hz
 envelopes; bass affects optical displacement and depth, mids affect the surface
 undulation, highs control channel split and traveling specular accents.
 The glass has exact zero alpha past its bounded edge mask, not a full-screen tint.
-No captured frames or audio samples are saved or transmitted. The cursor is
+No captured frames, composed output pixels or audio samples are saved or transmitted. The cursor is
 excluded from the capture. No microphone is opened.
 
 ## Lab limitations
@@ -59,9 +64,10 @@ excluded from the capture. No microphone is opened.
   recursive refraction. OBS display capture may therefore omit it. The
   recordable grid preview is the alternative.
 - Windows may show its own capture indicator/border. It is not hidden by this lab.
-- Edge click-through is best effort with DirectComposition. The central area
-  is physically removed from the window region; use the hide shortcut if
-  clicks close to the bezel/taskbar are blocked.
+- The four native layered windows are explicitly click-through. There is no center
+  window. The lab checks the actual hit test after rendering and hides itself on
+  detected failure. Hardware mouse/drag testing remains necessary. The flattened
+  edge composite adds a small presentation latency, which may affect rapid desktop motion.
 - If capture exclusion is rejected, the lab exits before starting capture.
   If you see recursive visuals, use the exit shortcut and report them.
 - Self-test compiles both HLSL shader stages and checks three-band filter
