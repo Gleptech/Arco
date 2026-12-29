@@ -26,6 +26,7 @@
 #include <cstdint>
 #include <cstring>
 #include <iostream>
+#include <initializer_list>
 #include <memory>
 #include <stdexcept>
 #include <string>
@@ -249,7 +250,24 @@ Options parse(int argc,char** argv){
         else throw std::runtime_error("Unknown option: "+s);
     } return o;
 }
-bool running=true, pulseMode=false, visible=true;
+std::atomic<bool> running{true};
+bool pulseMode=false, visible=true;
+BOOL WINAPI console_exit(DWORD event){
+    if(event==CTRL_C_EVENT||event==CTRL_BREAK_EVENT){
+        running.store(false);return TRUE;
+    }
+    return FALSE;
+}
+struct ConsoleExit {
+    bool registered=SetConsoleCtrlHandler(console_exit,TRUE)!=FALSE;
+    ~ConsoleExit(){if(registered)SetConsoleCtrlHandler(console_exit,FALSE);}
+};
+struct Shortcut { UINT modifiers,key;const char* label; };
+constexpr UINT CTRL_ALT=MOD_CONTROL|MOD_ALT|MOD_NOREPEAT;
+const char* bind_shortcut(HWND hwnd,int id,std::initializer_list<Shortcut> choices){
+    for(const auto& s:choices) if(RegisterHotKey(hwnd,id,s.modifiers,s.key)) return s.label;
+    return "unavailable";
+}
 LRESULT CALLBACK proc(HWND hwnd,UINT msg,WPARAM wp,LPARAM lp){
     switch(msg){
         case WM_NCHITTEST:return HTTRANSPARENT;
@@ -267,6 +285,9 @@ LRESULT CALLBACK proc(HWND hwnd,UINT msg,WPARAM wp,LPARAM lp){
 }
 struct Window {
     HWND hwnd{};
+    const char* exitLabel="unavailable";
+    const char* pulseLabel="unavailable";
+    const char* hideLabel="unavailable";
     ~Window(){if(hwnd){ShowWindow(hwnd,SW_HIDE);for(int i=1;i<=3;++i)UnregisterHotKey(hwnd,i);WTSUnRegisterSessionNotification(hwnd);DestroyWindow(hwnd);}}
     void create(RECT rect,bool preview){
         WNDCLASSW wc{};wc.lpfnWndProc=proc;wc.hInstance=GetModuleHandleW(nullptr);wc.lpszClassName=L"ArcoRefractiveLab";
@@ -285,12 +306,27 @@ struct Window {
         }
         DeleteObject(inner);if(!SetWindowRgn(hwnd,ring,FALSE)){DeleteObject(ring);winrt::throw_last_error();}
         }
-        if(!RegisterHotKey(hwnd,1,MOD_CONTROL|MOD_ALT|MOD_NOREPEAT,VK_F12))
-            throw std::runtime_error("Emergency exit shortcut unavailable; stop before showing overlay.");
-        if(!RegisterHotKey(hwnd,2,MOD_CONTROL|MOD_ALT|MOD_NOREPEAT,VK_F11))
+        // F12 is reserved by Windows for the debugger, even with modifiers.
+        exitLabel=bind_shortcut(hwnd,1,{
+            {CTRL_ALT,VK_F9,"Ctrl+Alt+F9"},
+            {CTRL_ALT|MOD_SHIFT,'Q',"Ctrl+Alt+Shift+Q"},
+            {CTRL_ALT|MOD_SHIFT,VK_F9,"Ctrl+Alt+Shift+F9"},
+            {CTRL_ALT,VK_F8,"Ctrl+Alt+F8"}
+        });
+        if(std::strcmp(exitLabel,"unavailable")==0)
+            throw std::runtime_error("All emergency exit shortcuts are unavailable; overlay not shown. Close shortcut managers and retry.");
+        pulseLabel=bind_shortcut(hwnd,2,{
+            {CTRL_ALT,VK_F11,"Ctrl+Alt+F11"},
+            {CTRL_ALT|MOD_SHIFT,'P',"Ctrl+Alt+Shift+P"}
+        });
+        hideLabel=bind_shortcut(hwnd,3,{
+            {CTRL_ALT,VK_F10,"Ctrl+Alt+F10"},
+            {CTRL_ALT|MOD_SHIFT,'H',"Ctrl+Alt+Shift+H"}
+        });
+        if(std::strcmp(pulseLabel,"unavailable")==0)
             std::cerr<<"Pulse toggle hotkey unavailable. Use --pulse when launching.\n";
-        if(!RegisterHotKey(hwnd,3,MOD_CONTROL|MOD_ALT|MOD_NOREPEAT,VK_F10))
-            std::cerr<<"Hide hotkey unavailable. Exit with Ctrl+Alt+F12.\n";
+        if(std::strcmp(hideLabel,"unavailable")==0)
+            std::cerr<<"Hide hotkey unavailable. Exit with "<<exitLabel<<".\n";
         if(!WTSRegisterSessionNotification(hwnd,NOTIFY_FOR_THIS_SESSION))
             throw std::runtime_error("Could not register lock notification.");
     }
@@ -416,6 +452,7 @@ void test(){
     std::cout<<"PASS: both HLSL shaders compile; three frequency bands separate; envelopes respond.\n";
 }
 int run(const Options& o){
+    ConsoleExit consoleExit;
     if(!o.preview&&!GraphicsCaptureSession::IsSupported())throw std::runtime_error("Windows Graphics Capture not supported. Try --preview.");
     SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
     HMONITOR monitor=MonitorFromPoint(POINT{0,0},MONITOR_DEFAULTTOPRIMARY);
@@ -452,7 +489,8 @@ int run(const Options& o){
     Audio audio;bool audioOk=true;
     try{audio.start();}catch(...){audioOk=false;std::cerr<<"WASAPI unavailable. Use Ctrl+Alt+F11 for pulse mode.\n";}
     std::cout<<"Arco Refractive Harmonics | "<<w<<"x"<<h<<" | "<<o.fps<<" fps cap\n"
-        <<"Ctrl+Alt+F12: exit | Ctrl+Alt+F11: live/pulse | Ctrl+Alt+F10: hide/show\n"
+        <<window.exitLabel<<": exit | "<<window.pulseLabel<<": live/pulse | "<<window.hideLabel<<": hide/show\n"
+        <<"Ctrl+C in the launching console also stops the lab.\n"
         <<(o.preview?"Recordable grid preview; no desktop capture.\n":"Primary display only. Capture is GPU-local.\n");
     pulseMode=o.pulse;if(session)session.StartCapture();
     auto start=Clock::now(),last=start;bool haveFrame=o.preview,shown=false;

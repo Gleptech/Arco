@@ -21,10 +21,10 @@ browser/document with visible lines near the screen edge; move it slowly and
 watch the glass bend the *real* pixels. The default is 23 px glass depth, a
 26 px corner radius, and a 60 fps target. The center is not composited.
 
-- **Ctrl+Alt+F12**: exit immediately.
+- **Ctrl+Alt+F9**: exit (if occupied, the app tries alternative shortcuts and prints the one it registered).
 - **Ctrl+Alt+F11**: toggle actual output-audio response / simulated pulses.
 - **Ctrl+Alt+F10**: hide or show the overlay (useful if an edge blocks input).
-- In the console, Ctrl+C or Task Manager can also terminate the process.
+- In the launching console, Ctrl+C requests a graceful exit; Task Manager can also terminate the process. The console prints the actual registered shortcuts.
 
 Optional more expressive lens:
 ```powershell
