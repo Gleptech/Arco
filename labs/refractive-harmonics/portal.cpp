@@ -155,7 +155,7 @@ cbuffer Params : register(b0) {
     float2 size; float time; float depth;
     float radius; float strength; float dispersion; float enabled;
     float bass; float mid; float high; float hit;
-    float reduced; float preview; float pad1; float pad2;
+    float reduced; float preview; float clearGlass; float pad;
 };
 Texture2D desktop : register(t0);
 SamplerState linearClamp : register(s0);
@@ -203,22 +203,63 @@ float4 PS(VOut i):SV_Target {
     float fall=1-smoothstep(.26,1,u);
     float edge=smoothstep(-.75,.85,d);
     float bell=sin(3.14159265*u);
-    float bend=bell*(2.0+strength*(4.5+bass*8+hit*13+mid*wave*2));
-    float2 offset=(-n*bend+tangent*wave*mid*strength*3*bell);
-    float spread=dispersion*bell*(.55+strength*(high*2+hit*.6));
-    float2 uv=clamp((px+offset)/size,.5/size,1-.5/size);
-    float2 split=(n+.26*tangent)*spread/size;
-    float3 refracted=float3(desktop.SampleLevel(linearClamp,uv+split,0).r,
-                          desktop.SampleLevel(linearClamp,uv,0).g,
-                          desktop.SampleLevel(linearClamp,uv-split,0).b);
-    float glint=pow(saturate(.5+.5*sin(phase*18-travel*5.2)),12);
-    float rim=exp(-pow((u-.11)/.105,2));
-    float inner=exp(-pow((u-.33)/.15,2));
-    float3 hue=spectrum(phase*.28+travel*.13+mid*.16);
-    // Mostly optical glass; color accents are bounded, not additive white.
-    float reflect=saturate(.085+strength*(.10*mid+.23*hit+.30*high*glint));
-    float3 color=lerp(refracted,hue,dispersion*reflect*inner);
-    color=lerp(color,lerp(hue,float3(.91,.96,1),.32),rim*reflect);
+    float3 color;
+    [branch] if(clearGlass>.5) {
+        // Cross-section of a continuously curved glass ridge. The surface
+        // normal follows the derivative of its height instead of a painted
+        // rainbow or an arbitrary RGB split. Approximate air-to-glass Snell
+        // transmission with a nominal optical index of 1.50.
+        const float ior=1.50;
+        float height=width*(.46+strength*(.46+.42*bass+.56*hit));
+        height*=1+.08*mid*wave;
+        float slope=height/width*3.14159265*cos(3.14159265*u);
+        float tangentSlope=mid*strength*.19*cos(phase*11-travel*3.1)*bell;
+        float3 normal=normalize(float3(n*slope-tangent*tangentSlope,1));
+        const float3 incident=float3(0,0,-1);
+        float3 transmitted=refract(incident,normal,1/ior);
+        float opticalDistance=width*(.66+strength*(.59+.34*bass+.50*hit))*(.55+.45*bell);
+        float2 offset=transmitted.xy/max(.35,-transmitted.z)*opticalDistance;
+        // One RGB sample: true source colors are preserved, no added hue,
+        // artificial chromatic aberration, or channel separation.
+        float2 lensUV=clamp((px+offset)/size,.5/size,1-.5/size);
+        float3 refracted=desktop.SampleLevel(linearClamp,lensUV,0).rgb;
+        // Schlick Fresnel approximation gives grazing-angle reflections.
+        // Reflect only nearby background light plus a restrained neutral
+        // glancing highlight, rather than injecting a colored light source.
+        float f0=pow((ior-1)/(ior+1),2);
+        float fresnel=f0+(1-f0)*pow(1-saturate(normal.z),5);
+        float2 reflectedUV=clamp((px+n*min(5.5,width*.16)-offset*.15)/size,.5/size,1-.5/size);
+        float3 reflected=desktop.SampleLevel(linearClamp,reflectedUV,0).rgb;
+        color=lerp(refracted,reflected,saturate(fresnel*.85));
+        float rim=exp(-pow((u-.12)/.093,2));
+        float glint=pow(saturate(.5+.5*sin(phase*18-travel*5.2)),12);
+        float3 halfLight=normalize(float3(-.28,-.38,1.8));
+        float spec=pow(saturate(dot(normal,halfLight)),48);
+        float luma=dot(reflected,float3(.2126,.7152,.0722));
+        float highlight=rim*(.018+.12*fresnel+
+            strength*(.045*hit+.048*high*glint))+.023*spec*(.5+.5*high);
+        highlight*=.66+.34*luma;
+        color=lerp(color,float3(.96,.96,.96),min(.16,highlight));
+        // Tiny neutral transmission loss adds depth without a hard dark rim.
+        color*=1-.028*bell*(1-normal.z);
+    }else {
+        float bend=bell*(2.0+strength*(4.5+bass*8+hit*13+mid*wave*2));
+        float2 offset=(-n*bend+tangent*wave*mid*strength*3*bell);
+        float spread=dispersion*bell*(.55+strength*(high*2+hit*.6));
+        float2 uv=clamp((px+offset)/size,.5/size,1-.5/size);
+        float2 split=(n+.26*tangent)*spread/size;
+        float3 refracted=float3(desktop.SampleLevel(linearClamp,uv+split,0).r,
+                              desktop.SampleLevel(linearClamp,uv,0).g,
+                              desktop.SampleLevel(linearClamp,uv-split,0).b);
+        float glint=pow(saturate(.5+.5*sin(phase*18-travel*5.2)),12);
+        float rim=exp(-pow((u-.11)/.105,2));
+        float inner=exp(-pow((u-.33)/.15,2));
+        float3 hue=spectrum(phase*.28+travel*.13+mid*.16);
+        // Mostly optical glass; color accents are bounded, not additive white.
+        float reflect=saturate(.085+strength*(.10*mid+.23*hit+.30*high*glint));
+        color=lerp(refracted,hue,dispersion*reflect*inner);
+        color=lerp(color,lerp(hue,float3(.91,.96,1),.32),rim*reflect);
+    }
     float a=saturate(edge*fall*enabled*(.72+strength*(.13+bass*.10+hit*.04)));
     if(preview>.5) return float4(lerp(base.rgb,saturate(color),a),1);
     if(a<.006) return base;
@@ -238,12 +279,12 @@ com_ptr<ID3DBlob> compile(const char* entry,const char* target){
 }
 struct alignas(16) Params {
     float w,h,time,depth,radius,strength,dispersion,enabled;
-    float bass,mid,high,hit,reduced,preview,pad[2];
+    float bass,mid,high,hit,reduced,preview,clearGlass,pad;
 };
 static_assert(sizeof(Params)==64);
 struct Options {
     float depth=23,radius=26,strength=.82f,dispersion=.65f;
-    int fps=60; bool pulse=false,selftest=false,preview=false,duplication=false;
+    int fps=60; bool pulse=false,selftest=false,preview=false,duplication=false,clearGlass=true;
 };
 Options parse(int argc,char** argv){
     Options o;
@@ -258,6 +299,13 @@ Options parse(int argc,char** argv){
         else if(s=="--pulse")o.pulse=true;
         else if(s=="--self-test")o.selftest=true;
         else if(s=="--preview")o.preview=true;
+        else if(s=="--glass"){
+            if(++i>=argc)throw std::runtime_error("Missing glass mode (clear or spectral)");
+            std::string mode=argv[i];
+            if(mode=="clear")o.clearGlass=true;
+            else if(mode=="spectral")o.clearGlass=false;
+            else throw std::runtime_error("Unknown glass mode: "+mode);
+        }
         else if(s=="--capture"){
             if(++i>=argc)throw std::runtime_error("Missing capture backend (duplication or wgc)");
             std::string backend=argv[i];
@@ -728,6 +776,7 @@ int run(const Options& o){
         <<"Ctrl+C in the launching console also stops the lab.\n"
         <<(o.preview?"Recordable grid preview; no desktop capture.\n":"Primary display only. Native click-through edge surfaces; capture stays GPU-local.\n");
     if(!o.preview)std::cout<<"Capture backend: "<<(o.duplication?"DXGI Desktop Duplication":"Windows Graphics Capture")<<"\n";
+    std::cout<<"Optical mode: "<<(o.clearGlass?"Clear glass (no added color)":"Spectral glass")<<"\n";
     pulseMode=o.pulse;if(session)session.StartCapture();
     auto start=Clock::now(),last=start;bool haveFrame=o.preview,checkedInput=false;
     float activation=0;BOOL motion=TRUE;SystemParametersInfoW(SPI_GETCLIENTAREAANIMATION,0,&motion,0);
@@ -752,7 +801,7 @@ int run(const Options& o){
         activation=smooth(activation,visible?1.f:0.f,dt,.18f,.15f);
         if(haveFrame){
             Params p{float(w),float(h),t,o.depth,o.radius,o.strength,o.dispersion,activation,
-                e.bass,e.mid,e.high,e.hit,motion?0.f:1.f,o.preview?1.f:0.f,{0,0}};
+                e.bass,e.mid,e.high,e.hit,motion?0.f:1.f,o.preview?1.f:0.f,o.clearGlass?1.f:0.f,0};
             bool presented=renderer.present(edges);
             if(presented&&visible&&!edges.shown)edges.show();
             if(presented&&edges.shown&&!checkedInput&&!o.preview&&activation>.15f){

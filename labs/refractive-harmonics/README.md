@@ -40,6 +40,23 @@ its perimeter. Live system audio also works with `--preview` alone.
 `--fps 30` caps rendering for an older GPU; `--fps 120` or `--fps 144`
 requests higher rates subject to the display and compositor.
 
+## Optical modes
+
+Clear glass is now the default. It uses a curved cross-section, approximate
+Snell-law refraction (nominal IOR 1.50), Schlick Fresnel reflections, and very
+subtle neutral glare. It preserves the actual colors of the desktop without
+injecting generated hues or independently shifting RGB channels. The bass still
+flexes the lens; mids alter the surface and highs affect restrained highlights.
+
+```powershell
+.\labs\refractive-harmonics\out\arco-portal.exe --capture duplication --glass clear --depth 34 --radius 32 --strength 0.95
+```
+
+To restore the previous colorful optical shader exactly, choose
+`--glass spectral --dispersion 0.7`. Dispersion is only used by spectral mode.
+Neither mode is a full ray-traced simulation; both use a local GPU sample of the
+desktop and a physically inspired surface model.
+
 ## Alternate capture backend
 
 Windows Graphics Capture draws a system capture indicator. To test the same
