@@ -131,6 +131,9 @@ impl DropDetector{
             &&ratio>=0.55&&share>=0.50&&raw>=0.009
             &&raw>=context*strong_ratio&&raw>=baseline.max(0.003)*2.0;
         if drop{self.last=now;self.quiet=0.0;}
+        // A real bass onset ends the current break even when it fails the
+        // drop gate. Do not accumulate short gaps across ordinary kicks.
+        else if hit.is_some()&&music&&ratio>=0.30{self.quiet=0.0;}
         else if music&&ratio<=0.30&&raw<=(peak*0.35).max(0.008){
             self.quiet=(self.quiet+dt).min(8.0);
         }else if music{self.quiet=(self.quiet-dt*8.0).max(0.0);}
