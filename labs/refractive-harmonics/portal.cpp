@@ -171,7 +171,7 @@ float3 spectrum(float t) {
 }
 float4 PS(VOut i):SV_Target {
     float2 px=i.position.xy, halfSize=size*.5;
-    // Fast reject: the full-screen triangle does no texture sampling in center.
+    // Secondary hard guard. Live rendering also scissors to edge strips.
     float2 border=min(px,size-px);
     float4 base=0; [branch] if(preview>.5) base=float4(desktop.SampleLevel(linearClamp,px/size,0).rgb,1);
     if(min(border.x,border.y)>64 || enabled<.001) return base;
@@ -310,7 +310,7 @@ struct Renderer {
     com_ptr<ID3D11RenderTargetView> rtv;com_ptr<ID3D11Texture2D> texture;
     com_ptr<ID3D11ShaderResourceView> srv;
     com_ptr<ID3D11VertexShader> vs;com_ptr<ID3D11PixelShader> ps;
-    com_ptr<ID3D11Buffer> constants;com_ptr<ID3D11SamplerState> sampler;
+    com_ptr<ID3D11Buffer> constants;com_ptr<ID3D11SamplerState> sampler;com_ptr<ID3D11RasterizerState> raster;
     unsigned w{},h{};
     void start(HWND hwnd,unsigned width,unsigned height){
         w=width;h=height;D3D_FEATURE_LEVEL level{};
@@ -345,6 +345,9 @@ struct Renderer {
         D3D11_SAMPLER_DESC sd{};sd.Filter=D3D11_FILTER_MIN_MAG_MIP_LINEAR;
         sd.AddressU=sd.AddressV=sd.AddressW=D3D11_TEXTURE_ADDRESS_CLAMP;sd.ComparisonFunc=D3D11_COMPARISON_NEVER;sd.MaxLOD=D3D11_FLOAT32_MAX;
         check_hresult(dev->CreateSamplerState(&sd,sampler.put()));
+        D3D11_RASTERIZER_DESC rd{};rd.FillMode=D3D11_FILL_SOLID;rd.CullMode=D3D11_CULL_NONE;
+        rd.DepthClipEnable=TRUE;rd.ScissorEnable=TRUE;
+        check_hresult(dev->CreateRasterizerState(&rd,raster.put()));
     }
     void copy(const Direct3D11CaptureFrame& frame){
         auto access=frame.Surface().as<::Windows::Graphics::DirectX::Direct3D11::IDirect3DDxgiInterfaceAccess>();
@@ -380,7 +383,16 @@ struct Renderer {
         ID3D11Buffer* cb=constants.get();ctx->PSSetConstantBuffers(0,1,&cb);
         ID3D11ShaderResourceView* s=srv.get();ctx->PSSetShaderResources(0,1,&s);
         ID3D11SamplerState* ss=sampler.get();ctx->PSSetSamplers(0,1,&ss);
-        ctx->Draw(3,0);
+        ctx->RSSetState(raster.get());
+        const LONG W=static_cast<LONG>(w),H=static_cast<LONG>(h);
+        if(p.preview>.5f){
+            const D3D11_RECT rect{0,0,W,H};ctx->RSSetScissorRects(1,&rect);ctx->Draw(3,0);
+        }else{
+            // Four non-overlapping GPU scissor strips; center never executes PS.
+            const D3D11_RECT rects[]={{0,0,W,MAX_BAND},{0,H-MAX_BAND,W,H},
+                {0,MAX_BAND,MAX_BAND,H-MAX_BAND},{W-MAX_BAND,MAX_BAND,W,H-MAX_BAND}};
+            for(const auto& rect:rects){ctx->RSSetScissorRects(1,&rect);ctx->Draw(3,0);}
+        }
         // Present can be paced by compositor; no forced CPU readback.
         check_hresult(swap->Present(1,0));
     }
