@@ -40,9 +40,26 @@ its perimeter. Live system audio also works with `--preview` alone.
 `--fps 30` caps rendering for an older GPU; `--fps 120` or `--fps 144`
 requests higher rates subject to the display and compositor.
 
+## Alternate capture backend
+
+Windows Graphics Capture draws a system capture indicator. To test the same
+portal with the normal DXGI Desktop Duplication capture API instead:
+
+```powershell
+.\labs\refractive-harmonics\out\arco-portal.exe --capture duplication --depth 30 --radius 32 --strength 0.9 --dispersion 0.7
+```
+
+The duplication path selects the graphics adapter associated with the primary
+monitor, polls frames without blocking, and requires the same verified overlay
+capture exclusion before capture begins. The existing WGC path remains the
+default; explicitly select it with `--capture wgc`. Some display/GPU modes may
+not support duplication or may mask excluded content differently; if feedback,
+black artifacts or capture errors occur, exit and use WGC. Protected content
+remains masked by the OS. No borderless WGC permission is requested.
+
 ## Pipeline
 
-Windows Graphics Capture → GPU texture → HLSL rounded edge signed-distance
+Windows Graphics Capture or DXGI Desktop Duplication → GPU texture → HLSL rounded edge signed-distance
 mask → GPU-flattened color-keyed edge strips → native layered windows.
 The four visible windows use WS_EX_LAYERED + WS_EX_TRANSPARENT for OS-level
 mouse pass-through, including the corners and taskbar. The GPU shader still
@@ -63,7 +80,8 @@ excluded from the capture. No microphone is opened.
 - The live overlay is explicitly excluded from screen capture to prevent
   recursive refraction. OBS display capture may therefore omit it. The
   recordable grid preview is the alternative.
-- Windows may show its own capture indicator/border. It is not hidden by this lab.
+- WGC may show its own capture indicator/border. It is not hidden by this lab.
+  Optional DXGI capture does not invoke WGC's indicator. Actual appearance must be tested.
 - The four native layered windows are explicitly click-through. There is no center
   window. The lab checks the actual hit test after rendering and hides itself on
   detected failure. Hardware mouse/drag testing remains necessary. The flattened

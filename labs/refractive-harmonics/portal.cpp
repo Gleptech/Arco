@@ -243,7 +243,7 @@ struct alignas(16) Params {
 static_assert(sizeof(Params)==64);
 struct Options {
     float depth=23,radius=26,strength=.82f,dispersion=.65f;
-    int fps=60; bool pulse=false,selftest=false,preview=false;
+    int fps=60; bool pulse=false,selftest=false,preview=false,duplication=false;
 };
 Options parse(int argc,char** argv){
     Options o;
@@ -258,6 +258,13 @@ Options parse(int argc,char** argv){
         else if(s=="--pulse")o.pulse=true;
         else if(s=="--self-test")o.selftest=true;
         else if(s=="--preview")o.preview=true;
+        else if(s=="--capture"){
+            if(++i>=argc)throw std::runtime_error("Missing capture backend (duplication or wgc)");
+            std::string backend=argv[i];
+            if(backend=="duplication")o.duplication=true;
+            else if(backend=="wgc")o.duplication=false;
+            else throw std::runtime_error("Unknown capture backend: "+backend);
+        }
         else throw std::runtime_error("Unknown option: "+s);
     } return o;
 }
@@ -461,6 +468,34 @@ struct EdgeWindows {
         }
     }
 };
+struct DisplayAdapter {
+    com_ptr<IDXGIAdapter1> adapter;
+    com_ptr<IDXGIOutput1> output;
+};
+DisplayAdapter find_display_adapter(HMONITOR monitor){
+    com_ptr<IDXGIFactory1> factory;
+    check_hresult(CreateDXGIFactory1(__uuidof(IDXGIFactory1),factory.put_void()));
+    for(UINT ai=0;;++ai){
+        com_ptr<IDXGIAdapter1> adapter;
+        HRESULT hr=factory->EnumAdapters1(ai,adapter.put());
+        if(hr==DXGI_ERROR_NOT_FOUND)break;
+        check_hresult(hr);
+        for(UINT oi=0;;++oi){
+            com_ptr<IDXGIOutput> output;
+            hr=adapter->EnumOutputs(oi,output.put());
+            if(hr==DXGI_ERROR_NOT_FOUND)break;
+            check_hresult(hr);
+            DXGI_OUTPUT_DESC desc{};
+            check_hresult(output->GetDesc(&desc));
+            if(desc.AttachedToDesktop&&desc.Monitor==monitor){
+                if(desc.Rotation!=DXGI_MODE_ROTATION_IDENTITY&&desc.Rotation!=DXGI_MODE_ROTATION_UNSPECIFIED)
+                    throw std::runtime_error("Rotated output not supported by duplication lab; use --capture wgc.");
+                return {std::move(adapter),output.as<IDXGIOutput1>()};
+            }
+        }
+    }
+    throw std::runtime_error("No DXGI adapter for the primary display. Use --capture wgc.");
+}
 struct Renderer {
     com_ptr<ID3D11Device> dev;com_ptr<ID3D11DeviceContext> ctx;
     com_ptr<IDXGIDevice> dxgi;
@@ -472,9 +507,9 @@ struct Renderer {
     com_ptr<ID3D11VertexShader> vs;com_ptr<ID3D11PixelShader> ps;
     com_ptr<ID3D11Buffer> constants;com_ptr<ID3D11SamplerState> sampler;com_ptr<ID3D11RasterizerState> raster;
     unsigned w{},h{};
-    void start(unsigned width,unsigned height,const EdgeWindows& edges){
+    void start(unsigned width,unsigned height,const EdgeWindows& edges,IDXGIAdapter* adapter=nullptr){
         w=width;h=height;D3D_FEATURE_LEVEL level{};
-        check_hresult(D3D11CreateDevice(nullptr,D3D_DRIVER_TYPE_HARDWARE,nullptr,D3D11_CREATE_DEVICE_BGRA_SUPPORT,
+        check_hresult(D3D11CreateDevice(adapter,adapter?D3D_DRIVER_TYPE_UNKNOWN:D3D_DRIVER_TYPE_HARDWARE,nullptr,D3D11_CREATE_DEVICE_BGRA_SUPPORT,
             nullptr,0,D3D11_SDK_VERSION,dev.put(),&level,ctx.put()));
         auto multi=ctx.as<ID3D11Multithread>();multi->SetMultithreadProtected(TRUE);
         dxgi=dev.as<IDXGIDevice>();
@@ -509,12 +544,17 @@ struct Renderer {
     void copy(const Direct3D11CaptureFrame& frame){
         auto access=frame.Surface().as<::Windows::Graphics::DirectX::Direct3D11::IDirect3DDxgiInterfaceAccess>();
         com_ptr<ID3D11Texture2D> src;check_hresult(access->GetInterface(__uuidof(ID3D11Texture2D),src.put_void()));
-        D3D11_TEXTURE2D_DESC d{};src->GetDesc(&d);
-        if(d.Width!=w || d.Height!=h || frame.ContentSize().Width!=int(w) || frame.ContentSize().Height!=int(h))
+        if(frame.ContentSize().Width!=int(w)||frame.ContentSize().Height!=int(h))
             throw std::runtime_error("Capture size changed; restart experiment.");
+        copy_texture(src.get());
+    }
+    void copy_texture(ID3D11Texture2D* src){
+        D3D11_TEXTURE2D_DESC d{};src->GetDesc(&d);
+        if(d.Width!=w || d.Height!=h || d.Format!=DXGI_FORMAT_B8G8R8A8_UNORM)
+            throw std::runtime_error("Capture format or size changed; restart experiment.");
         // Unbind before writing the SRV's resource. GPU-to-GPU, never mapped.
         ID3D11ShaderResourceView* nil=nullptr;ctx->PSSetShaderResources(0,1,&nil);
-        ctx->CopyResource(texture.get(),src.get());
+        ctx->CopyResource(texture.get(),src);
     }
     void pattern(){
         // High-contrast architectural grid, generated once; no desktop capture.
@@ -577,6 +617,48 @@ struct Renderer {
         ctx->End(ready.get());ctx->Flush();pending=true;
     }
 };
+// Desktop Duplication is an alternate documented DXGI capture backend. Unlike
+// Windows.Graphics.Capture it does not create a WGC capture outline. It still
+// captures only the selected local primary display and honors OS-masked content.
+struct DesktopDuplication {
+    com_ptr<IDXGIOutputDuplication> capture;
+    bool held=false,haveFrame=false;
+    ~DesktopDuplication(){if(held&&capture)capture->ReleaseFrame();}
+    void start(IDXGIOutput1* output,Renderer& renderer){
+        HRESULT hr=output->DuplicateOutput(renderer.dev.get(),capture.put());
+        if(FAILED(hr)){
+            std::cerr<<"Desktop Duplication setup HRESULT: 0x"<<std::hex<<uint32_t(hr)<<std::dec<<"\n";
+            throw std::runtime_error("Desktop Duplication unavailable. Retry with --capture wgc.");
+        }
+        DXGI_OUTDUPL_DESC desc{};capture->GetDesc(&desc);
+        if(desc.Rotation!=DXGI_MODE_ROTATION_IDENTITY&&desc.Rotation!=DXGI_MODE_ROTATION_UNSPECIFIED)
+            throw std::runtime_error("Rotated output not supported; use --capture wgc.");
+        if(desc.ModeDesc.Width!=renderer.w||desc.ModeDesc.Height!=renderer.h||
+           desc.ModeDesc.Format!=DXGI_FORMAT_B8G8R8A8_UNORM)
+            throw std::runtime_error("Desktop Duplication format/size mismatch. Use --capture wgc.");
+    }
+    bool poll(Renderer& renderer){
+        if(!capture)return false;
+        // Hold the frame until next poll, then release before AcquireNextFrame.
+        // A timeout is normal on an unchanged desktop.
+        if(held){
+            HRESULT hr=capture->ReleaseFrame();held=false;
+            if(hr==DXGI_ERROR_ACCESS_LOST)throw std::runtime_error("Desktop Duplication lost access; restart lab.");
+            check_hresult(hr);
+        }
+        DXGI_OUTDUPL_FRAME_INFO info{};
+        com_ptr<IDXGIResource> resource;
+        HRESULT hr=capture->AcquireNextFrame(0,&info,resource.put());
+        if(hr==DXGI_ERROR_WAIT_TIMEOUT)return false;
+        if(hr==DXGI_ERROR_ACCESS_LOST)throw std::runtime_error("Desktop Duplication lost access; restart lab.");
+        check_hresult(hr);held=true;
+        if(!haveFrame||info.LastPresentTime.QuadPart!=0){
+            auto tex=resource.as<ID3D11Texture2D>();
+            renderer.copy_texture(tex.get());haveFrame=true;return true;
+        }
+        return false;
+    }
+};
 Energy simulated(float t){
     float phase=std::fmod(t*1.45f,1.f);
     float hit=std::pow(1-phase,5.f);
@@ -597,7 +679,8 @@ void test(){
 }
 int run(const Options& o){
     ConsoleExit consoleExit;
-    if(!o.preview&&!GraphicsCaptureSession::IsSupported())throw std::runtime_error("Windows Graphics Capture not supported. Try --preview.");
+    if(!o.preview&&!o.duplication&&!GraphicsCaptureSession::IsSupported())
+        throw std::runtime_error("Windows Graphics Capture not supported. Try --capture duplication or --preview.");
     SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
     HMONITOR monitor=MonitorFromPoint(POINT{0,0},MONITOR_DEFAULTTOPRIMARY);
     MONITORINFO mi{sizeof(mi)};if(!GetMonitorInfoW(monitor,&mi))winrt::throw_last_error();
@@ -610,7 +693,10 @@ int run(const Options& o){
     if(w<2*MAX_BAND+1||h<2*MAX_BAND+1)throw std::runtime_error("Display too small.");
     Window window;window.create(rect,o.preview);
     EdgeWindows edges;edges.create(rect,o.preview);
-    Renderer renderer;renderer.start(w,h,edges);
+    DisplayAdapter display;
+    if(!o.preview&&o.duplication)display=find_display_adapter(monitor);
+    Renderer renderer;renderer.start(w,h,edges,display.adapter.get());
+    DesktopDuplication duplication;
     GraphicsCaptureItem item{nullptr};
     Direct3D11CaptureFramePool pool{nullptr};
     GraphicsCaptureSession session{nullptr};
@@ -618,6 +704,9 @@ int run(const Options& o){
     auto closed=std::make_shared<std::atomic<bool>>(false);
     if(!o.preview){
     edges.exclude();
+    if(o.duplication){
+        duplication.start(display.output.get(),renderer);
+    }else{
     auto interop=winrt::get_activation_factory<GraphicsCaptureItem,IGraphicsCaptureItemInterop>();
     check_hresult(interop->CreateForMonitor(monitor,winrt::guid_of<GraphicsCaptureItem>(),winrt::put_abi(item)));
     auto sz=item.Size();
@@ -630,6 +719,7 @@ int run(const Options& o){
     // Do not capture the cursor: it remains rendered by Windows above the effect.
     session.IsCursorCaptureEnabled(false);
     token=item.Closed([closed](auto&&,auto&&){closed->store(true);});
+    }
     }else renderer.pattern();
     Audio audio;bool audioOk=true;
     try{audio.start();}catch(...){audioOk=false;std::cerr<<"WASAPI unavailable. Use Ctrl+Alt+F11 for pulse mode.\n";}
@@ -637,6 +727,7 @@ int run(const Options& o){
         <<window.exitLabel<<": exit | "<<window.pulseLabel<<": live/pulse | "<<window.hideLabel<<": hide/show\n"
         <<"Ctrl+C in the launching console also stops the lab.\n"
         <<(o.preview?"Recordable grid preview; no desktop capture.\n":"Primary display only. Native click-through edge surfaces; capture stays GPU-local.\n");
+    if(!o.preview)std::cout<<"Capture backend: "<<(o.duplication?"DXGI Desktop Duplication":"Windows Graphics Capture")<<"\n";
     pulseMode=o.pulse;if(session)session.StartCapture();
     auto start=Clock::now(),last=start;bool haveFrame=o.preview,checkedInput=false;
     float activation=0;BOOL motion=TRUE;SystemParametersInfoW(SPI_GETCLIENTAREAANIMATION,0,&motion,0);
@@ -650,6 +741,7 @@ int run(const Options& o){
         // Drain at most two frames; keep only newest.
         if(pool)for(int i=0;i<2;++i){auto f=pool.TryGetNextFrame();if(!f)break;if(latest)latest.Close();latest=std::move(f);}
         if(latest){renderer.copy(latest);latest.Close();haveFrame=true;}
+        if(o.duplication&&!o.preview&&duplication.poll(renderer))haveFrame=true;
         if(!haveFrame&&begin-start>std::chrono::seconds(5))throw std::runtime_error("No desktop frames received.");
         // A static desktop may not issue frames. On activity, use newest texture.
         float dt=std::clamp(std::chrono::duration<float>(begin-last).count(),.001f,.1f);last=begin;
