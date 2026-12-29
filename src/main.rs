@@ -1,5 +1,11 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
+mod arrival;
+mod harmonic;
+mod spectrum;
+mod spectrum_audio;
+mod spectrum_math;
+
 use std::{
     cell::{Cell, RefCell},
     collections::BTreeMap,
@@ -44,14 +50,16 @@ const SHOW_SETTINGS_MSG: u32 = WM_APP + 2;
 const ZORDER_MSG: u32 = WM_APP + 3;
 const ZORDER_TIMER: usize = 50;
 
-// Secure Arrival: one temporary spectrum after the current session unlocks.
+// Secure Arrival triggers on unlock and is also shared by the rare music-impact renderer.
 const SESSION_CHANGE_MSG: u32 = 0x02B1;
 const SESSION_LOCK: usize = 0x7;
 const SESSION_UNLOCK: usize = 0x8;
 const SESSION_SELF: u32 = 0;
 const ARRIVAL_TIMER: usize = 52;
 const ARRIVAL_DELAY_MS: u32 = 250;
-const ARRIVAL_SECONDS: f32 = 1.8;
+use arrival::ARRIVAL_SECONDS;
+#[cfg(test)]
+use arrival::{arrival_color,arrival_envelope};
 const ARRIVAL_FRAME_MS: u32 = 16;
 
 #[link(name = "wtsapi32")]
@@ -142,6 +150,7 @@ unsafe fn raise_overlay(hwnd: HWND) {
     );
 }
 unsafe fn restore_overlay_order() {
+    spectrum::raise();
     OVERLAYS.with(|overlays| {
         for (window, _) in overlays.borrow().iter() {
             if IsWindowVisible(*window) != 0 {
@@ -1242,6 +1251,7 @@ unsafe fn tray_menu(hwnd: HWND) {
     }
     AppendMenuW(menu, MF_STRING, 214, wide("Clear ambient tests").as_ptr());
     AppendMenuW(menu, MF_STRING, 215, wide("Preview Secure Arrival").as_ptr());
+    spectrum::menu(menu);
     AppendMenuW(menu, MF_SEPARATOR, 0, ptr::null());
     AppendMenuW(menu, MF_STRING, 102, wide("Exit Arco").as_ptr());
     let mut point: POINT = mem::zeroed();
@@ -2080,64 +2090,21 @@ fn mix_color(a: u32, b: u32, t: f32) -> u32 {
     }
     out
 }
-// Single cyclic spectrum, with the first and final colors matching at the seam.
-fn arrival_color(turn: f32) -> [f32; 3] {
-    // BGRA order for the layered DIB; restrained, luminous accents.
-    const PALETTE: [[f32; 3]; 7] = [
-        [113., 77., 255.], [68., 159., 255.], [101., 222., 249.],
-        [174., 230., 91.], [255., 184., 72.], [255., 112., 121.],
-        [113., 77., 255.],
-    ];
-    let p = turn.rem_euclid(1.0) * 6.0;
-    let i = (p.floor() as usize).min(5);
-    let t = smooth_glow(p - i as f32);
-    std::array::from_fn(|c| PALETTE[i][c] + (PALETTE[i + 1][c] - PALETTE[i][c]) * t)
-}
-fn arrival_envelope(elapsed: f32) -> f32 {
-    smooth_glow(elapsed / 0.28) *
-        (1.0 - smooth_glow((elapsed - 0.72) / (ARRIVAL_SECONDS - 0.72)))
-}
 fn paint_secure_arrival(pixels: &mut [u8], w: i32, h: i32, radius: f32, elapsed: f32) {
-    if w < 2 || h < 2 || !(0.0..ARRIVAL_SECONDS).contains(&elapsed) { return; }
-    let envelope = arrival_envelope(elapsed);
-    if envelope <= 0.0 { return; }
-    let r = radius.min(w as f32 / 2.0).min(h as f32 / 2.0);
-    let band = (r + 9.0).ceil() as i32;
-    let wf = w as f32;
-    let hf = h as f32;
-    let rotation = 0.35 * smooth_glow(elapsed / ARRIVAL_SECONDS);
-    // Only visit the perimeter bands. The centre of the overlay is untouched.
+    if w < 2 || h < 2 { return; }
+    let Some(flash)=arrival::Flash::new(elapsed,1.0) else{return};
+    let r=radius.min(w as f32/2.0).min(h as f32/2.0);
+    let band=(r+9.0).ceil() as i32;
     for y in 0..h {
-        let full = y < band || y >= h - band;
-        let side = band.min(w / 2);
-        let count = if full { w } else { 2 * side };
-        let yy = y as f32 + 0.5;
-        let v = yy.min(hf - yy);
-        for k in 0..count {
-            let x = if full || k < side { k } else { w - side + k - side };
-            let xx = x as f32 + 0.5;
-            let u = xx.min(wf - xx);
-            let depth = if u < r && v < r {
-                r - (r - u).hypot(r - v)
-            } else { u.min(v) };
-            if !(0.0..9.0).contains(&depth) { continue; }
-            // Radial angle in normalized monitor space: precisely one spectrum
-            // regardless of screen aspect ratio, with a gradual clockwise drift.
-            let angle = (yy / hf - 0.5).atan2(xx / wf - 0.5);
-            let color = arrival_color(angle / std::f32::consts::TAU - rotation);
-            let core = (-0.5 * ((depth - 1.0) / 0.9).powi(2)).exp();
-            let halo = (-0.5 * ((depth - 1.0) / 3.0).powi(2)).exp()
-                * (1.0 - smooth_glow((depth - 6.0) / 3.0));
-            let alpha = envelope * (0.76 * core + 0.23 * halo);
-            let index = (y as usize * w as usize + x as usize) * 4;
-            let pixel = &mut pixels[index..index + 4];
-            // Preserve the antialiased black corner mask (premultiplied BGRA).
-            let contribution = alpha * (255.0 - f32::from(pixel[3]));
-            for c in 0..3 {
-                pixel[c] = (f32::from(pixel[c]) + color[c] * contribution / 255.0)
-                    .round().clamp(0.0, 255.0) as u8;
+        let full=y<band||y>=h-band;
+        let side=band.min(w/2);
+        let count=if full{w}else{2*side};
+        for k in 0..count{
+            let x=if full||k<side{k}else{w-side+k-side};
+            if let Some(sample)=arrival::Sample::new(x as f32+0.5,y as f32+0.5,w as f32,h as f32,r){
+                let i=(y as usize*w as usize+x as usize)*4;
+                flash.behind(sample,&mut pixels[i..i+4]);
             }
-            pixel[3] = (f32::from(pixel[3]) + contribution).round().min(255.0) as u8;
         }
     }
 }
@@ -3031,6 +2998,7 @@ mod design {
     pub const SWITCH_INSET:i32=(SWITCH_H-SWITCH_KNOB)/2;
     pub const VALUE_FIELD:DipRect=DipRect::new(SLIDER_END-62,RADIUS_CARD.y+S12,62,28);
     pub const RESET_BUTTON:DipRect=DipRect::new(PANEL_X,RESET_CARD.y+(RESET_CARD.h-S32)/2,156,S32);
+    pub const SPECTRUM_BUTTON:DipRect=DipRect::new(RESET_BUTTON.right()+S12,RESET_BUTTON.y,SLIDER_END-RESET_BUTTON.right()-S12,S32);
     pub const RESET_ICON_X:i32=11;
     pub const RESET_ICON_Y:i32=8;
     pub const RESET_ICON_DIA:f32=13.;
@@ -3102,6 +3070,7 @@ fn hit(x: i32, y: i32) -> i32 {
     else if SELECTOR.contains(x,y) { 13 }
     else if AMBIENT_CARD.contains(x,y) { 12 }
     else if RESET_HIT.contains(x,y) { 4 }
+    else if SPECTRUM_BUTTON.contains(x,y) { 14 }
     else if SLIDER_HIT.contains(x,y) { 6 }
     else { 0 }
 }
@@ -3110,6 +3079,7 @@ unsafe fn activate(id: i32) {
         13 => { display_menu(SETTINGS.with(Cell::get)); private_activity(None); },
         3 => toggle_overlay(),
         4 => restore_default(),
+        14 => spectrum::open_panel(SETTINGS.with(Cell::get)),
         12 => {
             AMBIENT_ENABLED.with(|v| v.set(!v.get()));
             if AMBIENT_ENABLED.with(Cell::get) {
@@ -3130,14 +3100,18 @@ unsafe fn activate(id: i32) {
 
 unsafe extern "system" fn settings_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
     match msg {
+        windows_sys::Win32::UI::WindowsAndMessaging::WM_ENTERSIZEMOVE => { spectrum::set_window_moving(true); 0 }
+        windows_sys::Win32::UI::WindowsAndMessaging::WM_EXITSIZEMOVE => { spectrum::set_window_moving(false); 0 }
         SESSION_CHANGE_MSG => {
             match wp {
-                SESSION_UNLOCK => begin_arrival(hwnd),
-                SESSION_LOCK => cancel_arrival(hwnd, true),
+                SESSION_UNLOCK => { spectrum::lock(hwnd, false); begin_arrival(hwnd); },
+                SESSION_LOCK => { spectrum::lock(hwnd, true); cancel_arrival(hwnd, true); },
                 _ => {}
             }
             0
         }
+        spectrum::KEYBOARD_ACTIVITY_MESSAGE => { spectrum::keyboard_input(hwnd,lp); DefWindowProcW(hwnd,msg,wp,lp) }
+        WM_TIMER if wp == spectrum::POLL_TIMER => { spectrum::poll(hwnd); 0 }
         WM_TIMER if wp == ARRIVAL_TIMER => {
             arrival_tick(hwnd);
             0
@@ -3178,7 +3152,8 @@ unsafe extern "system" fn settings_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LP
             if GLIDE_LAST.with(Cell::get).is_some() { glide_tick(hwnd); }
             if before == DISPLAY_RADIUS.with(Cell::get) { radius_guide_tick(hwnd); }
             if PRIVACY_DIRTY.with(Cell::get) { repaint_displays(false, true); PRIVACY_DIRTY.with(|v| v.set(privacy_animating())); }
-            if GLIDE_LAST.with(Cell::get).is_none() && RADIUS_GUIDE.with(Cell::get).is_none() && !privacy_animating() { stop_motion_clock(); }
+            if spectrum::active() { spectrum::tick(); }
+            if GLIDE_LAST.with(Cell::get).is_none() && RADIUS_GUIDE.with(Cell::get).is_none() && !privacy_animating() && !spectrum::active() { stop_motion_clock(); }
             else { MOTION_CLOCK.with(|c| { if let Some(clock) = c.borrow().as_ref() { clock.pending.store(false, std::sync::atomic::Ordering::Release); } }); }
             0
         }
@@ -3207,6 +3182,8 @@ unsafe extern "system" fn settings_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LP
             0
         }
         WM_POWERBROADCAST => {
+            if wp==4{spectrum::sleep(hwnd,true);}
+            else if wp==7||wp==18{spectrum::sleep(hwnd,false);}
             poll_battery(hwnd);
             1
         }
@@ -3241,6 +3218,7 @@ unsafe extern "system" fn settings_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LP
         }
         WM_SETTINGCHANGE | WM_THEMECHANGED | WM_SYSCOLORCHANGE | 0x031E => {
             update_fluent_theme(hwnd);
+            spectrum::invalidate_panel();
             DefWindowProcW(hwnd, msg, wp, lp)
         }
         WM_DPICHANGED => {
@@ -3404,6 +3382,7 @@ unsafe extern "system" fn settings_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LP
             }
             0
         }
+        WM_COMMAND if spectrum::handles(wp & 0xffff) => { spectrum::command(hwnd, wp & 0xffff); 0 }
         WM_COMMAND if wp & 0xffff == 215 => {
             begin_arrival(hwnd);
             0
@@ -3448,6 +3427,7 @@ unsafe extern "system" fn settings_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LP
             0
         }
         WM_CLOSE => {
+            spectrum::close_panel();
             reset_private_view(hwnd);
             if TRAY.with(Cell::get) {
                 ShowWindow(hwnd, SW_HIDE);
@@ -3457,6 +3437,7 @@ unsafe extern "system" fn settings_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LP
             0
         }
         WM_DESTROY => {
+            spectrum::stop(hwnd);
             cancel_arrival(hwnd, false);
             if ARRIVAL_REGISTERED.with(|r| r.replace(false)) {
                 WTSUnRegisterSessionNotification(hwnd);
@@ -3791,6 +3772,8 @@ unsafe fn paint_preview_legacy(hwnd: HWND) {
     shape(dc,RESET_BUTTON.x,RESET_BUTTON.y,RESET_BUTTON.w,RESET_BUTTON.h,2*CONTROL_RADIUS,rgb_to_colorref(theme.control));
     words(dc,RESET_BUTTON.x+S12,RESET_BUTTON.y+7,"Restore default",BODY_SIZE as i32,400,
         rgb_to_colorref(if HOVER.with(Cell::get)==4 {theme.text} else {theme.accent}));
+    shape(dc,SPECTRUM_BUTTON.x,SPECTRUM_BUTTON.y,SPECTRUM_BUTTON.w,SPECTRUM_BUTTON.h,2*CONTROL_RADIUS,rgb_to_colorref(theme.control));
+    words(dc,SPECTRUM_BUTTON.x+S12,SPECTRUM_BUTTON.y+7,"Spectrum Flow",BODY_SIZE as i32,500,rgb_to_colorref(theme.text));
     words(dc,MARGIN,FOOTER_TEXT_Y,APP_VERSION,CAPTION_SIZE as i32,400,rgb_to_colorref(theme.secondary));
     let align = SetTextAlign(dc, 2);
     words(
@@ -4550,6 +4533,8 @@ mod polish {
             }
             for (x,y,a,b) in reset_arrow_lines() { line(g,t.secondary,x,y,a,b); }
             text(g,f,(RESET_BUTTON.x+RESET_TEXT_X) as f32,(RESET_BUTTON.y+RESET_TEXT_Y) as f32,RESET_LABEL,BODY_SIZE,t.text);
+            control_box(g,t,14,SPECTRUM_BUTTON);
+            text(g,f,(SPECTRUM_BUTTON.x+S12) as f32,(SPECTRUM_BUTTON.y+7) as f32,"Spectrum Flow",BODY_SIZE,t.text);
             rect(g,MARGIN as f32,FOOTER_Y as f32,(SETTINGS_WIDTH-2*MARGIN) as f32,STROKE as f32,0.,t.stroke);
             text(g,f,MARGIN as f32,FOOTER_TEXT_Y as f32,APP_VERSION,CAPTION_SIZE,t.secondary);
             rect(g,190.,(FOOTER_TEXT_Y+6) as f32,7.,7.,3.5,if en {t.accent} else {t.track});
@@ -4725,6 +4710,7 @@ fn main() {
         return;
     };
     load_settings();
+    spectrum::load();
     DISPLAY_RADIUS.with(|v| v.set(target_radius()));
     SLIDER_RADIUS.with(|v| v.set(RADIUS.with(Cell::get) as f32));
     unsafe {
@@ -4761,6 +4747,7 @@ fn main() {
             return;
         }
         let settings = SETTINGS.with(Cell::get);
+        spectrum::start(settings);
         let registered = WTSRegisterSessionNotification(settings, SESSION_SELF) != 0;
         ARRIVAL_REGISTERED.with(|r| r.set(registered));
         if !registered {
@@ -4856,6 +4843,8 @@ mod fluent_reconstruction_tests {
         assert_eq!(hit(POWER_CARD.cx(),POWER_CARD.y+1),3);
         assert_eq!(hit(AMBIENT_CARD.cx(),AMBIENT_CARD.y+1),12);
         assert_eq!(hit(RESET_BUTTON.cx(),RESET_BUTTON.y+1),4);
+        assert_eq!(hit(SPECTRUM_BUTTON.cx(),SPECTRUM_BUTTON.y+1),14);
+        assert!(SPECTRUM_BUTTON.right()<=RESET_CARD.right()-CARD_PADDING);
         assert_eq!(hit(SLIDER_END,TRACK_Y),6);
         assert_eq!(hit(CONTROL_X-1,TRACK_Y),0);
         assert_eq!(slider_position(0.),PANEL_X as f32);

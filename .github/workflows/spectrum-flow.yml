@@ -1,0 +1,18 @@
+name: Spectrum Flow Windows checks
+on:
+  push:
+    branches: ['labs/spectrum-flow', 'labs/harmonic-windows', 'labs/harmonic-chromatic', 'labs/harmonic-render-diagnostics', 'labs/harmonic-continuous-blur', 'labs/harmonic-blur-optimized', 'labs/harmonic-resonance', 'labs/harmonic-bass-explosion']
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  windows:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - run: rustup update stable
+      - run: cargo +stable test --locked diagnostics_tests
+      - run: cargo +stable test --locked continuous_steady_shoulder
+      - run: cargo +stable test --locked phrase_resonance
+      - run: cargo +stable build --locked --release
+      - run: cargo +stable test --locked
