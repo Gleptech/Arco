@@ -102,8 +102,8 @@ fn padded_tile_rects(g:Geometry,w:i32,h:i32,scale:f64,pad:i32)->[(i32,i32,i32,i3
         (w-wide,0,wide,h),(wide,if g.top{h-depth}else{0},center,depth)]
 }
 struct CoreSample{offset:usize,pixel:Pixel,weight:f32}
-struct Tile{surface:Surface,core:Vec<CoreSample>,first_steady:usize,rendered:bool,halo:HaloGrid}
-struct Display{monitor:MonitorRect,geometry:Geometry,scale:f64,tiles:Vec<Tile>,unified:Option<Surface>,kernel:Vec<f32>}
+struct Tile{surface:Surface,core:Vec<CoreSample>,arrival:Vec<(usize,crate::arrival::Sample)>,first_steady:usize,rendered:bool,halo:HaloGrid}
+struct Display{monitor:MonitorRect,geometry:Geometry,scale:f64,arrival_radius:f32,tiles:Vec<Tile>,unified:Option<Surface>,kernel:Vec<f32>}
 unsafe fn present(s:&mut Surface,m:&MonitorRect,corner:HWND)->bool{
     let dst=POINT{x:m.left+s.x,y:m.top+s.y};let src=POINT{x:0,y:0};
     let size=SIZE{cx:s.w,cy:s.h};
@@ -142,7 +142,7 @@ fn alpha_bitmap(width:usize,height:usize,alpha:&[u8])->Vec<u8>{
     out
 }
 impl Display{
-    unsafe fn new(m:&MonitorRect,g:Geometry,scale:f64)->Self{
+    unsafe fn new(m:&MonitorRect,g:Geometry,scale:f64,arrival_radius:f32)->Self{
         // 3.5–6.5 DIP sigma; transparency beyond the old feather is
         // included in the backing surfaces, never abruptly clipped.
         let kernel=gaussian_weights((3.5+3.0*g.softness)*scale/HALO_STEP as f64);
@@ -154,21 +154,22 @@ impl Display{
             if let Some(surface)=Surface::new(m,x,y,w,h){
                 // Full-resolution samples only affect the luminous core.
                 // A zero sharp weight means the exact old result was halo-only.
-                let mut core=Vec::new();
+                let mut core=Vec::new();let mut arrival=Vec::new();
                 let mut first_steady=usize::MAX;
                 for row in 0..h{for col in 0..w{
                     let pixel=g.sample((x as f64+col as f64+0.5)/scale,(y as f64+row as f64+0.5)/scale);
                     if let Some(i)=pixel.steady_index(){first_steady=first_steady.min(i);}
                     let weight=pixel.sharp_weight();
                     if weight>0.0{core.push(CoreSample{offset:(row*w+col) as usize,pixel,weight});}
+                    if let Some(sample)=crate::arrival::Sample::new((x+col) as f32+0.5,(y+row) as f32+0.5,m.width as f32,m.height as f32,arrival_radius){arrival.push(((row*w+col) as usize*4,sample));}
                 }}
                 core.shrink_to_fit();
                 let halo=HaloGrid::new(g,scale,(x,y,w,h),kr,m.width,m.height);
                 first_steady=first_steady.min(halo.lookup.iter().filter_map(|p|p.steady_index()).min().unwrap_or(usize::MAX));
-                tiles.push(Tile{surface,core,first_steady,rendered:false,halo});
+                arrival.shrink_to_fit();tiles.push(Tile{surface,core,arrival,first_steady,rendered:false,halo});
             }
         }
-        Self{monitor:m.clone(),geometry:g,scale,tiles,unified:None,kernel}
+        Self{monitor:m.clone(),geometry:g,scale,arrival_radius,tiles,unified:None,kernel}
     }
     unsafe fn raster(&mut self,motion:&Motion,settings:Settings){
         let frame=motion.frame(self.geometry,settings);
@@ -189,6 +190,12 @@ impl Display{
                         mix_halo(rgba,tile.halo.at(s.x+col as i32,s.y+row as i32),sharp)
                     };
                     tile.rendered|=result[3]>0;p.copy_from_slice(&result);
+                }
+            }
+            if let Some(flash)=frame.arrival(){
+                for &(offset,sample) in &tile.arrival{
+                    let p=&mut pixels[offset..offset+4];
+                    flash.over(sample,p);tile.rendered|=p[3]>0;
                 }
             }
         }
@@ -324,11 +331,11 @@ impl Renderer{
                 let g=Geometry::new(m.width as f64/scale,m.height as f64/scale,radius as f64/scale,settings);
                 let idx=self.displays.iter().position(|d|d.monitor==*m);
                 let i=if let Some(i)=idx{
-                    if self.displays[i].geometry!=g||self.displays[i].scale!=scale{
-                        self.displays[i]=Display::new(m,g,scale);
+                    if self.displays[i].geometry!=g||self.displays[i].scale!=scale||self.displays[i].arrival_radius!=radius{
+                        self.displays[i]=Display::new(m,g,scale,radius);
                     }i
                 }else{
-                    self.displays.push(Display::new(m,g,scale));self.displays.len()-1
+                    self.displays.push(Display::new(m,g,scale,radius));self.displays.len()-1
                 };
                 self.displays[i].raster(&self.motion,settings);
                 self.displays[i].publish(*corner,self.unified);

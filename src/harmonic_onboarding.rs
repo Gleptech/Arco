@@ -65,8 +65,12 @@ impl Setup{
         self.motion.advance(reading,dt,self.draft.style==Style::Intelligence,self.draft.harmonic,reduced);
         self.prepare();
         let frame=self.motion.frame(self.geometry.unwrap(),self.draft.harmonic);
-        for ((dst,p),bg) in self.image.chunks_exact_mut(4).zip(&self.lookup).zip(&self.backdrop){
-            let v=frame.pixel(*p);let alpha=v[3] as u32;
+        for (i,((dst,p),bg)) in self.image.chunks_exact_mut(4).zip(&self.lookup).zip(&self.backdrop).enumerate(){
+            let mut v=frame.pixel(*p);
+            if let Some(flash)=frame.arrival(){
+                if let Some(sample)=crate::arrival::Sample::new((i%PW as usize) as f32+0.5,(i/PW as usize) as f32+0.5,PW as f32,PH as f32,24.0){flash.over(sample,&mut v);}
+            }
+            let alpha=v[3] as u32;
             for c in 0..3{dst[c]=(v[c] as u32+(bg[c] as u32*(255-alpha)+127)/255).min(255) as u8;}
             dst[3]=255;
         }

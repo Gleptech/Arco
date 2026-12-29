@@ -1,7 +1,7 @@
 name: Spectrum Flow Windows checks
 on:
   push:
-    branches: ['labs/spectrum-flow', 'labs/harmonic-windows', 'labs/harmonic-chromatic', 'labs/harmonic-render-diagnostics', 'labs/harmonic-continuous-blur', 'labs/harmonic-blur-optimized', 'labs/harmonic-resonance']
+    branches: ['labs/spectrum-flow', 'labs/harmonic-windows', 'labs/harmonic-chromatic', 'labs/harmonic-render-diagnostics', 'labs/harmonic-continuous-blur', 'labs/harmonic-blur-optimized', 'labs/harmonic-resonance', 'labs/harmonic-bass-explosion']
   workflow_dispatch:
 permissions:
   contents: read

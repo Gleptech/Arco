@@ -1,5 +1,6 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
+mod arrival;
 mod harmonic;
 mod spectrum;
 mod spectrum_audio;
@@ -49,14 +50,16 @@ const SHOW_SETTINGS_MSG: u32 = WM_APP + 2;
 const ZORDER_MSG: u32 = WM_APP + 3;
 const ZORDER_TIMER: usize = 50;
 
-// Secure Arrival: one temporary spectrum after the current session unlocks.
+// Secure Arrival preview; session notifications continue to protect audio capture.
 const SESSION_CHANGE_MSG: u32 = 0x02B1;
 const SESSION_LOCK: usize = 0x7;
 const SESSION_UNLOCK: usize = 0x8;
 const SESSION_SELF: u32 = 0;
 const ARRIVAL_TIMER: usize = 52;
 const ARRIVAL_DELAY_MS: u32 = 250;
-const ARRIVAL_SECONDS: f32 = 1.8;
+use arrival::ARRIVAL_SECONDS;
+#[cfg(test)]
+use arrival::{arrival_color,arrival_envelope};
 const ARRIVAL_FRAME_MS: u32 = 16;
 
 #[link(name = "wtsapi32")]
@@ -2087,64 +2090,21 @@ fn mix_color(a: u32, b: u32, t: f32) -> u32 {
     }
     out
 }
-// Single cyclic spectrum, with the first and final colors matching at the seam.
-fn arrival_color(turn: f32) -> [f32; 3] {
-    // BGRA order for the layered DIB; restrained, luminous accents.
-    const PALETTE: [[f32; 3]; 7] = [
-        [113., 77., 255.], [68., 159., 255.], [101., 222., 249.],
-        [174., 230., 91.], [255., 184., 72.], [255., 112., 121.],
-        [113., 77., 255.],
-    ];
-    let p = turn.rem_euclid(1.0) * 6.0;
-    let i = (p.floor() as usize).min(5);
-    let t = smooth_glow(p - i as f32);
-    std::array::from_fn(|c| PALETTE[i][c] + (PALETTE[i + 1][c] - PALETTE[i][c]) * t)
-}
-fn arrival_envelope(elapsed: f32) -> f32 {
-    smooth_glow(elapsed / 0.28) *
-        (1.0 - smooth_glow((elapsed - 0.72) / (ARRIVAL_SECONDS - 0.72)))
-}
 fn paint_secure_arrival(pixels: &mut [u8], w: i32, h: i32, radius: f32, elapsed: f32) {
-    if w < 2 || h < 2 || !(0.0..ARRIVAL_SECONDS).contains(&elapsed) { return; }
-    let envelope = arrival_envelope(elapsed);
-    if envelope <= 0.0 { return; }
-    let r = radius.min(w as f32 / 2.0).min(h as f32 / 2.0);
-    let band = (r + 9.0).ceil() as i32;
-    let wf = w as f32;
-    let hf = h as f32;
-    let rotation = 0.35 * smooth_glow(elapsed / ARRIVAL_SECONDS);
-    // Only visit the perimeter bands. The centre of the overlay is untouched.
+    if w < 2 || h < 2 { return; }
+    let Some(flash)=arrival::Flash::new(elapsed,1.0) else{return};
+    let r=radius.min(w as f32/2.0).min(h as f32/2.0);
+    let band=(r+9.0).ceil() as i32;
     for y in 0..h {
-        let full = y < band || y >= h - band;
-        let side = band.min(w / 2);
-        let count = if full { w } else { 2 * side };
-        let yy = y as f32 + 0.5;
-        let v = yy.min(hf - yy);
-        for k in 0..count {
-            let x = if full || k < side { k } else { w - side + k - side };
-            let xx = x as f32 + 0.5;
-            let u = xx.min(wf - xx);
-            let depth = if u < r && v < r {
-                r - (r - u).hypot(r - v)
-            } else { u.min(v) };
-            if !(0.0..9.0).contains(&depth) { continue; }
-            // Radial angle in normalized monitor space: precisely one spectrum
-            // regardless of screen aspect ratio, with a gradual clockwise drift.
-            let angle = (yy / hf - 0.5).atan2(xx / wf - 0.5);
-            let color = arrival_color(angle / std::f32::consts::TAU - rotation);
-            let core = (-0.5 * ((depth - 1.0) / 0.9).powi(2)).exp();
-            let halo = (-0.5 * ((depth - 1.0) / 3.0).powi(2)).exp()
-                * (1.0 - smooth_glow((depth - 6.0) / 3.0));
-            let alpha = envelope * (0.76 * core + 0.23 * halo);
-            let index = (y as usize * w as usize + x as usize) * 4;
-            let pixel = &mut pixels[index..index + 4];
-            // Preserve the antialiased black corner mask (premultiplied BGRA).
-            let contribution = alpha * (255.0 - f32::from(pixel[3]));
-            for c in 0..3 {
-                pixel[c] = (f32::from(pixel[c]) + color[c] * contribution / 255.0)
-                    .round().clamp(0.0, 255.0) as u8;
+        let full=y<band||y>=h-band;
+        let side=band.min(w/2);
+        let count=if full{w}else{2*side};
+        for k in 0..count{
+            let x=if full||k<side{k}else{w-side+k-side};
+            if let Some(sample)=arrival::Sample::new(x as f32+0.5,y as f32+0.5,w as f32,h as f32,r){
+                let i=(y as usize*w as usize+x as usize)*4;
+                flash.behind(sample,&mut pixels[i..i+4]);
             }
-            pixel[3] = (f32::from(pixel[3]) + contribution).round().min(255.0) as u8;
         }
     }
 }
@@ -3144,7 +3104,7 @@ unsafe extern "system" fn settings_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LP
         windows_sys::Win32::UI::WindowsAndMessaging::WM_EXITSIZEMOVE => { spectrum::set_window_moving(false); 0 }
         SESSION_CHANGE_MSG => {
             match wp {
-                SESSION_UNLOCK => { spectrum::lock(hwnd, false); begin_arrival(hwnd); },
+                SESSION_UNLOCK => { spectrum::lock(hwnd, false); },
                 SESSION_LOCK => { spectrum::lock(hwnd, true); cancel_arrival(hwnd, true); },
                 _ => {}
             }

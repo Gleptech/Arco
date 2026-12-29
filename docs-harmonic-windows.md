@@ -209,8 +209,9 @@ retains the original full-perimeter sweep. No settings are reset or added.
 
 ## Rare Resonance Surge
 
-Exceptional bass impacts can send a separate traveling splash around the
-entire rounded perimeter. This uses a strict second-stage detector, not
+Exceptional bass impacts trigger the original Secure Arrival rainbow around the
+entire rounded perimeter. Unlock no longer automatically launches this effect; the
+manual Secure Arrival preview remains available. This uses a strict second-stage detector, not
 a timer or normalized bass amplitude alone: the genuine bass onset is
 followed by a roughly 75 ms peak probe. Its measured bass must dominate
 the band mix, exceed the recent decaying peak by 23%, the typical onset
@@ -219,15 +220,13 @@ minimum absolute energy and stronger onset confidence reject quiet leakage,
 ordinary repeated kicks and vocal/high-frequency peaks.
 
 The visual gate respects Bass hit threshold, Bass activation wave, and
-Reduced Motion, and enforces at least 14 seconds between surges. It rotates
-three moving crest/trail personalities (focused, broad, and echoed), with
-strength-dependent travel of approximately 1.55–1.85 s and soft release.
-Both fronts close on the opposite edge without seams. This is a local
-traveling accent using remaining alpha headroom, rather than a simultaneous
-screen flash or a restart of the startup animation. The approved ordinary
-bass, mid/high, saturation, and six-second steady-state behavior is preserved.
-The onboarding preview simulates the rare event after several seconds.
-An approved source checkpoint remains on labs/harmonic-approved-baseline.
+Reduced Motion, and enforces at least 14 seconds between explosions. The
+original 1.8-second spectrum envelope, clockwise 0.35-turn rotation, rounded
+edge profile and palette are shared by manual preview and music rendering.
+The music path composites only cached perimeter pixels into the existing
+Harmonic tiles; no extra full-screen overlay or timer is created. Ordinary
+bass, mid/high, startup and steady-state behavior are unchanged. The
+onboarding preview also demonstrates the effect.
 
 ## Corner-origin beat-drop exception
 
@@ -242,6 +241,8 @@ center-origin crest is replaced by a corner-origin expansion. Both selected
 edge corners launch toward the edge center and up the sides, with a softened
 side overflow. Top/bottom placement mirrors the same geometry. The corner
 crest takes 1.18 s to travel plus a 420 ms release; no startup reset occurs.
-The same event cannot also schedule a perimeter surge. Other accepted bass
-hits keep their approved center-out motion. Bass activation wave and Reduce
+A particularly powerful confirmed drop (confidence and impact at least 0.78,
+respecting the configured threshold and 14-second cooldown) instead triggers
+the full-perimeter Secure Arrival spectrum. Other accepted bass hits keep their
+approved center-out motion. Bass activation wave and Reduce
 Motion retain their behavior. Onboarding demonstrates the exception visually.

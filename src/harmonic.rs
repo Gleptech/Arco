@@ -650,37 +650,14 @@ impl BassAwakening{
     }
 }
 
-// Rare perimeter accents are independent of the startup and ordinary
-// bass waves. Three fluid crest/trail personalities rotate ONLY on verified
-// exceptional hits; no timer creates a beat. Mirrored contour coordinates
-// let both fronts close the opposite center without overlapping layers.
+// Exceptional music impacts reuse Secure Arrival's exact perimeter spectrum.
 const SURGE_COOLDOWN:f64=14.0;
 #[derive(Clone,Copy,Debug)]
-struct Surge{birth:f64,power:f64,style:u8}
-#[derive(Clone,Copy,Debug)]
-struct SurgeField{front:f32,opacity:f32,width:f32,echo:f32}
+struct Surge{birth:f64,power:f64}
 impl Surge{
-    fn travel(self)->f64{
-        [1.55,1.82,1.65][self.style.min(2) as usize]+0.12*(1.0-self.power)
-    }
-    fn lifetime(self)->f64{self.travel()+0.55}
-    fn field(self,now:f64,strength:f64)->Option<SurgeField>{
-        let age=now-self.birth;
-        if age<0.0||age>=self.lifetime(){return None}
-        let t=unit(age/self.travel());
-        let front=0.24*t+0.76*t*t;
-        let (width,echo)=[(0.085,0.28),(0.145,0.40),(0.105,0.58)][self.style.min(2) as usize];
-        let opacity=self.power*strength*0.82*ease(age/0.065)*ease((self.lifetime()-age)/0.55);
-        Some(SurgeField{front:front as f32,opacity:opacity as f32,width,echo})
-    }
-}
-impl SurgeField{
-    fn value(self,along:f32)->f32{
-        let smooth=|v:f32|{let t=v.clamp(0.0,1.0);t*t*(3.0-2.0*t)};
-        let main=smooth(1.0-(along-self.front).abs()/self.width);
-        let trail_at=(self.front-self.width*1.15).max(0.0);
-        let trail=smooth(1.0-(along-trail_at).abs()/(self.width*1.65));
-        self.opacity*(main+self.echo*trail).min(1.0)
+    fn lifetime(self)->f64{crate::arrival::ARRIVAL_SECONDS as f64}
+    fn field(self,now:f64,strength:f64)->Option<crate::arrival::Flash>{
+        crate::arrival::Flash::new((now-self.birth) as f32,(self.power*strength) as f32)
     }
 }
 
@@ -743,13 +720,13 @@ impl PhraseResonance{
         (crest+(1.0-crest)*overlap*self.memory*self.weight*0.22).clamp(0.0,1.0)
     }
 }
-pub struct Motion {phrase:PhraseResonance,corner_drop:Option<CornerDrop>,last_corner_drop:f64,surge:Option<Surge>,surge_seen:u64,last_surge:f64,next_surge_style:u8,pulses:Vec<Pulse>,bass_awakenings:Vec<BassAwakening>,accents:Vec<BandAccent>,accent_seen:[u64;2],energy_reach:EnergyReach,intelligence:Intelligence,seen:u64,adaptive_seen:u64,bass_hit_seen:u64,last_bass_wave:f64,bass:f64,mid:f64,treble:f64,
+pub struct Motion {phrase:PhraseResonance,corner_drop:Option<CornerDrop>,last_corner_drop:f64,surge:Option<Surge>,surge_seen:u64,last_surge:f64,pulses:Vec<Pulse>,bass_awakenings:Vec<BassAwakening>,accents:Vec<BandAccent>,accent_seen:[u64;2],energy_reach:EnergyReach,intelligence:Intelligence,seen:u64,adaptive_seen:u64,bass_hit_seen:u64,last_bass_wave:f64,bass:f64,mid:f64,treble:f64,
     activation:f64,awakening_start:Option<f64>,awakening_kind:AwakeningKind,next_awakening:AwakeningKind,now:f64,mix:f64,side_reach:f64,color_phase:f64,spread:f64,bloom:f64,reduced:bool,
     initialized:bool}
-impl Default for Motion{fn default()->Self{Self{phrase:PhraseResonance::default(),corner_drop:None,last_corner_drop:-100.0,surge:None,surge_seen:0,last_surge:-100.0,next_surge_style:0,pulses:vec![],bass_awakenings:vec![],accents:vec![],accent_seen:[0;2],energy_reach:EnergyReach::default(),intelligence:Intelligence::default(),seen:0,adaptive_seen:0,bass_hit_seen:0,last_bass_wave:-10.0,bass:0.0,mid:0.0,treble:0.0,
+impl Default for Motion{fn default()->Self{Self{phrase:PhraseResonance::default(),corner_drop:None,last_corner_drop:-100.0,surge:None,surge_seen:0,last_surge:-100.0,pulses:vec![],bass_awakenings:vec![],accents:vec![],accent_seen:[0;2],energy_reach:EnergyReach::default(),intelligence:Intelligence::default(),seen:0,adaptive_seen:0,bass_hit_seen:0,last_bass_wave:-10.0,bass:0.0,mid:0.0,treble:0.0,
     activation:0.0,awakening_start:None,awakening_kind:AwakeningKind::Perimeter,next_awakening:AwakeningKind::Perimeter,now:0.0,mix:0.0,side_reach:0.75,color_phase:0.0,spread:1.0,bloom:0.0,reduced:false,initialized:false}}}
 impl Motion{
-    pub fn restart(&mut self){let next=self.next_awakening;let style=self.next_surge_style;*self=Self::default();self.next_awakening=next;self.next_surge_style=style;}
+    pub fn restart(&mut self){let next=self.next_awakening;*self=Self::default();self.next_awakening=next;}
     pub fn visible(&self)->bool {self.corner_drop.is_some()||self.surge.is_some()||self.activation>=0.001||!self.pulses.is_empty()||!self.intelligence.waves.is_empty()||!self.bass_awakenings.is_empty()||!self.accents.is_empty()}
     pub fn advance(&mut self,reading:Reading,dt:f64,intelligence:bool,settings:Settings,reduced:bool){
         let dt=dt.clamp(0.0,0.20);self.now+=dt;let now=self.now;
@@ -792,15 +769,18 @@ impl Motion{
         // and the user-facing bass threshold remain exactly as before.
         let new_surge=reading.surge_serial!=self.surge_seen;
         self.surge_seen=reading.surge_serial;
+        let mut explosion=false;
         if reduced||!intelligence||!settings.bass_awakening{
             self.surge=None;
         }else{
             if self.surge.is_some_and(|p|now-p.birth>=p.lifetime()){self.surge=None;}
-            if new_surge&&reading.surge_serial!=0&&active&&time>=3.2
-                &&reading.surge_confidence>=(settings.bass_threshold as f64/100.0).max(0.78)
-                &&reading.surge_impact>=0.78&&now-self.last_surge>=SURGE_COOLDOWN&&self.surge.is_none(){
-                self.surge=Some(Surge{birth:now,power:unit(reading.surge_impact),style:self.next_surge_style});
-                self.next_surge_style=(self.next_surge_style+1)%3;self.last_surge=now;
+            let threshold=(settings.bass_threshold as f64/100.0).max(0.78);
+            let peak=new_surge&&reading.surge_serial!=0&&reading.surge_confidence>=threshold&&reading.surge_impact>=0.78;
+            let drop=reading.bass_hit_drop&&qualified.is_some_and(|impact|impact>=0.78)&&reading.bass_hit_confidence>=threshold;
+            if (peak||drop)&&active&&time>=3.2&&now-self.last_surge>=SURGE_COOLDOWN&&self.surge.is_none(){
+                let power=if drop{qualified.unwrap_or(0.0)}else{reading.surge_impact};
+                self.surge=Some(Surge{birth:now,power:unit(power)});
+                self.last_surge=now;explosion=true;
             }
         }
         self.phrase.advance(reading,dt,active,intelligence&&!reduced,time>=2.2,qualified);
@@ -827,7 +807,7 @@ impl Motion{
             self.bass_awakenings.clear();self.corner_drop=None;
         }else{
             if self.corner_drop.is_some_and(|p|now-p.birth>=p.lifetime()){self.corner_drop=None;}
-            if active&&time>=1.6{
+            if active&&time>=1.6&&!explosion{
                 if let Some(impact)=qualified{
                     let corner=reading.bass_hit_drop&&time>=3.2&&now-self.last_corner_drop>=DROP_COOLDOWN;
                     if corner{
@@ -961,7 +941,7 @@ impl Motion{
                 +shape*(self.phrase.tone as f32*0.48+(u-0.5)*self.phrase.tension as f32*0.8);
             color.push(saturate([0.72+0.28*t.cos(),0.58+0.26*(t+2.2).cos(),0.78+0.22*(t-2.1).cos()],settings.saturation));
         }
-        Frame{stereo:(self.phrase.pan*phrase_weight*0.16) as f32,values,color,bass_bloom,accent_bloom,surge:self.surge.and_then(|p|p.field(self.now,strength*self.mix*settings.brightness())),mix:if self.reduced{0.0}else{self.mix as f32},spread:self.spread as f32,
+        Frame{stereo:(self.phrase.pan*phrase_weight*0.16) as f32,values,color,bass_bloom,accent_bloom,surge:self.surge.and_then(|p|p.field(self.now,(settings.intensity as f64/40.0).min(1.0)*self.mix)),mix:if self.reduced{0.0}else{self.mix as f32},spread:self.spread as f32,
             loop_bloom:(envelope.bloom*self.mix*strength) as f32,loop_front:envelope.front as f32,
             loop_end:self.awakening_kind.target(g) as f32,loop_feather:self.awakening_kind.feather(g) as f32,
             loop_ratio:g.loop_ratio() as f32,length:(horizontal+vertical) as f32,softness:g.softness as f32,
@@ -969,9 +949,10 @@ impl Motion{
             chromatic_activity:(self.bass*0.36+self.mid*0.24+self.treble*0.30).clamp(0.0,1.0) as f32,chromatic_width:(g.bloom*0.5).max(1.0) as f32}
     }
 }
-pub struct Frame{stereo:f32,surge:Option<SurgeField>,values:Vec<f32>,color:Vec<[f32;3]>,bass_bloom:Vec<f32>,accent_bloom:Vec<f32>,mix:f32,spread:f32,
+pub struct Frame{stereo:f32,surge:Option<crate::arrival::Flash>,values:Vec<f32>,color:Vec<[f32;3]>,bass_bloom:Vec<f32>,accent_bloom:Vec<f32>,mix:f32,spread:f32,
     loop_bloom:f32,loop_front:f32,loop_end:f32,loop_feather:f32,loop_ratio:f32,length:f32,softness:f32,chromatic:f32,chromatic_activity:f32,chromatic_width:f32}
 impl Frame{
+    pub(crate) fn arrival(&self)->Option<crate::arrival::Flash>{self.surge}
     // The opposite band is not rasterized every steady frame when it has
     // no remaining light. The same check also cheaply hides unused sides.
     pub fn tile_visible(&self,first_steady:usize)->bool{
@@ -999,7 +980,7 @@ impl Frame{
     }
     pub fn pixel(&self,p:Pixel)->[u8;4]{
         let base_present=p.opacity>0.0||p.bleed>0.0;
-        let loop_present=(self.loop_bloom>0.0||self.surge.is_some())&&(p.loop_opacity>0.0||p.loop_bleed>0.0);
+        let loop_present=(self.loop_bloom>0.0)&&(p.loop_opacity>0.0||p.loop_bleed>0.0);
         if !base_present&&!loop_present{return [0;4]}
         let interp=|v:&[f32]|v[p.index]+(v[p.index+1]-v[p.index])*p.fraction;
         let smooth=|x:f32|{let x=x.clamp(0.0,1.0);x*x*(3.0-2.0*x)};
@@ -1031,13 +1012,7 @@ impl Frame{
             // field there and meet without double compositing or a seam.
             let stop=if self.loop_feather>0.0{smooth((self.loop_end+self.loop_feather-p.loop_along)/self.loop_feather)}else{1.0};
             transient=(p.loop_bleed+(p.loop_opacity+p.loop_bleed*1.5)*awakening)*self.loop_bloom*0.25*reveal*stop;
-            if let Some(surge)=self.surge{
-                let level=surge.value((p.loop_along/self.loop_ratio).clamp(0.0,1.0));
-                let glow=(p.loop_opacity*0.86+p.loop_bleed*0.85)*level;
-                // Only the moving accent uses the remaining alpha headroom.
-                // The ordinary trace and launch wave are untouched.
-                transient=transient.max(glow.clamp(0.0,0.85)*(1.0-base.clamp(0.0,1.0)));
-            }
+
         }
         let joined=base+transient;
         let a=((joined+(1.0-joined.clamp(0.0,1.0))*local)*255.0).round().clamp(0.0,255.0) as u8;
@@ -1722,12 +1697,17 @@ mod tests{
         let original_start=m.awakening_start;
         r.surge_serial=1;step(&mut m,&mut r,false);
         let surge=m.surge.unwrap();
-        assert_eq!(surge.style,0);assert_eq!(m.awakening_start,original_start);
+        assert_eq!(m.awakening_start,original_start);
         let mut max=0;
         for i in 0..160{
             if i==30{r.surge_serial=2;} // even another exceptional candidate cannot interrupt
             step(&mut m,&mut r,false);
-            max=max.max(m.frame(g,settings).pixel(opposite)[3]);
+            let frame=m.frame(g,settings);
+            let mut pixel=frame.pixel(opposite);
+            if let Some(flash)=frame.arrival(){
+                flash.over(crate::arrival::Sample::new(960.,1.,1920.,1080.,25.).unwrap(),&mut pixel);
+            }
+            max=max.max(pixel[3]);
         }
         assert!(max>20);
         assert!(m.surge.is_none());assert_eq!(m.frame(g,settings).pixel(opposite)[3],0);
@@ -1735,7 +1715,7 @@ mod tests{
         for _ in 0..900{step(&mut m,&mut r,false);}
         assert!(m.surge.is_none()); // no scheduled/replayed surge
         r.surge_serial=3;step(&mut m,&mut r,false);
-        assert_eq!(m.surge.unwrap().style,1);
+        assert!(m.surge.is_some());
         step(&mut m,&mut r,true);assert!(m.surge.is_none());
     }
 
@@ -1762,7 +1742,7 @@ mod tests{
         let settings=Settings{side_reach:22,intensity:44,profile:2,..Settings::default()};
         let g=Geometry::new(1920.0,1080.0,25.0,settings);
         let mut m=Motion::default();
-        let mut r=Reading{rms:0.09,bass:0.7,mid:0.5,treble:0.3,bass_hit_confidence:0.95,bass_hit_impact:0.95,..Reading::default()};
+        let mut r=Reading{rms:0.09,bass:0.7,mid:0.5,treble:0.3,bass_hit_confidence:0.95,bass_hit_impact:0.75,..Reading::default()};
         let step=|m:&mut Motion,r:&mut Reading,reduced:bool|{
             r.timestamp=Some(Instant::now());m.advance(*r,1.0/60.0,true,settings,reduced);
         };
@@ -1790,6 +1770,18 @@ mod tests{
         r.bass_hit_serial=2;r.bass_hit_drop=false;step(&mut m,&mut r,false);
         assert_eq!(m.bass_awakenings.len(),1);
         step(&mut m,&mut r,true);assert!(m.corner_drop.is_none());
+    }
+
+    #[test]fn full_drop_uses_arrival_without_restarting_music(){
+        let settings=Settings::default();let mut m=Motion::default();
+        let mut r=Reading{rms:0.1,bass:0.8,bass_hit_confidence:0.95,bass_hit_impact:0.95,..Reading::default()};
+        let step=|m:&mut Motion,r:&mut Reading,reduced:bool|{r.timestamp=Some(Instant::now());m.advance(*r,1.0/60.0,true,settings,reduced);};
+        for _ in 0..300{step(&mut m,&mut r,false);}
+        let startup=m.awakening_start;r.bass_hit_serial=1;r.bass_hit_drop=true;step(&mut m,&mut r,false);
+        assert!(m.surge.is_some());assert!(m.corner_drop.is_none());assert_eq!(m.awakening_start,startup);
+        for _ in 0..120{step(&mut m,&mut r,false);}
+        assert!(m.surge.is_none());
+        r.bass_hit_serial=2;step(&mut m,&mut r,false);assert!(m.surge.is_none());
     }
 
 }
