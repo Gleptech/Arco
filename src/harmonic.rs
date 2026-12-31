@@ -256,8 +256,9 @@ impl Meter {
 
 #[derive(Clone,Copy,PartialEq,Eq,Debug)]
 pub struct Settings {pub top:bool,pub inset:u8,pub bloom:u8,pub travel:u8,pub intensity:u8,
-    pub profile:u8,pub responsiveness:u8,pub side_reach:u8,pub diffusion:u8,pub bass_awakening:bool,pub edge_dissolve:u8,pub bass_threshold:u8,pub saturation:u8}
-impl Default for Settings {fn default()->Self{Self{top:false,inset:2,bloom:7,travel:2,intensity:40,profile:1,responsiveness:45,side_reach:75,diffusion:65,bass_awakening:true,edge_dissolve:75,bass_threshold:60,saturation:100}}}
+    pub profile:u8,pub responsiveness:u8,pub side_reach:u8,pub diffusion:u8,pub bass_awakening:bool,pub edge_dissolve:u8,pub bass_threshold:u8,pub saturation:u8,
+    pub trail_resonance:bool,pub trail_bass:u8,pub trail_high:u8}
+impl Default for Settings {fn default()->Self{Self{top:false,inset:2,bloom:7,travel:2,intensity:40,profile:1,responsiveness:45,side_reach:75,diffusion:65,bass_awakening:true,edge_dissolve:75,bass_threshold:60,saturation:100,trail_resonance:false,trail_bass:52,trail_high:42}}}
 impl Settings {
     fn gain(self)->f64{[0.78,1.0,1.18][self.profile.min(2) as usize]}
     fn brightness(self)->f64{[0.68,0.86,1.0][self.profile.min(2) as usize]}
@@ -340,7 +341,7 @@ impl Intelligence{
 pub struct Geometry {pub width:f64,pub height:f64,pub radius:f64,pub inset:f64,pub bloom:f64,pub top:bool,pub far:f64,pub softness:f64}
 #[derive(Clone,Copy,Default)]
 pub struct Pixel {index:usize,fraction:f32,opacity:f32,bleed:f32,
-    loop_along:f32,loop_opacity:f32,loop_bleed:f32}
+    loop_along:f32,loop_opacity:f32,loop_bleed:f32,loop_right:bool}
 impl Pixel{
     pub fn steady_index(self)->Option<usize>{
         (self.opacity>0.0||self.bleed>0.0).then_some(self.index)
@@ -409,8 +410,9 @@ impl Geometry{
         Some((s,profile,bleed))
     }
     pub fn sample(self,x:f64,y:f64)->Pixel{
+        let right=x>=self.width*0.5;
         let x=x.min(self.width-x);let y=if self.top{y}else{self.height-y};
-        let mut pixel=Pixel::default();
+        let mut pixel=Pixel{loop_right:right,..Pixel::default()};
         // Preserve the old anchor field and its physical opposite-edge margin.
         // Unlike that field, the transient can continue over the opposite corners.
         if y<self.height-self.far{
@@ -674,14 +676,112 @@ impl CornerDropField{
     }
 }
 
-pub struct Motion {corner_drop:Option<CornerDrop>,last_corner_drop:f64,surge:Option<Surge>,surge_seen:u64,last_surge:f64,next_surge_style:u8,pulses:Vec<Pulse>,bass_awakenings:Vec<BassAwakening>,accents:Vec<BandAccent>,accent_seen:[u64;2],energy_reach:EnergyReach,intelligence:Intelligence,seen:u64,adaptive_seen:u64,bass_hit_seen:u64,last_bass_wave:f64,bass:f64,mid:f64,treble:f64,
+// Trail Resonance is a separate, opt-in transient layer. Distances are
+// measured on the existing continuous rounded contour in logical pixels.
+#[derive(Clone,Copy,Debug)]
+enum TrailKind{Bass,Drop,High(u64)}
+#[derive(Clone,Copy,Debug)]
+struct Trail{birth:f64,impact:f64,kind:TrailKind}
+impl Trail{
+    fn high(self)->bool{matches!(self.kind,TrailKind::High(_))}
+    fn life(self)->f64{match self.kind{TrailKind::Bass=>0.78+0.22*self.impact,TrailKind::Drop=>1.20,TrailKind::High(_)=>0.20+0.08*self.impact}}
+    fn field(self,now:f64,g:Geometry,settings:Settings,activation:f64)->Option<TrailField>{
+        let age=now-self.birth;let life=self.life();
+        if age<0.0||age>=life{return None}
+        let high=self.high();let drop=matches!(self.kind,TrailKind::Drop);
+        let gain=(if high{settings.trail_high}else{settings.trail_bass}) as f64/100.0;
+        let gain=unit(gain);if gain<=0.0||settings.intensity==0{return None}
+        let power=unit(self.impact);
+        let half=g.loop_length();let across=g.horizontal();let side=(g.height-2.0*g.radius).max(0.0);
+        let (reach,travel,origin,dir,width,tail)=match self.kind{
+            TrailKind::Bass=>( (across*(0.67+0.33*power)+g.half_arc()+side*0.72*power.powf(1.4)).min(half),
+                0.48+0.22*power,0.0,1.0,9.0+13.0*power,(across*0.57).clamp(36.0,600.0)),
+            TrailKind::Drop=>(half,0.84,0.0,1.0,22.0,(across*0.83).clamp(45.0,850.0)),
+            TrailKind::High(serial)=>{
+                // Spread launches over the opposite flat edge, changing
+                // direction on each actual treble onset, never on a timer.
+                let flat=(g.width/2.0-g.radius).max(1.0);
+                let phase=[-0.65,0.24,0.63,-0.20,0.0][(serial%5) as usize];
+                let dir=if serial%2==0{1.0}else{-1.0};
+                let reach=(flat*(0.18+0.16*power)).clamp(14.0,200.0);
+                (reach,0.14+0.06*power,half+phase*flat,dir,3.0+3.5*power,(flat*0.14).clamp(16.0,110.0))
+            }
+        };
+        let u=unit(age/travel);
+        let moved=reach*(1.0-(1.0-u).powf(1.55));
+        let attack=ease(age/if high{0.014}else{0.035});
+        let release=1.0-ease((age-life*0.20)/(life*0.80));
+        // Gain controls the two layers separately. The head remains much
+        // brighter than the tail; a single pulse can never saturate the ring.
+        let master=unit(settings.intensity as f64/100.0*2.25);
+        let amp=unit((0.50+0.50*power)*gain*1.70*master*activation*attack*release);
+        Some(TrailField{high,drop,half,origin,dir,head:moved,width,tail:tail.min(moved),amp})
+    }
+}
+fn push_trail(trails:&mut Vec<Trail>,trail:Trail){
+    // At most six bass events and six treble events. Repeated hits keep
+    // their own birth times; the oldest in the same band is evicted.
+    if trails.iter().filter(|p|p.high()==trail.high()).count()>=6{
+        if let Some(index)=trails.iter().position(|p|p.high()==trail.high()){trails.remove(index);}
+    }
+    trails.push(trail);
+}
+#[derive(Clone,Copy)]
+struct TrailField{high:bool,drop:bool,half:f64,origin:f64,dir:f64,head:f64,width:f64,tail:f64,amp:f64}
+impl TrailField{
+    fn level(self,pos:f64)->f64{
+        let behind=if self.high{
+            let period=self.half*2.0;
+            ((self.origin+self.dir*self.head-pos)*self.dir+self.half).rem_euclid(period)-self.half
+        }else{self.head-pos.abs()};
+        let head=1.0-ease(behind.abs()/self.width);
+        let tail=if behind>=0.0&&behind<self.tail&&self.tail>0.0{
+            (1.0-behind/self.tail).powf(2.5)*if self.high{0.32}else if self.drop{0.43}else{0.39}
+        }else{0.0};
+        self.amp*head.max(tail)
+    }
+}
+// Per-frame one-dimensional lookup: no per-event loops, powf or trig in
+// the trail raster itself. The final entry closes the loop exactly.
+#[derive(Default)]
+struct TrailMap{levels:Vec<[f32;2]>}
+impl TrailMap{
+    fn new(trails:&[Trail],now:f64,g:Geometry,settings:Settings,activation:f64)->Self{
+        let fields:Vec<_>=trails.iter().filter_map(|p|p.field(now,g,settings,activation))
+            .filter(|f|f.amp>0.001).collect();
+        if fields.is_empty(){return Self::default()}
+        let half=g.loop_length();
+        let count=((half*2.0).ceil() as usize).clamp(2,32768);
+        let mut levels=Vec::with_capacity(count+1);
+        for i in 0..=count{
+            let pos=(i as f64/count as f64*2.0-1.0)*half;
+            let mut value=[0.0_f64;2];
+            for field in &fields{
+                let band=field.high as usize;
+                // Use a maximum, not additive stacking, to preserve headroom.
+                value[band]=value[band].max(field.level(pos));
+            }
+            levels.push([value[0] as f32,value[1] as f32]);
+        }
+        levels[count]=levels[0];
+        Self{levels}
+    }
+    fn sample(&self,signed:f32)->[f32;2]{
+        let loc=(signed.clamp(-1.0,1.0)*0.5+0.5)*(self.levels.len()-1) as f32;
+        let i=(loc.floor() as usize).min(self.levels.len()-2);
+        let f=(loc-i as f32).clamp(0.0,1.0);
+        std::array::from_fn(|j|self.levels[i][j]+(self.levels[i+1][j]-self.levels[i][j])*f)
+    }
+}
+
+pub struct Motion {trails:Vec<Trail>,trail_mode:bool,corner_drop:Option<CornerDrop>,last_corner_drop:f64,surge:Option<Surge>,surge_seen:u64,last_surge:f64,next_surge_style:u8,pulses:Vec<Pulse>,bass_awakenings:Vec<BassAwakening>,accents:Vec<BandAccent>,accent_seen:[u64;2],energy_reach:EnergyReach,intelligence:Intelligence,seen:u64,adaptive_seen:u64,bass_hit_seen:u64,last_bass_wave:f64,bass:f64,mid:f64,treble:f64,
     activation:f64,awakening_start:Option<f64>,awakening_kind:AwakeningKind,next_awakening:AwakeningKind,now:f64,mix:f64,side_reach:f64,color_phase:f64,spread:f64,bloom:f64,reduced:bool,
     initialized:bool}
-impl Default for Motion{fn default()->Self{Self{corner_drop:None,last_corner_drop:-100.0,surge:None,surge_seen:0,last_surge:-100.0,next_surge_style:0,pulses:vec![],bass_awakenings:vec![],accents:vec![],accent_seen:[0;2],energy_reach:EnergyReach::default(),intelligence:Intelligence::default(),seen:0,adaptive_seen:0,bass_hit_seen:0,last_bass_wave:-10.0,bass:0.0,mid:0.0,treble:0.0,
+impl Default for Motion{fn default()->Self{Self{trails:Vec::new(),trail_mode:false,corner_drop:None,last_corner_drop:-100.0,surge:None,surge_seen:0,last_surge:-100.0,next_surge_style:0,pulses:vec![],bass_awakenings:vec![],accents:vec![],accent_seen:[0;2],energy_reach:EnergyReach::default(),intelligence:Intelligence::default(),seen:0,adaptive_seen:0,bass_hit_seen:0,last_bass_wave:-10.0,bass:0.0,mid:0.0,treble:0.0,
     activation:0.0,awakening_start:None,awakening_kind:AwakeningKind::Perimeter,next_awakening:AwakeningKind::Perimeter,now:0.0,mix:0.0,side_reach:0.75,color_phase:0.0,spread:1.0,bloom:0.0,reduced:false,initialized:false}}}
 impl Motion{
     pub fn restart(&mut self){let next=self.next_awakening;let style=self.next_surge_style;*self=Self::default();self.next_awakening=next;self.next_surge_style=style;}
-    pub fn visible(&self)->bool {self.corner_drop.is_some()||self.surge.is_some()||self.activation>=0.001||!self.pulses.is_empty()||!self.intelligence.waves.is_empty()||!self.bass_awakenings.is_empty()||!self.accents.is_empty()}
+    pub fn visible(&self)->bool {!self.trails.is_empty()||self.corner_drop.is_some()||self.surge.is_some()||self.activation>=0.001||!self.pulses.is_empty()||!self.intelligence.waves.is_empty()||!self.bass_awakenings.is_empty()||!self.accents.is_empty()}
     pub fn advance(&mut self,reading:Reading,dt:f64,intelligence:bool,settings:Settings,reduced:bool){
         let dt=dt.clamp(0.0,0.20);self.now+=dt;let now=self.now;
         let active=reading.active();let target=if active{1.0}else{0.0};self.reduced=reduced;
@@ -696,6 +796,8 @@ impl Motion{
             }else{self.awakening_kind=AwakeningKind::Perimeter;}
         }
         let time=self.awakening_start.map(|t|(now-t).max(0.0)).unwrap_or(2.2);
+        self.trail_mode=intelligence&&settings.trail_resonance&&!reduced;
+        if self.trail_mode{self.trails.retain(|p|now-p.birth<p.life());}else{self.trails.clear();}
         let progress=(time/1.6).min(1.0);
         self.spread=if reduced||!active{1.0}else{progress*progress};
         self.bloom=if reduced||!active{0.0}else{(PI*(time/2.2).min(1.0)).sin().max(0.0)};
@@ -742,18 +844,26 @@ impl Motion{
                 self.accent_seen[i]=reading.accent_serial[i];
                 if active&&intelligence&&!reduced&&time>=2.2&&reading.accent_serial[i]!=0{
                     let impact=unit(reading.accent_impact[i]*settings.gain()*(0.70+0.60*settings.responsiveness as f64/100.0));
-                    self.accents.push(BandAccent{birth:now,impact,high:i==1});
+                    if self.trail_mode&&i==1{
+                        if settings.trail_high>0{push_trail(&mut self.trails,Trail{birth:now,impact,kind:TrailKind::High(reading.accent_serial[i])});}
+                    }else{self.accents.push(BandAccent{birth:now,impact,high:i==1});}
                 }
             }
         }
         if reduced||!intelligence{self.accents.clear()}
-        else{self.accents.retain(|a|now-a.birth<a.lifetime());}
+        else{self.accents.retain(|a|now-a.birth<a.lifetime()&&(!self.trail_mode||!a.high));}
+        if self.trail_mode&&active&&time>=2.2&&settings.trail_bass>0{
+            if let Some(impact)=qualified{
+                let drop=reading.bass_hit_drop&&time>=3.2;
+                push_trail(&mut self.trails,Trail{birth:now,impact:unit(impact),kind:if drop{TrailKind::Drop}else{TrailKind::Bass}});
+            }
+        }
         // Ascent's legacy pulse and Intelligence's separate crest keep
         // their original motion curves, but both require a qualified hit.
         if let Some(impact)=qualified{
             self.pulses.push(Pulse{birth:now,impact:if legacy_hit&&reading.serial!=0{reading.impact}else{impact}});
         }
-        if reduced || !settings.bass_awakening || !intelligence{
+        if self.trail_mode || reduced || !settings.bass_awakening || !intelligence{
             self.bass_awakenings.clear();self.corner_drop=None;
         }else{
             if self.corner_drop.is_some_and(|p|now-p.birth>=p.lifetime()){self.corner_drop=None;}
@@ -848,7 +958,7 @@ impl Motion{
                 let trace_exit=exit+(1.0-exit)*soft_extension;
                 let trace=if self.reduced{0.0}else{(self.bass*0.45+self.mid*0.30+self.treble*0.20)*(0.8+0.2*(from_center*6.28-self.color_phase).cos())*trace_exit};
                 let texture=local_fade*(self.mid*0.19).max(self.treble*0.12)*exit;
-                let live_swells=settings.bass_awakening&&!self.reduced;
+                let live_swells=(settings.bass_awakening||self.trail_mode)&&!self.reduced;
                 // Keep the original broad bounce when the new feature is off.
                 // With the feature on, the bass transient moves as a crest
                 // instead of brightening the entire contour at once.
@@ -877,24 +987,39 @@ impl Motion{
             bass_bloom.push((beat*strength*self.mix*settings.brightness()) as f32);
             accent_bloom.push((accent*strength*self.mix*settings.brightness()) as f32);
             let t=i as f32/(g.samples()-1) as f32*9.42-self.color_phase as f32;
-            color.push(saturate([0.72+0.28*t.cos(),0.58+0.26*(t+2.2).cos(),0.78+0.22*(t-2.1).cos()],settings.saturation));
+            color.push(if self.trail_mode{[1.0;3]}else{saturate([0.72+0.28*t.cos(),0.58+0.26*(t+2.2).cos(),0.78+0.22*(t-2.1).cos()],settings.saturation)});
         }
-        Frame{values,color,bass_bloom,accent_bloom,surge:self.surge.and_then(|p|p.field(self.now,strength*self.mix*settings.brightness())),mix:if self.reduced{0.0}else{self.mix as f32},spread:self.spread as f32,
+        let trails=if self.trail_mode{TrailMap::new(&self.trails,self.now,g,settings,self.activation*self.mix)}else{TrailMap::default()};
+        Frame{values,color,bass_bloom,accent_bloom,trails,surge:self.surge.and_then(|p|p.field(self.now,strength*self.mix*settings.brightness())),mix:if self.reduced{0.0}else{self.mix as f32},spread:self.spread as f32,
             loop_bloom:(envelope.bloom*self.mix*strength) as f32,loop_front:envelope.front as f32,
             loop_end:self.awakening_kind.target(g) as f32,loop_feather:self.awakening_kind.feather(g) as f32,
             loop_ratio:g.loop_ratio() as f32,length:(horizontal+vertical) as f32,softness:g.softness as f32}
     }
 }
-pub struct Frame{surge:Option<SurgeField>,values:Vec<f32>,color:Vec<[f32;3]>,bass_bloom:Vec<f32>,accent_bloom:Vec<f32>,mix:f32,spread:f32,
+pub struct Frame{trails:TrailMap,surge:Option<SurgeField>,values:Vec<f32>,color:Vec<[f32;3]>,bass_bloom:Vec<f32>,accent_bloom:Vec<f32>,mix:f32,spread:f32,
     loop_bloom:f32,loop_front:f32,loop_end:f32,loop_feather:f32,loop_ratio:f32,length:f32,softness:f32}
 impl Frame{
     // The opposite band is not rasterized every steady frame when it has
     // no remaining light. The same check also cheaply hides unused sides.
     pub fn tile_visible(&self,first_steady:usize)->bool{
-        self.surge.is_some() || self.loop_bloom>0.0001 || (first_steady<self.values.len()&&
+        !self.trails.levels.is_empty() || self.surge.is_some() || self.loop_bloom>0.0001 || (first_steady<self.values.len()&&
             (self.values[first_steady..].iter().any(|v|*v>0.0001)||self.bass_bloom[first_steady..].iter().any(|v|*v>0.0001)))
     }
     pub fn pixel(&self,p:Pixel)->[u8;4]{
+        let base=self.base_pixel(p);
+        if self.trails.levels.is_empty()||p.loop_opacity<=0.0&&p.loop_bleed<=0.0{return base}
+        let d=(p.loop_along/self.loop_ratio).clamp(0.0,1.0);
+        let levels=self.trails.sample(if p.loop_right{d}else{-d});
+        // Separate cross sections: wide soft bass and a narrower,
+        // concentrated high-frequency core. The alpha is composited once.
+        let bass=levels[0]*(p.loop_opacity*0.90+p.loop_bleed*0.40);
+        let high=levels[1]*(p.loop_opacity*p.loop_opacity*p.loop_opacity+p.loop_bleed*0.15);
+        let alpha=bass.max(high).clamp(0.0,0.96);
+        if alpha<0.001{return base}
+        let over=|value:u8|(255.0*alpha+value as f32*(1.0-alpha)).round().clamp(0.0,255.0) as u8;
+        [over(base[0]),over(base[1]),over(base[2]),over(base[3])]
+    }
+    fn base_pixel(&self,p:Pixel)->[u8;4]{
         let base_present=p.opacity>0.0||p.bleed>0.0;
         let loop_present=(self.loop_bloom>0.0||self.surge.is_some())&&(p.loop_opacity>0.0||p.loop_bleed>0.0);
         if !base_present&&!loop_present{return [0;4]}
@@ -959,6 +1084,88 @@ impl Frame{
 #[cfg(test)]
 mod tests{
     use super::*;
+
+    #[test] fn trail_heads_outshine_tails_and_bass_reach_tracks_impact(){
+        let settings=Settings{trail_resonance:true,..Settings::default()};
+        let g=Geometry::new(1920.0,1080.0,32.0,settings);
+        let strong=Trail{birth:0.0,impact:1.0,kind:TrailKind::Bass};
+        let weak=Trail{impact:0.2,..strong};
+        let field=strong.field(0.35,g,settings,1.0).unwrap();
+        let low=weak.field(0.35,g,settings,1.0).unwrap();
+        assert!(field.head>low.head);
+        assert!(field.level(field.head)>field.level(field.head-field.tail*0.4)*2.0);
+        assert_eq!(field.level(field.head),field.level(-field.head));
+        assert_eq!(field.level(field.head+field.width*2.0),0.0);
+        assert!(strong.field(strong.life(),g,settings,1.0).is_none());
+        assert!(strong.field(0.35,g,Settings{trail_bass:0,..settings},1.0).is_none());
+        let drop=Trail{kind:TrailKind::Drop,..strong}.field(0.84,g,settings,1.0).unwrap();
+        assert!((drop.head-g.loop_length()).abs()<0.00001);
+    }
+    #[test] fn treble_trail_uses_opposite_edge_and_closes_ring(){
+        let settings=Settings{trail_resonance:true,..Settings::default()};
+        let g=Geometry::new(1920.0,1080.0,32.0,settings);
+        let high=Trail{birth:0.0,impact:0.95,kind:TrailKind::High(2)};
+        let f=high.field(0.08,g,settings,1.0).unwrap();
+        let pos=(f.origin+f.dir*f.head+f.half).rem_euclid(f.half*2.0)-f.half;
+        assert!(pos.abs()>f.half-g.width*0.5);
+        assert!(f.level(pos)>0.1);
+        assert_eq!(f.level(0.0),0.0);
+        assert!(f.width<10.0&&high.life()<0.30);
+        let map=TrailMap::new(&[high],0.08,g,settings,1.0);
+        assert_eq!(map.sample(-1.0),map.sample(1.0));
+        assert!(map.sample((pos/f.half) as f32)[1]>0.10);
+        assert!(map.levels.iter().all(|v|v[0]==0.0));
+        assert!(high.field(0.08,g,Settings{trail_high:0,..settings},1.0).is_none());
+        // Position the actual Windows lookup on the opposite flat edge.
+        let x=if pos>=0.0{g.width*0.5+f.half-pos}else{g.width*0.5-f.half-pos};
+        let p=g.sample(x,g.center());
+        let signed=p.loop_along/g.loop_ratio() as f32*if p.loop_right{1.0}else{-1.0};
+        assert!((signed-pos as f32/f.half as f32).abs()<0.001);
+        assert!(map.sample(signed)[1]>0.10);
+    }
+    #[test] fn live_trail_mode_keeps_events_independent_and_respects_motion_preferences(){
+        let mut m=Motion::default();
+        let settings=Settings{trail_resonance:true,..Settings::default()};
+        let mut reading=Reading{rms:0.1,bass:0.5,adaptive_bass:0.5,bass_hit_impact:0.9,bass_hit_confidence:0.95,
+            accent_impact:[0.7,0.9],..Reading::default()};
+        let step=|m:&mut Motion,r:&mut Reading,s:Settings,reduced:bool|{
+            r.timestamp=Some(Instant::now());m.advance(*r,1.0/60.0,true,s,reduced);
+        };
+        for _ in 0..150{step(&mut m,&mut reading,settings,false);}
+        assert!(m.trails.is_empty()); // no synthetic beat timer
+        reading.bass_hit_serial=1;reading.accent_serial[1]=1;
+        step(&mut m,&mut reading,settings,false);
+        assert_eq!(m.trails.len(),2);assert!(m.bass_awakenings.is_empty());
+        for _ in 0..15{step(&mut m,&mut reading,settings,false);}
+        let birth=m.trails[0].birth;
+        reading.bass_hit_serial=2;step(&mut m,&mut reading,settings,false);
+        assert_eq!(m.trails.iter().filter(|p|!p.high()).count(),2);
+        assert_eq!(m.trails[0].birth,birth);
+        let g=Geometry::new(1920.0,1080.0,32.0,settings);
+        let frame=m.frame(g,settings);assert!(!frame.trails.levels.is_empty());
+        assert!(frame.tile_visible(usize::MAX));
+        let p=frame.pixel(g.sample(g.width*0.5,g.height-g.center()));
+        assert_eq!(p[0],p[1]);assert_eq!(p[1],p[2]);assert!(p[2]<=p[3]);
+        assert_eq!(frame.pixel(g.sample(g.width*0.5,g.height*0.5)),[0;4]);
+        step(&mut m,&mut reading,settings,true);assert!(m.trails.is_empty());
+        step(&mut m,&mut reading,settings,false);assert!(m.trails.is_empty());
+        reading.bass_hit_serial=3;reading.accent_serial[1]=2;
+        step(&mut m,&mut reading,Settings{trail_resonance:false,..settings},false);
+        assert!(m.trails.is_empty());
+        step(&mut m,&mut reading,settings,false);assert!(m.trails.is_empty());
+        for _ in 0..300{m.advance(Reading::default(),1.0/60.0,true,settings,false);}
+        assert!(!m.visible());
+    }
+    #[test] fn trail_budget_is_separate_per_band(){
+        let mut trails=Vec::new();
+        for i in 0..20{
+            push_trail(&mut trails,Trail{birth:i as f64,impact:0.8,kind:TrailKind::Bass});
+            push_trail(&mut trails,Trail{birth:i as f64,impact:0.8,kind:TrailKind::High(i)});
+        }
+        assert_eq!(trails.len(),12);
+        assert_eq!(trails.iter().filter(|p|p.high()).count(),6);
+        assert!(trails.iter().all(|p|p.birth>=14.0));
+    }
     #[test]fn filter_separation(){
         for (f,band) in [(80.0,0),(900.0,1),(6500.0,2)]{
             let mut c=Channel::new(48000.0);let mut e=Energy::default();
