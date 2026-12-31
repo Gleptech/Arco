@@ -1,7 +1,7 @@
 name: Spectrum Flow Windows checks
 on:
   push:
-    branches: ['labs/spectrum-flow', 'labs/harmonic-windows', 'labs/corner-blur']
+    branches: ['labs/spectrum-flow', 'labs/harmonic-windows', 'labs/corner-blur', 'labs/corner-seam-test']
   workflow_dispatch:
 permissions:
   contents: read
@@ -19,6 +19,13 @@ jobs:
         if: github.ref == 'refs/heads/labs/corner-blur'
         with:
           name: arco-corner-blur
+          path: target/release/arco.exe
+          if-no-files-found: error
+          retention-days: 7
+      - uses: actions/upload-artifact@v4
+        if: github.ref == 'refs/heads/labs/corner-seam-test'
+        with:
+          name: arco-corner-seam-test
           path: target/release/arco.exe
           if-no-files-found: error
           retention-days: 7
