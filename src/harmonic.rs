@@ -3,6 +3,10 @@
 use std::f64::consts::PI;
 use std::time::Instant;
 
+#[path = "harmonic_corner_blur.rs"]
+mod corner_blur;
+pub use corner_blur::CornerBlur;
+
 fn unit(v: f64) -> f64 { v.clamp(0.0, 1.0) }
 fn ease(v: f64) -> f64 { let t=unit(v); t*t*(3.0-2.0*t) }
 // Palette-only chroma control. Neutral 100 preserves the original colors
@@ -127,6 +131,10 @@ impl DropDetector{
         if drop{self.last=now;self.quiet=0.0;}
         else if music&&ratio<=0.30&&raw<=(peak*0.35).max(0.008){
             self.quiet=(self.quiet+dt).min(8.0);
+        }else if music&&hit.is_some()&&ratio>=0.45&&share>=0.40{
+            // A real bass onset ends the quiet interval; ordinary kick gaps
+            // must not accumulate into a musical break.
+            self.quiet=0.0;
         }else if music{self.quiet=(self.quiet-dt*8.0).max(0.0);}
         else{self.quiet=0.0;}
         drop

@@ -1,7 +1,7 @@
 name: Spectrum Flow Windows checks
 on:
   push:
-    branches: ['labs/spectrum-flow', 'labs/harmonic-windows']
+    branches: ['labs/spectrum-flow', 'labs/harmonic-windows', 'labs/corner-blur']
   workflow_dispatch:
 permissions:
   contents: read
@@ -13,3 +13,12 @@ jobs:
       - run: rustup update stable
       - run: cargo +stable test --locked
       - run: cargo +stable build --locked --release
+      - run: cargo +stable test --release --locked corner_blur_cost_report -- --ignored --nocapture
+        if: github.ref == 'refs/heads/labs/corner-blur'
+      - uses: actions/upload-artifact@v4
+        if: github.ref == 'refs/heads/labs/corner-blur'
+        with:
+          name: arco-corner-blur
+          path: target/release/arco.exe
+          if-no-files-found: error
+          retention-days: 7

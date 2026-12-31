@@ -1,9 +1,9 @@
 // Native Windows backing-pixel adapter for the Mac Harmonic contour.
 use super::*;
-use crate::harmonic::{Geometry, Motion, Pixel, Reading, Settings, tile_rects};
+use crate::harmonic::{CornerBlur, Geometry, Motion, Pixel, Reading, Settings, tile_rects};
 
 struct Tile{surface:Surface,lookup:Vec<Pixel>,first_steady:usize}
-struct Display{monitor:MonitorRect,geometry:Geometry,scale:f64,tiles:Vec<Tile>}
+struct Display{monitor:MonitorRect,geometry:Geometry,scale:f64,tiles:Vec<Tile>,corner_blur:Option<CornerBlur>}
 impl Display{
     unsafe fn new(m:&MonitorRect,g:Geometry,scale:f64)->Self{
         let rects=tile_rects(g,m.width,m.height,scale);
@@ -19,17 +19,29 @@ impl Display{
                 tiles.push(Tile{surface,lookup,first_steady});
             }
         }
-        Self{monitor:m.clone(),geometry:g,scale,tiles}
+        // Opt out for a like-for-like A/B test without touching saved settings.
+        let corner_blur=if std::env::var("ARCO_CORNER_BLUR").ok().as_deref()==Some("0"){None}
+            else{Some(CornerBlur::new(g,m.width,m.height,scale))};
+        Self{monitor:m.clone(),geometry:g,scale,tiles,corner_blur}
     }
     unsafe fn draw(&mut self,corner:HWND,motion:&Motion,settings:Settings){
         let frame=motion.frame(self.geometry,settings);
+        if let Some(blur)=self.corner_blur.as_mut(){blur.render(&frame);}
         for tile in &mut self.tiles {
             let s=&mut tile.surface;
-            if !frame.tile_visible(tile.first_steady){s.hide();continue}
+            let rect=(s.x,s.y,s.w,s.h);
+            let base_visible=frame.tile_visible(tile.first_steady);
+            let corner_visible=self.corner_blur.as_ref().is_some_and(|blur|blur.affects(rect));
+            if !base_visible&&!corner_visible{s.hide();continue}
             let pixels=std::slice::from_raw_parts_mut(s.bits,s.w as usize*s.h as usize*4);
             let mut visible=false;
-            for (p,lookup) in pixels.chunks_exact_mut(4).zip(&tile.lookup){
-                let rgba=frame.pixel(*lookup);visible|=rgba[3]>0;p.copy_from_slice(&rgba);
+            if base_visible{
+                for (p,lookup) in pixels.chunks_exact_mut(4).zip(&tile.lookup){
+                    let rgba=frame.pixel(*lookup);visible|=rgba[3]>0;p.copy_from_slice(&rgba);
+                }
+            }else{pixels.fill(0);}
+            if corner_visible{
+                if let Some(blur)=self.corner_blur.as_ref(){visible|=blur.apply_to_tile(pixels,rect);}
             }
             if !visible{s.hide();continue}
             let dst=POINT{x:self.monitor.left+s.x,y:self.monitor.top+s.y};let src=POINT{x:0,y:0};
