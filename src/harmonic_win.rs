@@ -65,7 +65,10 @@ impl Renderer{
                 let scale=window_dpi(*corner).max(96) as f64/96.0;
                 let (radius,_)=render_profile(m);
                 // Existing PC corner radius is in backing pixels; the Mac controls are logical points.
-                let g=Geometry::new(m.width as f64/scale,m.height as f64/scale,radius as f64/scale,settings);
+                let mut g=Geometry::new(m.width as f64/scale,m.height as f64/scale,radius as f64/scale,settings);
+                // One executable provides an exact A/B comparison with the approved feather.
+                static CORNER_FILL:std::sync::OnceLock<bool>=std::sync::OnceLock::new();
+                g.corner_fill=*CORNER_FILL.get_or_init(||std::env::var("ARCO_HARMONIC_FEATHER").ok().as_deref()!=Some("legacy"));
                 let idx=self.displays.iter().position(|d|d.monitor==*m);
                 let i=if let Some(i)=idx{
                     if self.displays[i].geometry!=g||self.displays[i].scale!=scale{

@@ -127,6 +127,9 @@ impl DropDetector{
         if drop{self.last=now;self.quiet=0.0;}
         else if music&&ratio<=0.30&&raw<=(peak*0.35).max(0.008){
             self.quiet=(self.quiet+dt).min(8.0);
+        }else if music&&hit.is_some()&&ratio>=0.45&&share>=0.40{
+            // Previously verified: ordinary kick gaps cannot accumulate as a drop break.
+            self.quiet=0.0;
         }else if music{self.quiet=(self.quiet-dt*8.0).max(0.0);}
         else{self.quiet=0.0;}
         drop
@@ -337,7 +340,7 @@ impl Intelligence{
 // Coordinates are logical points (Windows DIP). The Windows compositor
 // samples this field at actual backing pixels, using premultiplied BGRA.
 #[derive(Clone,Copy,Debug,PartialEq)]
-pub struct Geometry {pub width:f64,pub height:f64,pub radius:f64,pub inset:f64,pub bloom:f64,pub top:bool,pub far:f64,pub softness:f64}
+pub struct Geometry {pub width:f64,pub height:f64,pub radius:f64,pub inset:f64,pub bloom:f64,pub top:bool,pub far:f64,pub softness:f64,pub corner_fill:bool}
 #[derive(Clone,Copy,Default)]
 pub struct Pixel {index:usize,fraction:f32,opacity:f32,bleed:f32,
     loop_along:f32,loop_opacity:f32,loop_bleed:f32}
@@ -349,7 +352,7 @@ impl Pixel{
 impl Geometry{
     pub fn new(width:f64,height:f64,radius:f64,settings:Settings)->Self {
         let inset=settings.inset as f64;let bloom=settings.bloom as f64;
-        Self{width,height,inset,bloom,top:settings.top,softness:settings.edge_dissolve as f64/100.0,radius:(radius.max(inset+bloom+1.0)).min(width/2.0).min(height/2.0),
+        Self{width,height,inset,bloom,top:settings.top,softness:settings.edge_dissolve as f64/100.0,corner_fill:true,radius:(radius.max(inset+bloom+1.0)).min(width/2.0).min(height/2.0),
             far:(height/3.0).min((if settings.top{18.0_f64}else{28.0_f64}).max(radius+5.0))}
     }
     // The complete feather support is included in every backing surface.
@@ -389,7 +392,7 @@ impl Geometry{
         // into a symmetric, bounded-gradient coordinate in the inner feather.
         // Both straight runs recover their exact projection outside this join.
         let blend=if dx>=0.0&&dy>=0.0{1.0}else{ease((inward-half)/(curve-half).max(0.01))};
-        let (inward,s)=if blend>0.0{
+        let (inward,s,feather_depth)=if blend>0.0{
             let join=(curve*0.8).max(1.0).min(self.feather());
             let w=ease(0.5+(dy-dx)/(2.0*join));
             let deep_s=(-self.half_arc()-dx)*(1.0-w)+(self.half_arc()+dy)*w;
@@ -398,12 +401,26 @@ impl Geometry{
             let d=(dx-dy).abs();
             let smooth_d=if d<join{let t=d/join;d*t*(2.0-t)}else{d};
             let deep_inward=((x+y-smooth_d)*0.5-self.center()).max(inward);
-            (inward+(deep_inward-inward)*blend,s+(deep_s-s)*blend)
-        }else{(inward,s)};
+            let depth=inward+(deep_inward-inward)*blend;
+            // The old smoothed distance pushes the feather away from the
+            // inner diagonal, where the two edge shoulders should overlap.
+            // Keep the approved contour projection/core exactly unchanged.
+            // A compact C1 soft-min brightens only the inner feather, and
+            // fades before the existing backing-window support boundary.
+            // Evaluated once per cached pixel, not in the animation loop.
+            let feather_depth=if self.corner_fill&&depth>half&&d<join{
+                let h=1.0-d/join;
+                let soft_min=(x+y-d)*0.5-self.center()-join*0.25*h*h;
+                let margin=half+self.feather()-deep_inward;
+                let fill=(deep_inward-soft_min).max(0.0)*ease(margin/(join*0.5))*blend;
+                (depth-fill).max(half)
+            }else{depth};
+            (depth,s+(deep_s-s)*blend,feather_depth)
+        }else{(inward,s,inward)};
         let u=inward.abs()/half;let profile=(1.0-u*u).max(0.0).powf(1.65);
         // Smooth, Gaussian-like inward falloff with zero slope and alpha at
         // its support boundary. No visible straight edge at a tile boundary.
-        let t=unit(inward.max(0.0)/(half+self.feather()));
+        let t=unit(feather_depth.max(0.0)/(half+self.feather()));
         let ramp=ease((inward+half)/half);
         let bleed=(-2.4*t*t).exp()*(1.0-ease(t))*ramp;
         Some((s,profile,bleed))
@@ -1114,6 +1131,39 @@ mod tests{
             let angle=PI/8.0;
             let (s,p,_)=g.project(r-g.curve()*angle.cos(),r-g.curve()*angle.sin()).unwrap();
             assert!((s-(PI/4.0-angle)*g.curve()).abs()<1e-9&&p>0.999999);
+        }
+    }
+
+    #[test]fn corner_dissolve_fills_only_the_cached_inner_feather(){
+        // Reproduce the reported 1920x1080 display at 125% DPI.
+        for dissolve in [0,9,10,25,75,100]{
+            let g=Geometry::new(1536.0,864.0,28.0,Settings{top:true,inset:0,bloom:5,
+                edge_dissolve:dissolve,..Settings::default()});
+            let legacy=Geometry{corner_fill:false,..g};
+            let r=g.radius;
+            let mut changed=0;
+            for py in 0..100{for px in 0..100{
+                let x=(px as f64+0.5)/1.25;let y=(py as f64+0.5)/1.25;
+                match (g.project(x,y),legacy.project(x,y)){
+                    (Some((s,p,b)),Some((old_s,old_p,old_b)))=>{
+                        assert_eq!(s,old_s);assert_eq!(p,old_p);
+                        assert!(b>=old_b-1e-12,"dissolve {dissolve} at ({x},{y})");
+                        if p>0.0||((x-y).abs()>=(g.curve()*0.8).max(1.0).min(g.feather())){
+                            assert_eq!(b,old_b);
+                        }else if b>old_b+1e-6{changed+=1;}
+                    },
+                    (None,None)=>{},
+                    _=>panic!("corner fill must not expand the existing perimeter support"),
+                }
+            }}
+            if dissolve>=10{
+                assert!(g.project(r,r).unwrap().2>legacy.project(r,r).unwrap().2);
+                assert!(changed>0);
+            }
+            let limit=g.inset+g.bloom+g.feather();
+            assert!(g.project(limit,limit).is_none());
+            let (_,_,fade)=g.project(limit-0.001,limit-0.001).unwrap();
+            assert!(fade<0.00001);
         }
     }
 
