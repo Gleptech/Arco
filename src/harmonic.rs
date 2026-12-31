@@ -127,6 +127,10 @@ impl DropDetector{
         if drop{self.last=now;self.quiet=0.0;}
         else if music&&ratio<=0.30&&raw<=(peak*0.35).max(0.008){
             self.quiet=(self.quiet+dt).min(8.0);
+        }else if music&&hit.is_some()&&ratio>=0.45&&share>=0.40{
+            // A genuine bass onset ends the quiet interval. Do not let
+            // short gaps between ordinary kicks accumulate into a drop.
+            self.quiet=0.0;
         }else if music{self.quiet=(self.quiet-dt*8.0).max(0.0);}
         else{self.quiet=0.0;}
         drop
