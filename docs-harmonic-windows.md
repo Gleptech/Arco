@@ -245,3 +245,34 @@ crest takes 1.18 s to travel plus a 420 ms release; no startup reset occurs.
 The same event cannot also schedule a perimeter surge. Other accepted bass
 hits keep their approved center-out motion. Bass activation wave and Reduce
 Motion retain their behavior. Onboarding demonstrates the exception visually.
+
+## Approved corner dissolve and Harmonic Emergence
+
+The inner-corner feather uses a compact, cached smooth minimum, preserving the
+luminous contour, straight-edge gradient and backing-window footprint. This is
+the user-confirmed fix from `labs/corner-dissolve`, not a Gaussian blur pass.
+
+Regular center-out bass crests use the original Harmonic Emergence gain from
+`labs/harmonic-bass-explosion`: smoothstep of normalized center-to-corner
+distance, zero at launch, full configured crest strength at the corner and
+unchanged on the sides. Steady trace, startup and exceptional surge motion
+retain the approved lightweight baseline.
+
+## Optional Trail Resonance
+
+Enable **Trail Resonance** in the Spectrum Flow tray menu to switch qualified
+bass and high-frequency accents to the two independent moving trail layers.
+Bass travels symmetrically from the anchor center, with the same Emergence
+gain and a bright head/softer tail. High-frequency onsets (including hi-hats)
+launch short, narrow trails along the opposite edge and do not use bass
+emergence. Rare contextual bass drops can travel the full perimeter. The
+original crest remains available by disabling Trail Resonance. Both gains are
+adjustable in the tray (defaults: bass 52%, hi-hats 42%); old settings migrate
+with Trail Resonance off, preserving the previous mode. Reduced Motion
+suppresses trails. A bounded perimeter lookup is generated per active frame;
+the existing cached tiled compositor is unchanged. Trail mode is monochrome
+as in the original experiment.
+
+The approved branch deliberately does not merge the old continuous blur,
+chromatic distortion, refraction, or unrelated experiments. Those branches
+remain available separately for selective evaluation.
