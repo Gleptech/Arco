@@ -260,8 +260,8 @@ impl Meter {
 #[derive(Clone,Copy,PartialEq,Eq,Debug)]
 pub struct Settings {pub top:bool,pub inset:u8,pub bloom:u8,pub travel:u8,pub intensity:u8,
     pub profile:u8,pub responsiveness:u8,pub side_reach:u8,pub diffusion:u8,pub bass_awakening:bool,pub edge_dissolve:u8,pub bass_threshold:u8,pub saturation:u8,
-    pub trail_resonance:bool,pub trail_bass:u8,pub trail_high:u8}
-impl Default for Settings {fn default()->Self{Self{top:false,inset:2,bloom:7,travel:2,intensity:40,profile:1,responsiveness:45,side_reach:75,diffusion:65,bass_awakening:true,edge_dissolve:75,bass_threshold:60,saturation:100,trail_resonance:false,trail_bass:52,trail_high:42}}}
+    pub trail_resonance:bool,pub trail_bass:u8,pub trail_high:u8,pub silk_undulation:bool}
+impl Default for Settings {fn default()->Self{Self{top:false,inset:2,bloom:7,travel:2,intensity:40,profile:1,responsiveness:45,side_reach:75,diffusion:65,bass_awakening:true,edge_dissolve:75,bass_threshold:60,saturation:100,trail_resonance:false,trail_bass:52,trail_high:42,silk_undulation:false}}}
 impl Settings {
     fn gain(self)->f64{[0.78,1.0,1.18][self.profile.min(2) as usize]}
     fn brightness(self)->f64{[0.68,0.86,1.0][self.profile.min(2) as usize]}
@@ -344,7 +344,9 @@ impl Intelligence{
 pub struct Geometry {pub width:f64,pub height:f64,pub radius:f64,pub inset:f64,pub bloom:f64,pub top:bool,pub far:f64,pub softness:f64,pub corner_fill:bool}
 #[derive(Clone,Copy,Default)]
 pub struct Pixel {index:usize,fraction:f32,opacity:f32,bleed:f32,
-    loop_along:f32,loop_opacity:f32,loop_bleed:f32,loop_right:bool}
+    loop_along:f32,loop_opacity:f32,loop_bleed:f32,loop_right:bool,
+    // Quantized slopes fit the existing x64 struct padding (40-byte lookup).
+    silk_slope:u16,loop_silk_slope:u16}
 impl Pixel{
     pub fn steady_index(self)->Option<usize>{
         (self.opacity>0.0||self.bleed>0.0).then_some(self.index)
@@ -370,7 +372,11 @@ impl Geometry{
         (2.0*self.horizontal()+2.0*self.half_arc()+(self.height-2.0*self.radius).max(0.0)).max(1.0)
     }
     fn loop_ratio(self)->f64{self.loop_length()/(self.horizontal()+self.vertical())}
+    #[cfg(test)]
     fn project(self,x:f64,y:f64)->Option<(f64,f64,f64)>{
+        self.project_with_silk(x,y).map(|(s,p,b,_)|(s,p,b))
+    }
+    fn project_with_silk(self,x:f64,y:f64)->Option<(f64,f64,f64,f64)>{
         let radius=self.radius;
         let support=self.inset+self.bloom+self.feather();
         let dx=x-radius;let dy=y-radius;
@@ -423,8 +429,16 @@ impl Geometry{
         // its support boundary. No visible straight edge at a tile boundary.
         let t=unit(feather_depth.max(0.0)/(half+self.feather()));
         let ramp=ease((inward+half)/half);
-        let bleed=(-2.4*t*t).exp()*(1.0-ease(t))*ramp;
-        Some((s,profile,bleed))
+        let gaussian=(-2.4*t*t).exp();
+        let falloff=1.0-ease(t);
+        let bleed=gaussian*falloff*ramp;
+        // Cache the local derivative of the inward feather: a positive
+        // displacement makes the shoulder thicker, a negative one thinner.
+        // The corrected corner depth is used here, never the unfilled field.
+        // Taper at the core and support so neither boundary can move or clip.
+        let slope=gaussian*(4.8*t*falloff+6.0*t*(1.0-t))*ramp
+            *(1.0-profile)*(1.0-t)/(half+self.feather());
+        Some((s,profile,bleed,slope))
     }
     pub fn sample(self,x:f64,y:f64)->Pixel{
         let right=x>=self.width*0.5;
@@ -433,11 +447,11 @@ impl Geometry{
         // Preserve the old anchor field and its physical opposite-edge margin.
         // Unlike that field, the transient can continue over the opposite corners.
         if y<self.height-self.far{
-            if let Some((s,profile,bleed))=self.project(x,y){
+            if let Some((s,profile,bleed,slope))=self.project_with_silk(x,y){
                 let loc=(s.clamp(-self.horizontal(),self.vertical())+self.horizontal())*(self.samples()-1) as f64/(self.horizontal()+self.vertical());
                 let i=(loc.floor() as usize).min(self.samples()-2);
                 pixel.index=i;pixel.fraction=unit(loc-i as f64) as f32;
-                pixel.opacity=profile as f32;pixel.bleed=bleed as f32;
+                pixel.opacity=profile as f32;pixel.bleed=bleed as f32;pixel.silk_slope=(slope*65535.0).round() as u16;
             }
         }
         // Mirror the exact same rounded field about the side midpoint. The
@@ -445,11 +459,11 @@ impl Geometry{
         // each adjacent corner, along each side, around the opposite
         // corner and into the opposite center. No overlapping alpha layers.
         let opposite=y>self.height*0.5;let near_y=if opposite{self.height-y}else{y};
-        if let Some((s,profile,bleed))=self.project(x,near_y){
+        if let Some((s,profile,bleed,slope))=self.project_with_silk(x,near_y){
             let d=self.horizontal()+s;
             let distance=if opposite{self.loop_length()-d}else{d};
             pixel.loop_along=(distance.clamp(0.0,self.loop_length())/(self.horizontal()+self.vertical())) as f32;
-            pixel.loop_opacity=profile as f32;pixel.loop_bleed=bleed as f32;
+            pixel.loop_opacity=profile as f32;pixel.loop_bleed=bleed as f32;pixel.loop_silk_slope=(slope*65535.0).round() as u16;
         }
         pixel
     }
@@ -801,10 +815,72 @@ impl TrailMap{
     }
 }
 
-pub struct Motion {trails:Vec<Trail>,trail_mode:bool,corner_drop:Option<CornerDrop>,last_corner_drop:f64,surge:Option<Surge>,surge_seen:u64,last_surge:f64,next_surge_style:u8,pulses:Vec<Pulse>,bass_awakenings:Vec<BassAwakening>,accents:Vec<BandAccent>,accent_seen:[u64;2],energy_reach:EnergyReach,intelligence:Intelligence,seen:u64,adaptive_seen:u64,bass_hit_seen:u64,last_bass_wave:f64,bass:f64,mid:f64,treble:f64,
+// Silk Undulation is a secondary cross-section deformation, never a new
+// onset detector or a source of light. Meter bands have independent attack
+// and release; the existing crest, trail and activation clocks are untouched.
+#[derive(Default)]
+struct SilkMotion{bands:[f64;3]}
+impl SilkMotion{
+    fn advance(&mut self,reading:Reading,active:bool,dt:f64,enabled:bool){
+        if !enabled{self.bands=[0.0;3];return}
+        let targets=if active{[reading.bass,reading.mid,reading.treble]}else{[0.0;3]};
+        for (value,target) in self.bands.iter_mut().zip(targets){
+            let target=if target.is_finite(){unit(target)}else{0.0};
+            *value=approach(*value,target,dt,if target>*value{0.050}else{0.350});
+            if *value<0.001{*value=0.0}
+        }
+    }
+}
+#[derive(Default)]
+struct SilkField{displacement:Vec<f32>}
+impl SilkField{
+    fn new(g:Geometry,now:f64,bands:[f64;3])->Self{
+        // Maximum combined displacement is 3 logical pixels. The original
+        // support remains fixed; the derivative above shifts only the feather.
+        let amplitudes=[1.50*bands[0],1.00*bands[1],0.50*bands[2]];
+        if amplitudes.iter().sum::<f64>()<0.001{return Self::default()}
+        let perimeter=g.loop_length()*2.0;
+        let count=((perimeter/4.0).ceil() as usize).clamp(32,8192);
+        // Integer spatial harmonics close the ring exactly at both centers.
+        // Long wavelengths travel slowly; treble adds a finer, smaller ripple.
+        let motion=[(300.0,65.0),(215.0,-90.0),(110.0,115.0)];
+        let harmonics=motion.map(|(wavelength,speed)|{
+            let cycles=(perimeter/wavelength).round().max(1.0);
+            (cycles,(now*speed*cycles/perimeter).rem_euclid(1.0))
+        });
+        let mut displacement=Vec::with_capacity(count+1);
+        for i in 0..count{
+            let u=i as f64/count as f64;
+            let mut shift=0.0;
+            for j in 0..3{
+                let (cycles,phase)=harmonics[j];
+                shift+=amplitudes[j]*(2.0*PI*(cycles*u-phase)).sin();
+            }
+            displacement.push(shift as f32);
+        }
+        displacement.push(displacement[0]);
+        Self{displacement}
+    }
+    fn sample(&self,signed:f32)->f32{
+        let loc=(signed.clamp(-1.0,1.0)*0.5+0.5)*(self.displacement.len()-1) as f32;
+        let i=(loc.floor() as usize).min(self.displacement.len()-2);
+        let f=loc-i as f32;
+        self.displacement[i]+(self.displacement[i+1]-self.displacement[i])*f
+    }
+    fn deform(&self,p:&mut Pixel,loop_ratio:f32){
+        if self.displacement.is_empty()||p.silk_slope==0&&p.loop_silk_slope==0{return}
+        let d=(p.loop_along/loop_ratio).clamp(0.0,1.0);
+        let shift=self.sample(if p.loop_right{d}else{-d})/65535.0;
+        // No additional alpha layer, no moving core, no new tile coverage.
+        p.bleed=(p.bleed+p.silk_slope as f32*shift).clamp(0.0,1.0);
+        p.loop_bleed=(p.loop_bleed+p.loop_silk_slope as f32*shift).clamp(0.0,1.0);
+    }
+}
+
+pub struct Motion {silk:SilkMotion,trails:Vec<Trail>,trail_mode:bool,corner_drop:Option<CornerDrop>,last_corner_drop:f64,surge:Option<Surge>,surge_seen:u64,last_surge:f64,next_surge_style:u8,pulses:Vec<Pulse>,bass_awakenings:Vec<BassAwakening>,accents:Vec<BandAccent>,accent_seen:[u64;2],energy_reach:EnergyReach,intelligence:Intelligence,seen:u64,adaptive_seen:u64,bass_hit_seen:u64,last_bass_wave:f64,bass:f64,mid:f64,treble:f64,
     activation:f64,awakening_start:Option<f64>,awakening_kind:AwakeningKind,next_awakening:AwakeningKind,now:f64,mix:f64,side_reach:f64,color_phase:f64,spread:f64,bloom:f64,reduced:bool,
     initialized:bool}
-impl Default for Motion{fn default()->Self{Self{trails:Vec::new(),trail_mode:false,corner_drop:None,last_corner_drop:-100.0,surge:None,surge_seen:0,last_surge:-100.0,next_surge_style:0,pulses:vec![],bass_awakenings:vec![],accents:vec![],accent_seen:[0;2],energy_reach:EnergyReach::default(),intelligence:Intelligence::default(),seen:0,adaptive_seen:0,bass_hit_seen:0,last_bass_wave:-10.0,bass:0.0,mid:0.0,treble:0.0,
+impl Default for Motion{fn default()->Self{Self{silk:SilkMotion::default(),trails:Vec::new(),trail_mode:false,corner_drop:None,last_corner_drop:-100.0,surge:None,surge_seen:0,last_surge:-100.0,next_surge_style:0,pulses:vec![],bass_awakenings:vec![],accents:vec![],accent_seen:[0;2],energy_reach:EnergyReach::default(),intelligence:Intelligence::default(),seen:0,adaptive_seen:0,bass_hit_seen:0,last_bass_wave:-10.0,bass:0.0,mid:0.0,treble:0.0,
     activation:0.0,awakening_start:None,awakening_kind:AwakeningKind::Perimeter,next_awakening:AwakeningKind::Perimeter,now:0.0,mix:0.0,side_reach:0.75,color_phase:0.0,spread:1.0,bloom:0.0,reduced:false,initialized:false}}}
 impl Motion{
     pub fn restart(&mut self){let next=self.next_awakening;let style=self.next_surge_style;*self=Self::default();self.next_awakening=next;self.next_surge_style=style;}
@@ -812,6 +888,7 @@ impl Motion{
     pub fn advance(&mut self,reading:Reading,dt:f64,intelligence:bool,settings:Settings,reduced:bool){
         let dt=dt.clamp(0.0,0.20);self.now+=dt;let now=self.now;
         let active=reading.active();let target=if active{1.0}else{0.0};self.reduced=reduced;
+        self.silk.advance(reading,active,dt,intelligence&&settings.silk_undulation&&!reduced);
         if !self.initialized{self.mix=if intelligence{1.0}else{0.0};self.side_reach=settings.side_reach as f64/100.0;self.initialized=true;}
         self.activation=if reduced{target}else{approach(self.activation,target,dt,if active{0.20}else{0.60})};
         if !active&&self.activation<0.03{self.awakening_start=None}
@@ -1017,13 +1094,16 @@ impl Motion{
             color.push(if self.trail_mode{[1.0;3]}else{saturate([0.72+0.28*t.cos(),0.58+0.26*(t+2.2).cos(),0.78+0.22*(t-2.1).cos()],settings.saturation)});
         }
         let trails=if self.trail_mode{TrailMap::new(&self.trails,self.now,g,settings,self.activation*self.mix)}else{TrailMap::default()};
-        Frame{values,color,bass_bloom,accent_bloom,trails,surge:self.surge.and_then(|p|p.field(self.now,strength*self.mix*settings.brightness())),mix:if self.reduced{0.0}else{self.mix as f32},spread:self.spread as f32,
+        let silk=if settings.silk_undulation&&!self.reduced{
+            SilkField::new(g,self.now,self.silk.bands)
+        }else{SilkField::default()};
+        Frame{silk,values,color,bass_bloom,accent_bloom,trails,surge:self.surge.and_then(|p|p.field(self.now,strength*self.mix*settings.brightness())),mix:if self.reduced{0.0}else{self.mix as f32},spread:self.spread as f32,
             loop_bloom:(envelope.bloom*self.mix*strength) as f32,loop_front:envelope.front as f32,
             loop_end:self.awakening_kind.target(g) as f32,loop_feather:self.awakening_kind.feather(g) as f32,
             loop_ratio:g.loop_ratio() as f32,length:(horizontal+vertical) as f32,softness:g.softness as f32}
     }
 }
-pub struct Frame{trails:TrailMap,surge:Option<SurgeField>,values:Vec<f32>,color:Vec<[f32;3]>,bass_bloom:Vec<f32>,accent_bloom:Vec<f32>,mix:f32,spread:f32,
+pub struct Frame{silk:SilkField,trails:TrailMap,surge:Option<SurgeField>,values:Vec<f32>,color:Vec<[f32;3]>,bass_bloom:Vec<f32>,accent_bloom:Vec<f32>,mix:f32,spread:f32,
     loop_bloom:f32,loop_front:f32,loop_end:f32,loop_feather:f32,loop_ratio:f32,length:f32,softness:f32}
 impl Frame{
     // The opposite band is not rasterized every steady frame when it has
@@ -1032,7 +1112,8 @@ impl Frame{
         !self.trails.levels.is_empty() || self.surge.is_some() || self.loop_bloom>0.0001 || (first_steady<self.values.len()&&
             (self.values[first_steady..].iter().any(|v|*v>0.0001)||self.bass_bloom[first_steady..].iter().any(|v|*v>0.0001)))
     }
-    pub fn pixel(&self,p:Pixel)->[u8;4]{
+    pub fn pixel(&self,mut p:Pixel)->[u8;4]{
+        self.silk.deform(&mut p,self.loop_ratio);
         let base=self.base_pixel(p);
         if self.trails.levels.is_empty()||p.loop_opacity<=0.0&&p.loop_bleed<=0.0{return base}
         let d=(p.loop_along/self.loop_ratio).clamp(0.0,1.0);
@@ -1111,6 +1192,109 @@ impl Frame{
 #[cfg(test)]
 mod tests{
     use super::*;
+
+    #[test]fn silk_is_bounded_and_closes_the_perimeter(){
+        #[cfg(target_pointer_width = "64")]
+        assert_eq!(std::mem::size_of::<Pixel>(),40);
+        let g=Geometry::new(1536.0,864.0,28.0,Settings::default());
+        let a=SilkField::new(g,1.37,[1.0;3]);
+        let b=SilkField::new(g,1.57,[1.0;3]);
+        assert_eq!(a.sample(-1.0),a.sample(1.0));
+        assert!((a.sample(-0.00001)-a.sample(0.00001)).abs()<0.02);
+        assert!((a.sample(-0.99999)-a.sample(0.99999)).abs()<0.02);
+        assert!(a.displacement.iter().all(|v|v.abs()<=3.0));
+        assert!(a.displacement.iter().zip(&b.displacement).any(|(x,y)|(x-y).abs()>0.25));
+        assert!(SilkField::new(g,1.0,[0.0;3]).displacement.is_empty());
+    }
+
+    #[test]fn silk_preserves_core_and_fixed_support_including_corrected_corners(){
+        for dissolve in [0,9,10,75,100]{
+            let settings=Settings{top:true,inset:0,bloom:5,edge_dissolve:dissolve,..Settings::default()};
+            let g=Geometry::new(1536.0,864.0,28.0,settings);
+            let field=SilkField{displacement:vec![3.0,3.0]};
+            let narrow=SilkField{displacement:vec![-3.0,-3.0]};
+            let ratio=g.loop_ratio() as f32;
+            let mut changed=0;
+            for py in 0..100{for px in 0..100{
+                let p=g.sample((px as f64+0.5)/1.25,(py as f64+0.5)/1.25);
+                let mut wide=p;let mut thin=p;
+                field.deform(&mut wide,ratio);narrow.deform(&mut thin,ratio);
+                assert_eq!(wide.opacity,p.opacity);assert_eq!(wide.loop_opacity,p.loop_opacity);
+                assert_eq!(thin.opacity,p.opacity);
+                assert_eq!(wide.index,p.index);assert_eq!(wide.fraction,p.fraction);
+                assert!(wide.bleed>=p.bleed&&thin.bleed<=p.bleed);
+                assert!(wide.bleed<=1.0&&thin.bleed>=0.0);
+                if p.bleed==0.0{assert_eq!(wide.bleed,0.0);assert_eq!(thin.bleed,0.0);}
+                if wide.bleed>p.bleed+0.0001{changed+=1;}
+            }}
+            assert!(changed>0);
+            let core=g.sample(g.width*0.5,g.center());
+            assert_eq!(core.silk_slope,0);
+            let outside=g.sample(g.width*0.5,g.inset+g.bloom+g.feather()+0.1);
+            assert_eq!(outside.silk_slope,0);
+            let mut p=outside;field.deform(&mut p,ratio);assert_eq!(p.bleed,0.0);
+            // Both sides of the existing corner tangent must remain continuous.
+            for depth in [0.0,g.bloom/2.0,g.curve()*0.9]{
+                let x=g.center()+depth;
+                let mut a=g.sample(x,g.radius-0.001);
+                let mut b=g.sample(x,g.radius+0.001);
+                field.deform(&mut a,ratio);field.deform(&mut b,ratio);
+                assert!((a.bleed-b.bleed).abs()<0.001);
+            }
+        }
+    }
+
+    #[test]fn silk_changes_the_visible_shoulder_without_changing_trail_timing(){
+        let on=Settings{silk_undulation:true,trail_resonance:true,intensity:100,..Settings::default()};
+        let off=Settings{silk_undulation:false,..on};
+        let g=Geometry::new(1536.0,864.0,28.0,on);
+        let mut m=Motion::default();
+        m.activation=1.0;m.mix=1.0;m.spread=1.0;m.now=0.4;
+        m.bass=0.8;m.mid=0.8;m.treble=0.8;m.trail_mode=true;
+        m.silk.bands=[1.0;3];
+        m.trails.push(Trail{birth:0.0,impact:1.0,kind:TrailKind::Bass});
+        let a=m.frame(g,on);let b=m.frame(g,off);
+        assert_eq!(a.values,b.values);assert_eq!(a.bass_bloom,b.bass_bloom);
+        assert_eq!(a.accent_bloom,b.accent_bloom);assert_eq!(a.trails.levels,b.trails.levels);
+        let mut changed=0;
+        for x in (80..1450).step_by(5){
+            let core=g.sample(x as f64,g.height-g.center());
+            assert_eq!(a.pixel(core),b.pixel(core));
+            for depth in 10..35{
+                let p=g.sample(x as f64,g.height-depth as f64);
+                if a.pixel(p)!=b.pixel(p){changed+=1;}
+            }
+        }
+        assert!(changed>0,"Silk must alter the rendered inward shoulder");
+    }
+
+    #[test]fn silk_releases_to_zero_and_respects_opt_out_and_reduced_motion(){
+        let mut m=Motion::default();
+        let on=Settings{silk_undulation:true,..Settings::default()};
+        let mut reading=Reading{bass:0.9,mid:0.7,treble:0.6,rms:0.04,..Reading::default()};
+        let g=Geometry::new(1536.0,864.0,28.0,on);
+        for _ in 0..10{
+            reading.timestamp=Some(Instant::now());m.advance(reading,0.016,true,on,false);
+        }
+        assert!(m.silk.bands[0]>0.5);
+        assert!(!m.frame(g,on).silk.displacement.is_empty());
+        let off=Settings{silk_undulation:false,..on};
+        assert!(m.frame(g,off).silk.displacement.is_empty());
+        // With the same frame and a disabled field, the old renderer is exact.
+        let f=m.frame(g,off);
+        for x in [20.0,40.0,400.0,768.0]{
+            let p=g.sample(x,g.height-12.0);
+            assert_eq!(f.pixel(p),f.base_pixel(p));
+        }
+        let peak=m.silk.bands[0];m.advance(Reading::default(),0.05,true,on,false);
+        assert!(m.silk.bands[0]<peak&&m.silk.bands[0]>0.0);
+        for _ in 0..100{m.advance(Reading::default(),0.05,true,on,false);}
+        assert_eq!(m.silk.bands,[0.0;3]);assert!(m.frame(g,on).silk.displacement.is_empty());
+        reading.timestamp=Some(Instant::now());m.advance(reading,0.05,true,on,true);
+        assert!(m.frame(g,on).silk.displacement.is_empty());
+        m.advance(reading,0.05,false,on,false);
+        assert!(m.frame(g,on).silk.displacement.is_empty());
+    }
 
     #[test]fn center_out_bass_emerges_to_full_corner_strength(){
         let settings=Settings::default();

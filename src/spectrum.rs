@@ -21,6 +21,7 @@ const MAC_INTELLIGENCE:usize=224;
 const BASS_AWAKENING:usize=225;
 const OPEN_SETUP:usize=226;
 const TRAIL_RESONANCE:usize=227;
+const SILK_UNDULATION:usize=228;
 const TRAIL_BASS:usize=230;
 const TRAIL_HIGH:usize=250;
 const TRAIL_LEVELS:[u8;13]=[0,10,20,30,40,42,50,52,60,70,80,90,100];
@@ -84,6 +85,7 @@ fn parse_options(text:&str)->Options{
             h.trail_resonance=it.next()==Some("true");
             h.trail_bass=it.next().and_then(|v|v.parse::<u8>().ok()).unwrap_or(defaults.harmonic.trail_bass).min(100);
             h.trail_high=it.next().and_then(|v|v.parse::<u8>().ok()).unwrap_or(defaults.harmonic.trail_high).min(100);
+            if it.next()==Some("silk-undulation-v1"){h.silk_undulation=it.next()==Some("true");}
         }
     }
     opts
@@ -98,6 +100,7 @@ fn encode_options(opts:Options)->String{
     settings.push_str(&format!("harmonic-mac-v1\n{}\n{}\n{}\n{}\n{}\n{}\n{}\n{}\n{}\n",h.top,h.inset,h.bloom,h.travel,h.intensity,h.profile,h.responsiveness,h.side_reach,h.diffusion));
     settings.push_str(if h.bass_awakening{"true\n"}else{"false\n"});
     settings.push_str(&format!("{}\n{}\n{}\ntrail-resonance-v1\n{}\n{}\n{}\n",h.edge_dissolve,h.bass_threshold,h.saturation,h.trail_resonance,h.trail_bass,h.trail_high));
+    settings.push_str(&format!("silk-undulation-v1\n{}\n",h.silk_undulation));
     settings
 }
 pub fn load(){
@@ -389,6 +392,8 @@ pub unsafe fn menu(menu:HMENU){
     AppendMenuW(popup,MF_STRING|if opts.harmonic.bass_awakening{MF_CHECKED}else{0},BASS_AWAKENING,wide("Bass activation wave (Intelligence)").as_ptr());
     AppendMenuW(popup,MF_STRING|if opts.style==Style::Intelligence&&opts.harmonic.trail_resonance{MF_CHECKED}else{0},
         TRAIL_RESONANCE,wide("Trail Resonance").as_ptr());
+    AppendMenuW(popup,MF_STRING|if opts.style==Style::Intelligence&&opts.harmonic.silk_undulation{MF_CHECKED}else{0},
+        SILK_UNDULATION,wide("Silk Undulation (Intelligence)").as_ptr());
     for (first,label,current) in [(TRAIL_BASS,"Bass trail intensity",opts.harmonic.trail_bass),(TRAIL_HIGH,"Hi-hat trail intensity",opts.harmonic.trail_high)]{
         let sub=CreatePopupMenu();if sub.is_null(){continue}
         for (i,level) in TRAIL_LEVELS.into_iter().enumerate(){
@@ -412,7 +417,7 @@ pub unsafe fn menu(menu:HMENU){
 }
 fn band_command(id:usize)->Option<(usize,u8)>{let delta=id.checked_sub(BAND)?;let band=delta/BAND_STRIDE;let step=delta%BAND_STRIDE;
     (band<BAND_COUNT&&step<=20).then_some((band,(step*5) as u8))}
-pub fn handles(id:usize)->bool{id==OPEN_SETUP||id==OPEN_PANEL||id==TOGGLE||id==TOGGLE_AMBIENT||id==MAC_ASCENT||id==MAC_INTELLIGENCE||id==BASS_AWAKENING||id==TRAIL_RESONANCE||(TRAIL_BASS..TRAIL_BASS+TRAIL_LEVELS.len()).contains(&id)||(TRAIL_HIGH..TRAIL_HIGH+TRAIL_LEVELS.len()).contains(&id)||id==BALANCE||band_command(id).is_some()}
+pub fn handles(id:usize)->bool{id==OPEN_SETUP||id==OPEN_PANEL||id==TOGGLE||id==TOGGLE_AMBIENT||id==MAC_ASCENT||id==MAC_INTELLIGENCE||id==BASS_AWAKENING||id==TRAIL_RESONANCE||id==SILK_UNDULATION||(TRAIL_BASS..TRAIL_BASS+TRAIL_LEVELS.len()).contains(&id)||(TRAIL_HIGH..TRAIL_HIGH+TRAIL_LEVELS.len()).contains(&id)||id==BALANCE||band_command(id).is_some()}
 pub unsafe fn command(hwnd:HWND,id:usize){
     if id==OPEN_SETUP{harmonic_onboarding::open(hwnd);return}
     if id==OPEN_PANEL{open_panel(hwnd);return}
@@ -425,6 +430,11 @@ pub unsafe fn command(hwnd:HWND,id:usize){
         else if id==TRAIL_RESONANCE{
             let was_on=opts.harmonic.trail_resonance&&opts.style==Style::Intelligence;
             opts.harmonic.trail_resonance=!was_on;
+            if !was_on{opts.style=Style::Intelligence;opts.enabled=true;}
+        }
+        else if id==SILK_UNDULATION{
+            let was_on=opts.harmonic.silk_undulation&&opts.style==Style::Intelligence;
+            opts.harmonic.silk_undulation=!was_on;
             if !was_on{opts.style=Style::Intelligence;opts.enabled=true;}
         }
         else if (TRAIL_BASS..TRAIL_BASS+TRAIL_LEVELS.len()).contains(&id){opts.harmonic.trail_bass=TRAIL_LEVELS[id-TRAIL_BASS];}
@@ -458,6 +468,12 @@ mod options_tests{
         assert_eq!(parse_options(before_trails).harmonic,opts.harmonic);
         let trail_opts=Options{harmonic:HarmonicSettings{trail_resonance:true,trail_bass:70,trail_high:42,..opts.harmonic},..opts};
         assert_eq!(parse_options(&encode_options(trail_opts)).harmonic,trail_opts.harmonic);
+        let silk_opts=Options{harmonic:HarmonicSettings{silk_undulation:true,..trail_opts.harmonic},..trail_opts};
+        let with_silk=encode_options(silk_opts);
+        assert_eq!(parse_options(&with_silk).harmonic,silk_opts.harmonic);
+        let before_silk=with_silk.split("silk-undulation-v1\n").next().unwrap();
+        assert_eq!(parse_options(before_silk).harmonic,trail_opts.harmonic);
+        assert!(handles(SILK_UNDULATION));
         let previous=before_trails.trim_end_matches('\n').rsplit_once('\n').unwrap().0;
         let migrated=parse_options(previous);
         assert_eq!(migrated.harmonic,HarmonicSettings{saturation:100,..opts.harmonic});

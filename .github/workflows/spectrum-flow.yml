@@ -1,7 +1,7 @@
 name: Spectrum Flow Windows checks
 on:
   push:
-    branches: ['labs/spectrum-flow', 'labs/harmonic-windows', 'labs/corner-dissolve']
+    branches: ['labs/spectrum-flow', 'labs/harmonic-windows', 'labs/corner-dissolve', 'labs/silk-undulation']
   workflow_dispatch:
 permissions:
   contents: read
@@ -23,5 +23,11 @@ jobs:
         if: github.ref == 'refs/heads/labs/harmonic-windows'
         with:
           name: arco-harmonic-windows
+          path: target/release/arco.exe
+          if-no-files-found: error
+      - uses: actions/upload-artifact@v4
+        if: github.ref == 'refs/heads/labs/silk-undulation'
+        with:
+          name: arco-silk-undulation
           path: target/release/arco.exe
           if-no-files-found: error
