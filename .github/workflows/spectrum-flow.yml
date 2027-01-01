@@ -19,3 +19,9 @@ jobs:
           name: arco-corner-dissolve
           path: target/release/arco.exe
           if-no-files-found: error
+      - uses: actions/upload-artifact@v4
+        if: github.ref == 'refs/heads/labs/harmonic-windows'
+        with:
+          name: arco-harmonic-windows
+          path: target/release/arco.exe
+          if-no-files-found: error
